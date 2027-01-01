@@ -163,23 +163,75 @@ jobs:
           Write-Host "PE Subsystem = $subsystem (2 = Windows GUI, 3 = console)"
           if ($subsystem -ne 2) { throw "explorer.exe must use the Windows GUI subsystem (2), found $subsystem" }
 
+      - name: Ensure WiX Toolset v6
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
+          if (-not $wixCmd) {
+            Write-Host "Installing WiX Toolset v6.0.1 via dotnet tool..."
+            dotnet tool install --global wix --version 6.0.1
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX Toolset (exit $LASTEXITCODE)" }
+            $dotnetTools = Join-Path $env:USERPROFILE ".dotnet\tools"
+            Add-Content -Path $env:GITHUB_PATH -Value $dotnetTools
+            $env:PATH = "$dotnetTools;$env:PATH"
+          }
+          wix --version
+          $extList = (wix extension list -g) 2>&1 | Out-String
+          if ($extList -notmatch 'WixToolset\.UI\.wixext\s+6\.0\.1') {
+            wix extension add -g WixToolset.UI.wixext/6.0.1
+            if ($LASTEXITCODE -ne 0) { throw "Failed to add WixToolset.UI.wixext/6.0.1 (exit $LASTEXITCODE)" }
+          }
+
       - name: Package release assets
         if: steps.ver.outputs.skip != 'true'
         run: |
           $version = "${{ steps.ver.outputs.version }}"
+          $msiName = "Blood-Explorer-v$version-windows-x64.msi"
           $zipName = "Blood-Explorer-v$version-windows-x64.zip"
           $pkg = Join-Path $env:RUNNER_TEMP "pkg"
           New-Item -ItemType Directory -Path $pkg, dist -Force | Out-Null
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-msi.ps1 `
+            -Version $version -ExePath explorer.exe -LicensePath LICENSE -OutPath "dist/$msiName"
+          if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 failed ($LASTEXITCODE)" }
           Copy-Item explorer.exe, LICENSE, tools/install.ps1, tools/uninstall.ps1 -Destination $pkg
           Compress-Archive -Path (Join-Path $pkg "*") -DestinationPath (Join-Path dist $zipName) -Force
           Copy-Item tools/install.ps1 dist/install.ps1
-          $lines = foreach ($name in @($zipName, "install.ps1")) {
+          $lines = foreach ($name in @($msiName, $zipName, "install.ps1")) {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path dist $name)).Hash.ToLowerInvariant()
             "$hash  $name"
           }
           [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), [string[]]$lines)
           Get-Content dist/SHA256SUMS.txt
           Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Smoke-test silent MSI install and uninstall
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $msi = (Resolve-Path "dist/Blood-Explorer-v$version-windows-x64.msi").Path
+          $installLog = Join-Path $env:RUNNER_TEMP "msi-install.log"
+          $uninstallLog = Join-Path $env:RUNNER_TEMP "msi-uninstall.log"
+          $targetDir = Join-Path $env:LOCALAPPDATA "Programs\Blood-Explorer"
+          $targetExe = Join-Path $targetDir "explorer.exe"
+          $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Blood-Explorer.lnk"
+
+          $p = Start-Process msiexec.exe -ArgumentList @("/i", "`"$msi`"", "/qn", "/norestart", "/l*v", "`"$installLog`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $installLog) { Get-Content $installLog -Tail 40 }
+            throw "MSI install failed with exit code $($p.ExitCode)"
+          }
+          if (-not (Test-Path -LiteralPath $targetExe)) { throw "explorer.exe missing at $targetExe after MSI install" }
+          if (-not (Test-Path -LiteralPath $shortcut)) { throw "Start Menu shortcut missing at $shortcut after MSI install" }
+          Write-Host "MSI install verified: $targetExe + $shortcut"
+
+          $u = Start-Process msiexec.exe -ArgumentList @("/x", "`"$msi`"", "/qn", "/norestart", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+          if ($u.ExitCode -ne 0) {
+            if (Test-Path $uninstallLog) { Get-Content $uninstallLog -Tail 40 }
+            throw "MSI uninstall failed with exit code $($u.ExitCode)"
+          }
+          if (Test-Path -LiteralPath $targetExe) { throw "explorer.exe still exists at $targetExe after MSI uninstall" }
+          if (Test-Path -LiteralPath $shortcut) { throw "Start Menu shortcut still exists at $shortcut after MSI uninstall" }
+          Write-Host "MSI uninstall verified cleanly."
 
       - name: Smoke-test offline install and uninstall
         if: steps.ver.outputs.skip != 'true'
@@ -201,9 +253,13 @@ jobs:
           $version = "${{ steps.ver.outputs.version }}"
           $tag = "${{ steps.ver.outputs.tag }}"
           $repo = "${{ github.repository }}"
+          $msiName = "Blood-Explorer-v$version-windows-x64.msi"
           $notes = @"
-          ## Install
+          ## Download & Install
 
+          **Windows Installer (recommended):** Download and double-click **``$msiName``** (per-user, no administrator prompt required).
+
+          **PowerShell one-liner (portable script):**
           ``````powershell
           irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
           ``````
@@ -216,6 +272,7 @@ jobs:
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [System.IO.File]::WriteAllText($notesFile, $notes)
           gh release create $tag `
+            "dist/$msiName" `
             "dist/Blood-Explorer-v$version-windows-x64.zip" `
             dist/install.ps1 `
             dist/SHA256SUMS.txt `

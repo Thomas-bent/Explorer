@@ -1,0 +1,82 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Blood-Explorer"
+           Manufacturer="Thomas-bent"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="DE464810-3FC8-477D-BDEE-181139E26F63"
+           Scope="perUser"
+           Language="1033"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Native Windows Explorer built in Blood"
+                        Manufacturer="Thomas-bent" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Blood-Explorer is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Thomas-bent/Explorer" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Thomas-bent/Explorer/releases" />
+    <Property Id="ARPPRODUCTICON" Value="BloodExplorerIcon" />
+
+    <Icon Id="BloodExplorerIcon" SourceFile="$(var.ExePath)" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Blood-Explorer" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="B8C7E241-6A5E-4F92-9D1C-3E8A4B7F5012">
+        <File Id="ExplorerExe" Source="$(var.ExePath)" Name="explorer.exe" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Thomas-bent\Blood-Explorer"
+                       Name="installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+
+      <Component Id="LicenseFile" Guid="C1D4F920-2B7A-4E63-8A5D-9F0C3E1B6234">
+        <File Id="LicenseTxt" Source="$(var.LicensePath)" Name="LICENSE" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\Thomas-bent\Blood-Explorer"
+                       Name="license"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="D5E8A132-4C9B-4074-9E6F-2A1D5C8E7456">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="Blood-Explorer"
+                Description="Native Windows Explorer built in Blood"
+                Target="[#ExplorerExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="BloodExplorerIcon" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Thomas-bent\Blood-Explorer"
+                     Name="shortcut_start_menu"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="Blood-Explorer" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtfPath)" />
+    <ui:WixUI Id="WixUI_Minimal" />
+
+  </Package>
+
+</Wix>
