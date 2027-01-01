@@ -70,7 +70,10 @@ pub const TAB_CLOSE_SIZE: f32 = 20.0
 pub const ICON_BOX: f32 = 16.0
 pub const ICON_SIZE: f32 = 14.0
 pub const ICON_STROKE_W: f32 = 1.5
-pub const FILTER_W: f32 = 180.0
+pub const SEARCH_W: f32 = 220.0
+pub const MODE_BADGE_W: f32 = 38.0
+pub const PALETTE_W: f32 = 520.0
+pub const PALETTE_ROW_H: f32 = 36.0
 pub const DRIVE_BAR_H: f32 = 4.0
 pub const STATUS_DOT_SIZE: f32 = 6.0
 pub const COL_MODIFIED_W: f32 = 152.0
@@ -449,4 +452,35 @@ pub fn style_danger_button(p: Palette) -> ui.Style {
 
 pub fn style_white_text(font: ui.Font) -> ui.Style {
     ui.Style { color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), font }
+}
+
+pub fn style_palette_panel(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline_strong),
+        radius: RADIUS_WINDOW,
+    }
+}
+
+pub fn style_palette_item_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.raised),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_keycap(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_KEYCAP,
+    }
+}
+
+pub fn style_idle_dot(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.text3), radius: STATUS_DOT_SIZE * 0.5 }
 }

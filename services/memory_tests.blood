@@ -1,16 +1,18 @@
 namespace explorer.services
 
-/// Test-only helper bundle owning shared in-memory FS and shell action log.
+/// Test-only helper bundle owning shared in-memory FS, shell action log, and watch state.
 /// Kept in `*_tests.blood` so it stays out of production builds and lint export checks.
 pub linear struct MemoryBackend {
     pub fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>
     pub log: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>
+    pub watch: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>
 }
 
 pub fn MemoryBackend.sample() -> MemoryBackend {
     MemoryBackend {
         fs: std.sync.Shared.new_mutex(sample_memory_fs()),
         log: std.sync.Shared.new_mutex(empty_shell_log()),
+        watch: std.sync.Shared.new_mutex(empty_watch_state()),
     }
 }
 
@@ -22,8 +24,19 @@ pub fn MemoryBackend.log_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mu
     std.sync.Shared.share(b.log)
 }
 
+pub fn MemoryBackend.watch_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryWatchState>> {
+    std.sync.Shared.share(b.watch)
+}
+
+pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
+    std.sync.Shared.with_mutex(b.watch) { mut w =>
+        w.dirty.insert(slot, true)
+    }
+}
+
 pub fn MemoryBackend.close(move b: MemoryBackend) {
-    let MemoryBackend { fs, log } = move b
+    let MemoryBackend { fs, log, watch } = move b
     release_mem_fs(move fs)
     release_mem_log(move log)
+    release_mem_watch(move watch)
 }

@@ -1,0 +1,96 @@
+namespace explorer.services
+
+/// Service boundary for bounded recursive subfolder fuzzy search.
+pub service SearchService {
+    fn search_tree(
+        root_path: str,
+        query: str,
+        max_results: u64,
+    ) -> Vec<explorer.core.search.SearchMatch> fails { explorer.core.model.FsError }
+}
+
+priv fn sort_and_cap_matches(
+    move hits: Vec<explorer.core.search.SearchMatch>,
+    max_results: u64,
+) -> Vec<explorer.core.search.SearchMatch> {
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            explorer.core.listing.cmp_ascii_ci(a.entry.name, b.entry.name)
+        }
+    }
+    if max_results > 0 && hits.len() > max_results {
+        hits.truncate(max_results)
+    }
+    hits
+}
+
+priv fn search_live_bfs(
+    root_path: str,
+    query: str,
+    max_results: u64,
+) -> Vec<explorer.core.search.SearchMatch> needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let q = query.trim()
+    if q.is_empty() || max_results == 0 {
+        return []
+    }
+    let root = explorer.core.nav.normalize_path(root_path)
+    if !explorer.win32.exists(root) {
+        fail explorer.win32.make_win_error(3u32, root)
+    }
+
+    let queue: Vec<str> = [root.clone()]
+    let q_idx: u64 = 0
+    let dirs_visited: u64 = 0
+    let max_dirs: u64 = 2000
+    let soft_cap: u64 = max_results * 4
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let hits: Vec<explorer.core.search.SearchMatch> = []
+
+    while q_idx < queue.len() && dirs_visited < max_dirs {
+        let dir = queue[q_idx].clone()
+        q_idx += 1
+        dirs_visited += 1
+
+        let entries_res = try explorer.win32.list_dir(dir)
+        let .Ok(entries) = entries_res else {
+            // Skip inaccessible subdirectories without failing the whole search.
+            continue
+        }
+        let rel = explorer.core.search.rel_dir_for(root, dir)
+        for entry in move entries {
+            let is_dir = entry.kind == .Folder
+            let child_path = entry.full_path.clone()
+            let name_bytes = std.bytes.of_str(entry.name)
+            if matcher.score_only(q_bytes.view_of(), name_bytes.view_of()) is .Some(score) {
+                if hits.len() < soft_cap {
+                    hits.push(explorer.core.search.SearchMatch {
+                        entry,
+                        rel_dir: rel.clone(),
+                        score,
+                    })
+                }
+            }
+            if is_dir && queue.len() < max_dirs {
+                queue.push(child_path)
+            }
+        }
+    }
+
+    sort_and_cap_matches(move hits, max_results)
+}
+
+/// Live Windows recursive search layer backed by `explorer.win32.list_dir`.
+pub layer SearchService.Live: SearchService needs { explorer.win32.WinFsSys } {
+    fn search_tree(
+        root_path: str,
+        query: str,
+        max_results: u64,
+    ) -> Vec<explorer.core.search.SearchMatch> fails { explorer.core.model.FsError } {
+        search_live_bfs(root_path, query, max_results)?
+    }
+}

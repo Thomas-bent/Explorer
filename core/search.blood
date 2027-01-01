@@ -1,0 +1,265 @@
+namespace explorer.core.search
+
+/// Active search mode for the toolbar search field.
+@derive(Copy, Eq, Show)
+pub enum SearchMode {
+    DirFilter
+    RecursiveTree
+}
+
+/// A directory or recursive-search hit with its relative parent directory and score.
+@derive(Eq, Show)
+pub struct SearchMatch {
+    pub entry: explorer.core.model.FileEntry
+    pub rel_dir: str
+    pub score: i64
+}
+
+/// Computes a case-insensitive fuzzy match score using Blood's `fuzzy` package.
+/// Returns `.Some(0)` for empty/whitespace-only queries and `.None` on no match.
+priv fn fuzzy_score(text: str, query: str) -> Option<i64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return .Some(0)
+    }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let t_bytes = std.bytes.of_str(text)
+    m.score_only(q_bytes.view_of(), t_bytes.view_of())
+}
+
+struct IndexedEntry {
+    index: u64
+    score: i64
+    entry: explorer.core.model.FileEntry
+}
+
+/// Filters and ranks `entries` instantaneously by `query`.
+/// Empty/whitespace-only queries return an unchanged clone. Ties preserve input order.
+pub fn filter_entries(
+    entries: [explorer.core.model.FileEntry],
+    query: str,
+) -> Vec<explorer.core.model.FileEntry> {
+    let q = query.trim()
+    if q.is_empty() {
+        let copy: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(entries.len())
+        for e in entries {
+            copy.push(e.clone())
+        }
+        return copy
+    }
+
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let hits: Vec<IndexedEntry> = []
+    for i in 0..entries.len() {
+        let t_bytes = std.bytes.of_str(entries[i].name)
+        if m.score_only(q_bytes.view_of(), t_bytes.view_of()) is .Some(score) {
+            hits.push(IndexedEntry {
+                index: i,
+                score,
+                entry: entries[i].clone(),
+            })
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.index < b.index {
+            .Less
+        } else if a.index > b.index {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(hits.len())
+    for hit in move hits {
+        out.push(move hit.entry)
+    }
+    out
+}
+
+/// Computes the relative subfolder suffix (e.g. `""` or `"\\sub\\dir"`) under `root`.
+pub fn rel_dir_for(root: str, parent_dir: str) -> str {
+    let r = explorer.core.nav.normalize_path(root)
+    let p = explorer.core.nav.normalize_path(parent_dir)
+    if explorer.core.listing.cmp_ascii_ci(r, p) == .Equal {
+        return ""
+    }
+    let trim_len = r.len()
+    while trim_len > 0 && r.byte(trim_len - 1) == '\\' {
+        trim_len -= 1
+    }
+    if p.len() <= trim_len {
+        return ""
+    }
+    let tail = p[trim_len..p.len()].clone()
+    if tail.is_empty() {
+        ""
+    } else if tail.byte(0) == '\\' {
+        tail
+    } else {
+        "\\$tail"
+    }
+}
+
+/// Action dispatched when an item in the `Ctrl+K` command palette is executed.
+@derive(Eq, Show)
+pub enum PaletteAction {
+    JumpToPath { path: str }
+    ToggleSplitView
+    ToggleTheme
+    ToggleSearchMode
+    NewTab
+    NewFolder
+    Refresh
+    SwitchPane
+}
+
+/// A single row displayed inside the `Ctrl+K` quick-jump and command palette.
+@derive(Eq, Show)
+pub struct PaletteItem {
+    pub label: str
+    pub hint: str
+    pub action: PaletteAction
+}
+
+/// Builds the default set of command palette actions, quick-access folders, and drives.
+pub fn build_palette_items(
+    folders: [explorer.core.model.KnownFolder],
+    drives: [explorer.core.model.DriveInfo],
+    split_view: bool,
+) -> Vec<PaletteItem> {
+    let items: Vec<PaletteItem> = []
+    items.push(PaletteItem {
+        label: explorer.core.strings.PALETTE_TOGGLE_SPLIT,
+        hint: "Ctrl+\\",
+        action: .ToggleSplitView,
+    })
+    items.push(PaletteItem {
+        label: explorer.core.strings.PALETTE_TOGGLE_THEME,
+        hint: "",
+        action: .ToggleTheme,
+    })
+    items.push(PaletteItem {
+        label: explorer.core.strings.PALETTE_TOGGLE_TREE,
+        hint: "Ctrl+Shift+F",
+        action: .ToggleSearchMode,
+    })
+    items.push(PaletteItem {
+        label: explorer.core.strings.NEW_TAB,
+        hint: "Ctrl+T",
+        action: .NewTab,
+    })
+    items.push(PaletteItem {
+        label: explorer.core.strings.NEW_FOLDER,
+        hint: "Ctrl+Shift+N",
+        action: .NewFolder,
+    })
+    items.push(PaletteItem {
+        label: explorer.core.strings.REFRESH,
+        hint: "F5",
+        action: .Refresh,
+    })
+    if split_view {
+        items.push(PaletteItem {
+            label: explorer.core.strings.SWITCH_PANE,
+            hint: "F6",
+            action: .SwitchPane,
+        })
+    }
+
+    for folder in folders {
+        items.push(PaletteItem {
+            label: "${explorer.core.strings.PALETTE_JUMP_TO} ${folder.label}",
+            hint: folder.path.clone(),
+            action: .JumpToPath { path: folder.path.clone() },
+        })
+    }
+    for drive in drives {
+        let drive_label = if drive.label.is_empty() {
+            drive.root_path.clone()
+        } else {
+            "${drive.root_path} (${drive.label})"
+        }
+        items.push(PaletteItem {
+            label: "${explorer.core.strings.PALETTE_JUMP_TO} $drive_label",
+            hint: explorer.core.listing.format_free_gb(drive.free_bytes),
+            action: .JumpToPath { path: drive.root_path.clone() },
+        })
+    }
+    items
+}
+
+struct IndexedPaletteItem {
+    index: u64
+    score: i64
+    item: PaletteItem
+}
+
+/// Fuzzy-filters command palette items against both label and hint.
+pub fn filter_palette_items(items: [PaletteItem], query: str) -> Vec<PaletteItem> {
+    let q = query.trim()
+    if q.is_empty() {
+        let copy: Vec<PaletteItem> = Vec.with_capacity(items.len())
+        for item in items {
+            copy.push(item.clone())
+        }
+        return copy
+    }
+
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let hits: Vec<IndexedPaletteItem> = []
+    for i in 0..items.len() {
+        let lbl_b = std.bytes.of_str(items[i].label)
+        let hint_b = std.bytes.of_str(items[i].hint)
+        let lbl_score = m.score_only(q_bytes.view_of(), lbl_b.view_of())
+        let hint_score: Option<i64> = if items[i].hint.is_empty() {
+            .None
+        } else {
+            m.score_only(q_bytes.view_of(), hint_b.view_of())
+        }
+        let best: Option<i64> = match (lbl_score, hint_score) {
+            (.Some(ls), .Some(hs)) => {
+                let adj_lbl = ls + 16
+                .Some(if adj_lbl >= hs { adj_lbl } else { hs })
+            },
+            (.Some(ls), .None) => .Some(ls + 16),
+            (.None, .Some(hs)) => .Some(hs),
+            (.None, .None) => .None,
+        }
+        if best is .Some(score) {
+            hits.push(IndexedPaletteItem {
+                index: i,
+                score,
+                item: items[i].clone(),
+            })
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.index < b.index {
+            .Less
+        } else if a.index > b.index {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<PaletteItem> = Vec.with_capacity(hits.len())
+    for hit in move hits {
+        out.push(move hit.item)
+    }
+    out
+}

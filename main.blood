@@ -6,6 +6,8 @@ pub fn main() -> u8 {
         explorer.win32.WinFsSys,
         explorer.services.FsService.Live,
         explorer.services.ShellService.Live,
+        explorer.services.SearchService.Live,
+        explorer.services.WatchService.Live,
         ui.WindowHost,
     } {
         let mode = ui.SurfaceMode.Standard {
@@ -27,6 +29,9 @@ pub fn main() -> u8 {
             explorer.ui.tokens.WINDOW_DEFAULT_H,
         )
         let state = explorer.ui.shell.ShellState.initial()
+        let boot_cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
+        boot_cmds.after(std.time.millis(350), .WatchTick)
+        ui.dispatch_enqueue(mut scene, move boot_cmds)
         sh.run_with(
             mut scene,
             mut state,

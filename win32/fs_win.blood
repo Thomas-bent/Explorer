@@ -29,6 +29,9 @@ pub extern service WinFsSys {
     fn shell_open_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_shell_open"
     fn recycle_raw(packed: [u8], mut out_err: u32) -> i32 = "explorer_win_recycle"
     fn set_clipboard_text_raw(text: [u8], mut out_err: u32) -> i32 = "explorer_win_set_clipboard_text"
+    fn watch_slot_raw(slot: u32, path: [u8]) -> i32 = "explorer_win_watch_slot"
+    fn watch_poll_raw(slot: u32) -> i32 = "explorer_win_watch_poll"
+    fn watch_close_raw(slot: u32) = "explorer_win_watch_close"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

@@ -1,6 +1,6 @@
 /// Blood-Explorer window shell state, message dispatch, and top-level layout composition.
-/// Connects `FsService` and `ShellService` into the Graphite Steel Unified Titlebar shell
-/// with multi-selection, file operations, inline rename, context menu, tabs, and Split View.
+/// Integrates Dual-Mode Search (`dir`/`tree`), Live Folder Watch, `Ctrl+K` Command Palette,
+/// multi-selection, file operations, inline rename, context menu, tabs, and Split View.
 namespace explorer.ui.shell
 
 pub struct PaneState {
@@ -46,8 +46,18 @@ pub struct ShellState {
     pub rename: Option<RenameState> = .None
     pub context_menu: Option<explorer.ui.context_menu.ContextMenuState> = .None
     pub confirm_delete: Option<ConfirmDeleteState> = .None
+    pub palette: Option<explorer.ui.palette.PaletteState> = .None
     pub editing_path: bool = false
     pub path_draft: str = ""
+    pub search_mode: explorer.core.search.SearchMode = .DirFilter
+    pub search_query: str = ""
+    pub search_gen: u64 = 0u64
+    pub search_results: Vec<explorer.core.search.SearchMatch>
+    pub search_vlist: ui.VList
+    pub search_error: Option<explorer.core.model.FsError> = .None
+    pub search_focused: bool = false
+    pub watch_active: bool = false
+    pub watch_refresh_count: u64 = 0u64
     pub status_message: str = ""
     pub status_is_error: bool = false
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
@@ -100,8 +110,23 @@ pub enum ShellMsg {
     OpenRowMenu { pane: explorer.core.tabs.ActivePane, index: u64, x: f32, y: f32 }
     OpenBgMenu { pane: explorer.core.tabs.ActivePane, x: f32, y: f32 }
     DismissMenu
+    FocusSearch { tree_mode: bool }
+    SearchQueryChanged { value: str }
+    ToggleSearchMode
+    ClearSearch
+    ApplySearchResults { gen: u64, matches: Vec<explorer.core.search.SearchMatch> }
+    OpenPalette
+    PaletteQueryChanged { value: str }
+    PaletteKeyNav { delta: i64 }
+    PaletteExecute { index: u64 }
+    DismissPalette
+    WatchTick
     Noop
 }
+
+priv const WATCH_SLOT_PRIMARY: u64 = 0u64
+priv const WATCH_SLOT_SECONDARY: u64 = 1u64
+priv const SEARCH_MAX_RESULTS: u64 = 250u64
 
 priv fn set_feedback(mut s: ShellState, msg: str, is_error: bool) {
     s.status_message = msg.clone()
@@ -155,15 +180,36 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str) needs { explorer.serv
     }
 }
 
-priv fn reload_pane_keep_selection(mut pane: PaneState) needs { explorer.services.FsService } {
+/// Reloads a pane while preserving selected entry path and `ui.VList` scroll offset.
+priv fn reload_pane_preserve_state(mut pane: PaneState) needs { explorer.services.FsService } {
     let cur = explorer.core.nav.current(pane.history)
+    let prev_anchor = pane.vlist.anchor
+    let prev_path: Option<str> = match focused_or_first(pane.selection) {
+        .Some(i) => if i < pane.entries.len() { .Some(pane.entries[i].full_path.clone()) } else { .None }
+        .None => .None
+    }
     match try explorer.services.FsService.list_dir(cur) {
         .Ok(list) => {
             explorer.core.listing.sort_entries(mut list, pane.sort)
             let count = list.len()
-            pane.vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            let next_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            if count > 0u64 {
+                let row = if prev_anchor.row < count { prev_anchor.row } else { count - 1u64 }
+                let within = if prev_anchor.row < count { prev_anchor.within } else { 0i64 }
+                let max_off = next_vlist.rows.total().saturating_sub(next_vlist.view)
+                let desired = next_vlist.rows.top(row).saturating_add(within)
+                let clamped = if desired < 0i64 { 0i64 } else if max_off > 0i64 && desired > max_off { max_off } else if max_off <= 0i64 { 0i64 } else { desired }
+                let _ = next_vlist.scroll_to(clamped)
+            }
+            pane.vlist = move next_vlist
             pane.entries = move list
             pane.error = .None
+            if prev_path is .Some(target) {
+                if find_entry_index(pane.entries.view_of(), target) is .Some(ni) {
+                    pane.selection = explorer.core.selection.SelectionState.single(ni)
+                    return
+                }
+            }
             pane.selection.clamp_to(count)
             if pane.selection.count() == 0u64 && count > 0u64 {
                 pane.selection = explorer.core.selection.SelectionState.single(0u64)
@@ -210,7 +256,7 @@ priv fn make_pane_at(path: str) -> PaneState needs { explorer.services.FsService
     move pane
 }
 
-pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, explorer.services.ShellService } {
+pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService } {
     let drives = explorer.services.ShellService.list_drives()
     let known_folders = explorer.services.ShellService.known_folders()
     let start_dir = explorer.core.nav.normalize_path(explorer.services.ShellService.initial_dir())
@@ -222,6 +268,8 @@ pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, e
         title: explorer.core.nav.folder_name(start_dir),
         pane: make_pane_at(start_dir),
     })
+
+    let watching = explorer.services.WatchService.watch_slot(WATCH_SLOT_PRIMARY, start_dir)
 
     ShellState {
         theme: .Dark,
@@ -237,8 +285,18 @@ pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, e
         rename: .None,
         context_menu: .None,
         confirm_delete: .None,
+        palette: .None,
         editing_path: false,
         path_draft: "",
+        search_mode: .DirFilter,
+        search_query: "",
+        search_gen: 0u64,
+        search_results: [],
+        search_vlist: explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT),
+        search_error: .None,
+        search_focused: false,
+        watch_active: watching,
+        watch_refresh_count: 0u64,
         status_message: "",
         status_is_error: false,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
@@ -262,6 +320,70 @@ priv fn active_path_of(s: ShellState) -> str {
     explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history)
 }
 
+priv fn search_active(s: ShellState) -> bool {
+    !s.search_query.trim().is_empty()
+}
+
+priv fn reset_search_state(mut s: ShellState) {
+    s.search_query = ""
+    s.search_gen += 1u64
+    s.search_results = []
+    s.search_vlist = explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+    s.search_error = .None
+    s.search_focused = false
+}
+
+priv fn rebuild_search_vlist(mut s: ShellState) {
+    let count = if !search_active(s) {
+        0u64
+    } else {
+        active_effective_entries(s).len()
+    }
+    s.search_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+}
+
+priv fn sync_watches(mut s: ShellState) needs { explorer.services.WatchService } {
+    let primary_ok = if s.tabs.len() > 0u64 {
+        let p = explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history)
+        explorer.services.WatchService.watch_slot(WATCH_SLOT_PRIMARY, p)
+    } else {
+        false
+    }
+    if s.split_view {
+        let sp = explorer.core.nav.current(s.secondary_pane.history)
+        let sec_ok = explorer.services.WatchService.watch_slot(WATCH_SLOT_SECONDARY, sp)
+        s.watch_active = primary_ok || sec_ok
+    } else {
+        explorer.services.WatchService.unwatch_slot(WATCH_SLOT_SECONDARY)
+        s.watch_active = primary_ok
+    }
+}
+
+priv fn run_recursive_search(mut s: ShellState) needs { explorer.services.SearchService } {
+    s.search_gen += 1u64
+    let q = s.search_query.trim()
+    if q.is_empty() {
+        s.search_results = []
+        s.search_vlist = explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+        s.search_error = .None
+        return
+    }
+    let root = active_path_of(s)
+    match try explorer.services.SearchService.search_tree(root, q, SEARCH_MAX_RESULTS) {
+        .Ok(hits) => {
+            let count = hits.len()
+            s.search_results = move hits
+            s.search_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            s.search_error = .None
+        }
+        .Err(err) => {
+            s.search_results = []
+            s.search_vlist = explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            s.search_error = .Some(move err)
+        }
+    }
+}
+
 priv fn active_pane_free_space(s: ShellState, path: str) -> str {
     let .Some(root) = explorer.core.nav.drive_root_of(path) else {
         return "— ${explorer.core.strings.STATUS_FREE}"
@@ -274,12 +396,42 @@ priv fn active_pane_free_space(s: ShellState, path: str) -> str {
     "— ${explorer.core.strings.STATUS_FREE}"
 }
 
-priv fn selection_summary(pane: PaneState) -> str {
+priv fn effective_entries_for_pane(
+    s: ShellState,
+    side: explorer.core.tabs.ActivePane,
+    base: [explorer.core.model.FileEntry],
+) -> (Vec<explorer.core.model.FileEntry>, Vec<str>) {
+    let is_target = active_side(s) == side
+    if is_target && search_active(s) {
+        match s.search_mode {
+            .DirFilter => {
+                (explorer.core.search.filter_entries(base, s.search_query), [])
+            }
+            .RecursiveTree => {
+                let entries: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(s.search_results.len())
+                let rels: Vec<str> = Vec.with_capacity(s.search_results.len())
+                for m in s.search_results {
+                    entries.push(m.entry.clone())
+                    rels.push(m.rel_dir.clone())
+                }
+                (entries, rels)
+            }
+        }
+    } else {
+        let entries: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(base.len())
+        for e in base {
+            entries.push(e.clone())
+        }
+        (entries, [])
+    }
+}
+
+priv fn selection_summary(pane: PaneState, entries: [explorer.core.model.FileEntry]) -> str {
     let n = pane.selection.count()
     if n == 0u64 {
         return "0 ${explorer.core.strings.STATUS_SELECTED}"
     }
-    let total = pane.selection.selected_total_bytes(pane.entries.view_of())
+    let total = pane.selection.selected_total_bytes(entries)
     if total > 0u64 {
         let sz = explorer.core.listing.format_size_bytes(total)
         "${n} ${explorer.core.strings.STATUS_SELECTED} (${sz})"
@@ -294,7 +446,7 @@ priv fn navigate_pane(mut pane: PaneState, raw_path: str) needs { explorer.servi
     load_dir_into_pane(mut pane, norm)
 }
 
-priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService } {
+priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService, explorer.services.WatchService } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     if s.split_view && s.active_pane == .Secondary {
         navigate_pane(mut s.secondary_pane, norm)
@@ -303,15 +455,17 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.
         navigate_pane(mut s.tabs[ix].pane, norm)
         s.tabs[ix].title = explorer.core.nav.folder_name(norm)
     }
+    reset_search_state(mut s)
+    sync_watches(mut s)
 }
 
 priv fn refresh_visible_panes(mut s: ShellState) needs { explorer.services.FsService } {
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
-        reload_pane_keep_selection(mut s.tabs[ix].pane)
+        reload_pane_preserve_state(mut s.tabs[ix].pane)
     }
     if s.split_view {
-        reload_pane_keep_selection(mut s.secondary_pane)
+        reload_pane_preserve_state(mut s.secondary_pane)
     }
 }
 
@@ -329,17 +483,16 @@ priv fn resort_pane(mut pane: PaneState, col: explorer.core.model.SortColumn) {
     }
 }
 
-priv fn move_selection(mut pane: PaneState, delta: i64) {
-    let n = pane.entries.len()
-    if n == 0u64 {
+priv fn move_selection(mut pane: PaneState, count: u64, delta: i64) {
+    if count == 0u64 {
         pane.selection = explorer.core.selection.SelectionState.empty()
         return
     }
     let cur: i64 = match focused_or_first(pane.selection) {
         .Some(i) => i.to_i64()
-        .None => if delta >= 0 { -1 } else { n.to_i64() }
+        .None => if delta >= 0 { -1 } else { count.to_i64() }
     }
-    let last = (n - 1u64).to_i64()
+    let last = (count - 1u64).to_i64()
     let raw = cur + delta
     let clamped = if raw < 0 { 0i64 } else if raw > last { last } else { raw }
     let next = clamped.to_u64()
@@ -347,12 +500,29 @@ priv fn move_selection(mut pane: PaneState, delta: i64) {
     explorer.ui.file_list.ensure_row_visible(mut pane.vlist, next)
 }
 
+priv fn active_effective_entries(s: ShellState) -> Vec<explorer.core.model.FileEntry> {
+    let side = active_side(s)
+    match side {
+        .Primary => {
+            if s.tabs.len() == 0u64 { [] } else {
+                let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+                e
+            }
+        }
+        .Secondary => {
+            let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+            e
+        }
+    }
+}
+
 priv fn selected_paths_in_active(s: ShellState) -> Vec<str> {
+    let entries = active_effective_entries(s)
     if s.split_view && s.active_pane == .Secondary {
-        s.secondary_pane.selection.selected_paths(s.secondary_pane.entries.view_of())
+        s.secondary_pane.selection.selected_paths(entries.view_of())
     } else if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
-        s.tabs[ix].pane.selection.selected_paths(s.tabs[ix].pane.entries.view_of())
+        s.tabs[ix].pane.selection.selected_paths(entries.view_of())
     } else {
         []
     }
@@ -362,36 +532,24 @@ priv fn open_row_in_pane(
     mut s: ShellState,
     pane_side: explorer.core.tabs.ActivePane,
     index: u64,
-) needs { explorer.services.FsService, explorer.services.ShellService } {
-    let target_folder: Option<str> = .None
-    let target_file: Option<str> = .None
-    match pane_side {
+) needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService } {
+    let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
         .Primary => {
             if s.tabs.len() == 0u64 { return }
-            let tix = active_tab_index(s)
-            if index < s.tabs[tix].pane.entries.len() {
-                if s.tabs[tix].pane.entries[index].kind == .Folder {
-                    target_folder = .Some(s.tabs[tix].pane.entries[index].full_path.clone())
-                } else {
-                    target_file = .Some(s.tabs[tix].pane.entries[index].full_path.clone())
-                }
-            }
+            let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+            e
         }
         .Secondary => {
-            if index < s.secondary_pane.entries.len() {
-                if s.secondary_pane.entries[index].kind == .Folder {
-                    target_folder = .Some(s.secondary_pane.entries[index].full_path.clone())
-                } else {
-                    target_file = .Some(s.secondary_pane.entries[index].full_path.clone())
-                }
-            }
+            let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+            e
         }
     }
-    if target_folder is .Some(folder_path) {
+    if index >= entries.len() { return }
+    if entries[index].kind == .Folder {
         s.active_pane = pane_side
-        navigate_active_pane(mut s, folder_path)
-    } else if target_file is .Some(file_path) {
-        match try explorer.services.ShellService.open_default(file_path) {
+        navigate_active_pane(mut s, entries[index].full_path.clone())
+    } else {
+        match try explorer.services.ShellService.open_default(entries[index].full_path.clone()) {
             .Ok(()) => set_feedback(mut s, "", false)
             .Err(err) => set_feedback(mut s, fs_error_message(err), true)
         }
@@ -399,8 +557,23 @@ priv fn open_row_in_pane(
 }
 
 priv fn path_input_id() -> ui.Id {
-    ui.key("win_stack")
-        .child("root").child("toolbar").child("toolbar_row").child("breadcrumb").child("path_input")
+    ui.key("win_stack").child("root").child("toolbar").child("toolbar_row").child("breadcrumb").child("path_input")
+}
+
+priv fn search_input_id() -> ui.Id {
+    ui.key("win_stack").child("root").child("toolbar").child("toolbar_row").child("filter_box").child("search_input")
+}
+
+priv fn palette_input_id() -> ui.Id {
+    ui.key("win_stack").child("palette_scrim").child("palette_panel").child("palette_header").child("palette_input")
+}
+
+priv fn active_pane_id(s: ShellState) -> ui.Id {
+    let pane_key = match active_side(s) {
+        .Primary => "pane_primary"
+        .Secondary => "pane_secondary"
+    }
+    ui.key("win_stack").child("root").child("body").child("panes").child(pane_key)
 }
 
 priv fn rename_input_id(pane: explorer.core.tabs.ActivePane, row_ix: u64) -> ui.Id {
@@ -422,35 +595,14 @@ priv fn rename_input_id(pane: explorer.core.tabs.ActivePane, row_ix: u64) -> ui.
 
 priv fn begin_rename_on_active(mut s: ShellState, mut cmds: ui.Cmds<ShellMsg>) {
     let side = active_side(s)
-    let entry_opt: Option<(u64, str, str)> = match side {
-        .Primary => {
-            if s.tabs.len() == 0u64 { return }
-            let ix = active_tab_index(s)
-            match focused_or_first(s.tabs[ix].pane.selection) {
-                .Some(ri) => {
-                    if ri < s.tabs[ix].pane.entries.len() {
-                        .Some((ri, s.tabs[ix].pane.entries[ri].name.clone(), s.tabs[ix].pane.entries[ri].full_path.clone()))
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None
-            }
-        }
-        .Secondary => {
-            match focused_or_first(s.secondary_pane.selection) {
-                .Some(ri) => {
-                    if ri < s.secondary_pane.entries.len() {
-                        .Some((ri, s.secondary_pane.entries[ri].name.clone(), s.secondary_pane.entries[ri].full_path.clone()))
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None
-            }
-        }
+    let entries = active_effective_entries(s)
+    let sel_ix: Option<u64> = match side {
+        .Primary => if s.tabs.len() == 0u64 { .None } else { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) }
+        .Secondary => focused_or_first(s.secondary_pane.selection)
     }
-    if entry_opt is .Some((ri, name, full_path)) {
+    if sel_ix is .Some(ri) && ri < entries.len() {
+        let name = entries[ri].name.clone()
+        let full_path = entries[ri].full_path.clone()
         s.rename = .Some(RenameState {
             pane: side,
             index: ri,
@@ -484,6 +636,7 @@ priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<Sh
     }
     match created {
         .Ok(()) => {
+            reset_search_state(mut s)
             refresh_visible_panes(mut s)
             let side = active_side(s)
             let found_ix: Option<u64> = match side {
@@ -571,8 +724,58 @@ priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService
     }
 }
 
+priv fn execute_palette_action(
+    mut s: ShellState,
+    move action: explorer.core.search.PaletteAction,
+    mut cmds: ui.Cmds<ShellMsg>,
+) needs { explorer.services.FsService, explorer.services.SearchService, explorer.services.WatchService } {
+    match move action {
+        .JumpToPath { path } => navigate_active_pane(mut s, path)
+        .ToggleSplitView => {
+            s.split_view = !s.split_view
+            if !s.split_view {
+                s.active_pane = .Primary
+            }
+            sync_watches(mut s)
+        }
+        .ToggleTheme => s.theme = s.theme.toggle()
+        .ToggleSearchMode => {
+            s.search_mode = match s.search_mode {
+                .DirFilter => .RecursiveTree
+                .RecursiveTree => .DirFilter
+            }
+            s.search_focused = true
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            }
+            cmds.focus(search_input_id())
+        }
+        .NewTab => {
+            let id = s.next_tab_id
+            s.next_tab_id = id + 1u64
+            let target = active_path_of(s)
+            s.tabs.push(TabItem {
+                id,
+                title: explorer.core.nav.folder_name(target),
+                pane: make_pane_at(target),
+            })
+            s.active_tab_ix = s.tabs.len() - 1u64
+            s.active_pane = .Primary
+            reset_search_state(mut s)
+            sync_watches(mut s)
+        }
+        .NewFolder => create_new_item(mut s, true, mut cmds)
+        .Refresh => refresh_visible_panes(mut s)
+        .SwitchPane => {
+            if s.split_view {
+                s.active_pane = s.active_pane.toggle()
+            }
+        }
+    }
+}
+
 priv fn modal_open(s: ShellState) -> bool {
-    s.editing_path || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some
+    s.editing_path || s.search_focused || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some || s.palette is .Some
 }
 
 pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
@@ -612,21 +815,55 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
     let primary_path = if s.tabs.len() > 0u64 { explorer.core.nav.current(s.tabs[ix].pane.history) } else { "" }
     let secondary_path = explorer.core.nav.current(s.secondary_pane.history)
 
-    let item_count = if s.split_view && s.active_pane == .Secondary {
-        s.secondary_pane.entries.len()
-    } else if s.tabs.len() > 0u64 {
-        s.tabs[ix].pane.entries.len()
+    let (primary_entries, primary_rels): (Vec<explorer.core.model.FileEntry>, Vec<str>) = if s.tabs.len() > 0u64 {
+        effective_entries_for_pane(s, .Primary, s.tabs[ix].pane.entries.view_of())
     } else {
-        0u64
+        ([], [])
     }
-    let sel_summary = if s.split_view && s.active_pane == .Secondary {
-        selection_summary(s.secondary_pane)
-    } else if s.tabs.len() > 0u64 {
-        selection_summary(s.tabs[ix].pane)
-    } else {
-        "0 ${explorer.core.strings.STATUS_SELECTED}"
+    let (secondary_entries, secondary_rels) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+
+    let side = active_side(s)
+    let item_count = match side {
+        .Primary => primary_entries.len()
+        .Secondary => secondary_entries.len()
+    }
+    let sel_summary = match side {
+        .Primary => if s.tabs.len() > 0u64 { selection_summary(s.tabs[ix].pane, primary_entries.view_of()) } else { "0 ${explorer.core.strings.STATUS_SELECTED}" }
+        .Secondary => selection_summary(s.secondary_pane, secondary_entries.view_of())
     }
     let free_text = active_pane_free_space(s, current_path)
+
+    let status_fb = if !s.status_message.is_empty() {
+        s.status_message.clone()
+    } else if search_active(s) {
+        let mode_name = match s.search_mode {
+            .DirFilter => explorer.core.strings.INSTANT_FILTER
+            .RecursiveTree => explorer.core.strings.RECURSIVE_SEARCH
+        }
+        "${mode_name}: \"${s.search_query.trim()}\""
+    } else {
+        ""
+    }
+    let empty_lbl = if search_active(s) {
+        explorer.core.strings.NO_MATCHING_ITEMS
+    } else {
+        explorer.core.strings.NO_ITEMS
+    }
+    let primary_empty_lbl = if side == .Primary { empty_lbl.clone() } else { explorer.core.strings.NO_ITEMS }
+    let secondary_empty_lbl = if side == .Secondary { empty_lbl.clone() } else { explorer.core.strings.NO_ITEMS }
+
+    let primary_err: Option<explorer.core.model.FsError> = if side == .Primary && s.search_mode == .RecursiveTree && search_active(s) && s.search_error is .Some(se) {
+        .Some(se.clone())
+    } else if s.tabs.len() > 0u64 {
+        s.tabs[ix].pane.error.clone()
+    } else {
+        .None
+    }
+    let secondary_err: Option<explorer.core.model.FsError> = if side == .Secondary && s.search_mode == .RecursiveTree && search_active(s) && s.search_error is .Some(se) {
+        .Some(se.clone())
+    } else {
+        s.secondary_pane.error.clone()
+    }
 
     let primary_rename_ix: Option<u64> = match s.rename {
         .Some(r) => if r.pane == .Primary { .Some(r.index) } else { .None }
@@ -648,204 +885,231 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
             if !modal_open(s) {
-            v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .AddTab)
-            v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab { index: ix })
-            v.key(.Tab, ui.Mods { ctrl: true }, .NextTab)
-            v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .PrevTab)
-            for digit in 1u64..=9u64 {
-                v.key(.Char { ch: (48u64 + digit).to_u32() }, ui.Mods { ctrl: true }, .JumpTab { one_based: digit })
+                v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .AddTab)
+                v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab { index: ix })
+                v.key(.Tab, ui.Mods { ctrl: true }, .NextTab)
+                v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .PrevTab)
+                for digit in 1u64..=9u64 {
+                    v.key(.Char { ch: (48u64 + digit).to_u32() }, ui.Mods { ctrl: true }, .JumpTab { one_based: digit })
+                }
+                v.key(.Char { ch: 92u32 }, ui.Mods { ctrl: true }, .ToggleSplitView)
+                v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .ToggleSplitView)
+                v.key(.F { n: 6u8 }, ui.Mods {}, .SwitchPane)
+                v.key(.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .StartEditPath)
+                v.key(.F { n: 4u8 }, ui.Mods {}, .StartEditPath)
+                v.key(.F { n: 5u8 }, ui.Mods {}, .NavRefresh)
+                v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true }, .FocusSearch { tree_mode: false })
+                v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true, shift: true }, .FocusSearch { tree_mode: true })
+                v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenPalette)
+                v.key(.Left, ui.Mods { opt: true }, .NavBack)
+                v.key(.Right, ui.Mods { opt: true }, .NavForward)
+                v.key(.Up, ui.Mods { opt: true }, .NavUp)
+                v.key(.Up, ui.Mods {}, .KeyMove { delta: -1 })
+                v.key(.Down, ui.Mods {}, .KeyMove { delta: 1 })
+                v.key(.Home, ui.Mods {}, .KeyHome)
+                v.key(.End, ui.Mods {}, .KeyEnd)
+                let page = explorer.ui.file_list.page_rows_for_height(list_view_h).to_i64()
+                v.key(.PageUp, ui.Mods {}, .KeyMove { delta: 0 - page })
+                v.key(.PageDown, ui.Mods {}, .KeyMove { delta: page })
+                v.key(.Enter, ui.Mods {}, .OpenSelected)
+                v.key(.Backspace, ui.Mods {}, .NavUp)
+                v.key(.F { n: 2u8 }, ui.Mods {}, .StartRename)
+                v.key(.Char { ch: 97u32 }, ui.Mods { ctrl: true }, .SelectAll)
+                v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopySelected)
+                v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true, shift: true }, .CopyPath)
+                v.key(.Char { ch: 120u32 }, ui.Mods { ctrl: true }, .CutSelected)
+                v.key(.Char { ch: 118u32 }, ui.Mods { ctrl: true }, .Paste)
+                v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true, shift: true }, .NewFolder)
+                v.key(.Delete, ui.Mods {}, .RecycleSelected)
+                v.key(.Delete, ui.Mods { shift: true }, .RequestDeletePermanent)
             }
-            v.key(.Char { ch: 92u32 }, ui.Mods { ctrl: true }, .ToggleSplitView)
-            v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .ToggleSplitView)
-            v.key(.F { n: 6u8 }, ui.Mods {}, .SwitchPane)
-            v.key(.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .StartEditPath)
-            v.key(.F { n: 4u8 }, ui.Mods {}, .StartEditPath)
-            v.key(.F { n: 5u8 }, ui.Mods {}, .NavRefresh)
-            v.key(.Left, ui.Mods { opt: true }, .NavBack)
-            v.key(.Right, ui.Mods { opt: true }, .NavForward)
-            v.key(.Up, ui.Mods { opt: true }, .NavUp)
-            v.key(.Up, ui.Mods {}, .KeyMove { delta: -1 })
-            v.key(.Down, ui.Mods {}, .KeyMove { delta: 1 })
-            v.key(.Home, ui.Mods {}, .KeyHome)
-            v.key(.End, ui.Mods {}, .KeyEnd)
-            let page = explorer.ui.file_list.page_rows_for_height(list_view_h).to_i64()
-            v.key(.PageUp, ui.Mods {}, .KeyMove { delta: 0 - page })
-            v.key(.PageDown, ui.Mods {}, .KeyMove { delta: page })
-            v.key(.Enter, ui.Mods {}, .OpenSelected)
-            v.key(.Backspace, ui.Mods {}, .NavUp)
-            v.key(.F { n: 2u8 }, ui.Mods {}, .StartRename)
-            v.key(.Char { ch: 97u32 }, ui.Mods { ctrl: true }, .SelectAll)
-            v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopySelected)
-            v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true, shift: true }, .CopyPath)
-            v.key(.Char { ch: 120u32 }, ui.Mods { ctrl: true }, .CutSelected)
-            v.key(.Char { ch: 118u32 }, ui.Mods { ctrl: true }, .Paste)
-            v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true, shift: true }, .NewFolder)
-            v.key(.Delete, ui.Mods {}, .RecycleSelected)
-            v.key(.Delete, ui.Mods { shift: true }, .RequestDeletePermanent)
-        }
 
-        explorer.ui.chrome.draw_titlebar(
-            mut v,
-            p,
-            s.tabs.view_of(),
-            ix,
-            s.caption_inset_right,
-            |i| ShellMsg.SelectTab { index: i },
-            |i| ShellMsg.CloseTab { index: i },
-            .AddTab,
-        )
-
-        explorer.ui.chrome.draw_toolbar(
-            mut v,
-            p,
-            s.theme,
-            current_path,
-            explorer.ui.chrome.ToolbarFlags {
-                can_back,
-                can_forward,
-                can_up,
-                editing_path: s.editing_path,
-                split_view: s.split_view,
-            },
-            s.path_draft,
-            .NavBack,
-            .NavForward,
-            .NavUp,
-            .NavRefresh,
-            |path| ShellMsg.NavigateTo { path: path.clone() },
-            .StartEditPath,
-            |move value| ShellMsg.PathDraftChanged { value },
-            .CommitPath,
-            .CancelEditPath,
-            .NewFolder,
-            .ToggleSplitView,
-            .ToggleTheme,
-        )
-
-        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            explorer.ui.sidebar.draw_sidebar(
+            explorer.ui.chrome.draw_titlebar(
                 mut v,
                 p,
-                current_path,
-                s.known_folders.view_of(),
-                s.drives.view_of(),
-                |path| ShellMsg.NavigateTo { path: path.clone() },
+                s.tabs.view_of(),
+                ix,
+                s.caption_inset_right,
+                |i| ShellMsg.SelectTab { index: i },
+                |i| ShellMsg.CloseTab { index: i },
+                .AddTab,
             )
 
-            v.row("panes", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
-                if s.tabs.len() > 0u64 {
-                    explorer.ui.file_list.draw_pane(
-                        mut v,
-                        "pane_primary",
-                        explorer.ui.file_list.PaneViewData {
-                            pane_label: explorer.core.strings.PANE_1,
-                            pane_path: primary_path,
-                            display: explorer.ui.file_list.PaneDisplay {
-                                show_header: s.split_view,
-                                is_active: !s.split_view || s.active_pane == .Primary,
-                            },
-                            sort: s.tabs[ix].pane.sort,
-                            entries: s.tabs[ix].pane.entries.view_of(),
-                            rename_index: primary_rename_ix,
-                            rename_draft: primary_rename_draft,
-                            list_view_h,
-                        },
-                        s.tabs[ix].pane.selection,
-                        s.clipboard,
-                        s.tabs[ix].pane.error,
-                        s.tabs[ix].pane.vlist,
-                        p,
-                        .FocusPane { pane: .Primary },
-                        |col| ShellMsg.SortBy { pane: .Primary, col },
-                        |row_ix, mods| ShellMsg.SelectRow { pane: .Primary, index: row_ix, mods },
-                        |row_ix| ShellMsg.OpenRow { pane: .Primary, index: row_ix },
-                        |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Primary, index: row_ix, x, y },
-                        |x, y| ShellMsg.OpenBgMenu { pane: .Primary, x, y },
-                        |dy| ShellMsg.ScrollList { pane: .Primary, dy },
-                        |move value| ShellMsg.RenameDraftChanged { value },
-                        |commit| if commit { ShellMsg.CommitRename } else { ShellMsg.CancelRename },
-                    )
-                }
+            explorer.ui.chrome.draw_toolbar(
+                mut v,
+                p,
+                s.theme,
+                current_path,
+                explorer.ui.chrome.ToolbarFlags {
+                    can_back,
+                    can_forward,
+                    can_up,
+                    editing_path: s.editing_path,
+                    split_view: s.split_view,
+                    search_tree: s.search_mode == .RecursiveTree,
+                    search_focused: s.search_focused,
+                },
+                s.path_draft,
+                s.search_query,
+                .NavBack,
+                .NavForward,
+                .NavUp,
+                .NavRefresh,
+                |path| ShellMsg.NavigateTo { path: path.clone() },
+                .StartEditPath,
+                |move value| ShellMsg.PathDraftChanged { value },
+                .CommitPath,
+                .CancelEditPath,
+                |move value| ShellMsg.SearchQueryChanged { value },
+                |toggle_mode| if toggle_mode { ShellMsg.ToggleSearchMode } else { ShellMsg.ClearSearch },
+                .OpenPalette,
+                .NewFolder,
+                .ToggleSplitView,
+                .ToggleTheme,
+            )
 
-                if s.split_view {
-                    v.rect("pane_divider", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
-                    explorer.ui.file_list.draw_pane(
-                        mut v,
-                        "pane_secondary",
-                        explorer.ui.file_list.PaneViewData {
-                            pane_label: explorer.core.strings.PANE_2,
-                            pane_path: secondary_path,
-                            display: explorer.ui.file_list.PaneDisplay {
-                                show_header: true,
-                                is_active: s.active_pane == .Secondary,
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                explorer.ui.sidebar.draw_sidebar(
+                    mut v,
+                    p,
+                    current_path,
+                    s.known_folders.view_of(),
+                    s.drives.view_of(),
+                    s.watch_active,
+                    s.watch_refresh_count,
+                    |path| ShellMsg.NavigateTo { path: path.clone() },
+                )
+
+                v.row("panes", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+                    if s.tabs.len() > 0u64 {
+                        explorer.ui.file_list.draw_pane(
+                            mut v,
+                            "pane_primary",
+                            explorer.ui.file_list.PaneViewData {
+                                pane_label: explorer.core.strings.PANE_1,
+                                pane_path: primary_path,
+                                display: explorer.ui.file_list.PaneDisplay {
+                                    show_header: s.split_view,
+                                    is_active: !s.split_view || s.active_pane == .Primary,
+                                },
+                                sort: s.tabs[ix].pane.sort,
+                                entries: primary_entries.view_of(),
+                                rel_dirs: primary_rels.view_of(),
+                                empty_label: primary_empty_lbl,
+                                rename_index: primary_rename_ix,
+                                rename_draft: primary_rename_draft,
+                                list_view_h,
                             },
-                            sort: s.secondary_pane.sort,
-                            entries: s.secondary_pane.entries.view_of(),
-                            rename_index: secondary_rename_ix,
-                            rename_draft: secondary_rename_draft,
-                            list_view_h,
-                        },
-                        s.secondary_pane.selection,
-                        s.clipboard,
-                        s.secondary_pane.error,
-                        s.secondary_pane.vlist,
-                        p,
-                        .FocusPane { pane: .Secondary },
-                        |col| ShellMsg.SortBy { pane: .Secondary, col },
-                        |row_ix, mods| ShellMsg.SelectRow { pane: .Secondary, index: row_ix, mods },
-                        |row_ix| ShellMsg.OpenRow { pane: .Secondary, index: row_ix },
-                        |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Secondary, index: row_ix, x, y },
-                        |x, y| ShellMsg.OpenBgMenu { pane: .Secondary, x, y },
-                        |dy| ShellMsg.ScrollList { pane: .Secondary, dy },
-                        |move value| ShellMsg.RenameDraftChanged { value },
-                        |commit| if commit { ShellMsg.CommitRename } else { ShellMsg.CancelRename },
-                    )
+                            s.tabs[ix].pane.selection,
+                            s.clipboard,
+                            primary_err,
+                            if side == .Primary && search_active(s) { s.search_vlist } else { s.tabs[ix].pane.vlist },
+                            p,
+                            .FocusPane { pane: .Primary },
+                            |col| ShellMsg.SortBy { pane: .Primary, col },
+                            |row_ix, mods| ShellMsg.SelectRow { pane: .Primary, index: row_ix, mods },
+                            |row_ix| ShellMsg.OpenRow { pane: .Primary, index: row_ix },
+                            |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Primary, index: row_ix, x, y },
+                            |x, y| ShellMsg.OpenBgMenu { pane: .Primary, x, y },
+                            |dy| ShellMsg.ScrollList { pane: .Primary, dy },
+                            |move value| ShellMsg.RenameDraftChanged { value },
+                            |commit| if commit { ShellMsg.CommitRename } else { ShellMsg.CancelRename },
+                        )
+                    }
+
+                    if s.split_view {
+                        v.rect("pane_divider", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
+                        explorer.ui.file_list.draw_pane(
+                            mut v,
+                            "pane_secondary",
+                            explorer.ui.file_list.PaneViewData {
+                                pane_label: explorer.core.strings.PANE_2,
+                                pane_path: secondary_path,
+                                display: explorer.ui.file_list.PaneDisplay {
+                                    show_header: true,
+                                    is_active: s.active_pane == .Secondary,
+                                },
+                                sort: s.secondary_pane.sort,
+                                entries: secondary_entries.view_of(),
+                                rel_dirs: secondary_rels.view_of(),
+                                empty_label: secondary_empty_lbl,
+                                rename_index: secondary_rename_ix,
+                                rename_draft: secondary_rename_draft,
+                                list_view_h,
+                            },
+                            s.secondary_pane.selection,
+                            s.clipboard,
+                            secondary_err,
+                            if side == .Secondary && search_active(s) { s.search_vlist } else { s.secondary_pane.vlist },
+                            p,
+                            .FocusPane { pane: .Secondary },
+                            |col| ShellMsg.SortBy { pane: .Secondary, col },
+                            |row_ix, mods| ShellMsg.SelectRow { pane: .Secondary, index: row_ix, mods },
+                            |row_ix| ShellMsg.OpenRow { pane: .Secondary, index: row_ix },
+                            |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Secondary, index: row_ix, x, y },
+                            |x, y| ShellMsg.OpenBgMenu { pane: .Secondary, x, y },
+                            |dy| ShellMsg.ScrollList { pane: .Secondary, dy },
+                            |move value| ShellMsg.RenameDraftChanged { value },
+                            |commit| if commit { ShellMsg.CommitRename } else { ShellMsg.CancelRename },
+                        )
+                    }
                 }
             }
+
+            explorer.ui.status_bar.draw_status_bar(
+                mut v,
+                p,
+                s.theme,
+                item_count,
+                sel_summary,
+                status_fb,
+                s.status_is_error,
+                free_text,
+            )
         }
 
-        explorer.ui.status_bar.draw_status_bar(
-            mut v,
-            p,
-            s.theme,
-            item_count,
-            sel_summary,
-            s.status_message,
-            s.status_is_error,
-            free_text,
-        )
-    }
+        if s.context_menu is .Some(menu) {
+            explorer.ui.context_menu.draw_context_menu(
+                mut v,
+                p,
+                menu,
+                vp,
+                explorer.ui.context_menu.MenuCallbacks {
+                    on_open: .OpenSelected,
+                    on_rename: .StartRename,
+                    on_copy: .CopySelected,
+                    on_cut: .CutSelected,
+                    on_paste: .Paste,
+                    on_copy_path: .CopyPath,
+                    on_new_folder: .NewFolder,
+                    on_new_file: .NewFile,
+                    on_recycle: .RecycleSelected,
+                    on_delete_permanent: .RequestDeletePermanent,
+                },
+                |_k| .DismissMenu,
+            )
+        }
 
-    if s.context_menu is .Some(menu) {
-        explorer.ui.context_menu.draw_context_menu(
-            mut v,
-            p,
-            menu,
-            vp,
-            explorer.ui.context_menu.MenuCallbacks {
-                on_open: .OpenSelected,
-                on_rename: .StartRename,
-                on_copy: .CopySelected,
-                on_cut: .CutSelected,
-                on_paste: .Paste,
-                on_copy_path: .CopyPath,
-                on_new_folder: .NewFolder,
-                on_new_file: .NewFile,
-                on_recycle: .RecycleSelected,
-                on_delete_permanent: .RequestDeletePermanent,
-            },
-            |_k| .DismissMenu,
-        )
-    }
+        if s.confirm_delete is .Some(confirm) {
+            explorer.ui.context_menu.draw_confirm_delete(
+                mut v,
+                p,
+                confirm.summary,
+                |ok| if ok { ShellMsg.ConfirmDeletePermanent } else { ShellMsg.CancelDeletePermanent },
+            )
+        }
 
-    if s.confirm_delete is .Some(confirm) {
-        explorer.ui.context_menu.draw_confirm_delete(
-            mut v,
-            p,
-            confirm.summary,
-            |ok| if ok { ShellMsg.ConfirmDeletePermanent } else { ShellMsg.CancelDeletePermanent },
-        )
-    }
+        if s.palette is .Some(pal) {
+            explorer.ui.palette.draw_palette(
+                mut v,
+                p,
+                pal,
+                |move value| ShellMsg.PaletteQueryChanged { value },
+                |delta| ShellMsg.PaletteKeyNav { delta },
+                |index| ShellMsg.PaletteExecute { index },
+                |_k| .DismissPalette,
+            )
+        }
     }
 }
 
@@ -853,7 +1117,12 @@ pub fn on(
     mut s: ShellState,
     move msg: ShellMsg,
     move cmds: ui.Cmds<ShellMsg>,
-) -> ui.Cmds<ShellMsg> needs { explorer.services.FsService, explorer.services.ShellService } {
+) -> ui.Cmds<ShellMsg> needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.SearchService,
+    explorer.services.WatchService,
+} {
     match move msg {
         .ToggleTheme => {
             s.theme = s.theme.toggle()
@@ -872,6 +1141,8 @@ pub fn on(
             s.editing_path = false
             s.rename = .None
             s.context_menu = .None
+            reset_search_state(mut s)
+            sync_watches(mut s)
         }
         .SelectTab { index } => {
             if index < s.tabs.len() {
@@ -880,6 +1151,8 @@ pub fn on(
                 s.editing_path = false
                 s.rename = .None
                 s.context_menu = .None
+                reset_search_state(mut s)
+                sync_watches(mut s)
             }
         }
         .CloseTab { index } => {
@@ -892,6 +1165,8 @@ pub fn on(
                 s.editing_path = false
                 s.rename = .None
                 s.context_menu = .None
+                reset_search_state(mut s)
+                sync_watches(mut s)
             }
         }
         .NextTab => {
@@ -900,6 +1175,8 @@ pub fn on(
             s.editing_path = false
             s.rename = .None
             s.context_menu = .None
+            reset_search_state(mut s)
+            sync_watches(mut s)
         }
         .PrevTab => {
             s.active_tab_ix = explorer.core.tabs.prev_tab_index(s.active_tab_ix, s.tabs.len())
@@ -907,6 +1184,8 @@ pub fn on(
             s.editing_path = false
             s.rename = .None
             s.context_menu = .None
+            reset_search_state(mut s)
+            sync_watches(mut s)
         }
         .JumpTab { one_based } => {
             if explorer.core.tabs.jump_tab_index(one_based, s.tabs.len()) is .Some(target_ix) {
@@ -915,6 +1194,8 @@ pub fn on(
                 s.editing_path = false
                 s.rename = .None
                 s.context_menu = .None
+                reset_search_state(mut s)
+                sync_watches(mut s)
             }
         }
         .ToggleSplitView => {
@@ -923,16 +1204,19 @@ pub fn on(
                 s.active_pane = .Primary
             }
             s.context_menu = .None
+            sync_watches(mut s)
         }
         .FocusPane { pane } => {
             if s.active_pane != pane {
                 s.rename = .None
+                reset_search_state(mut s)
             }
             s.active_pane = pane
         }
         .SwitchPane => {
             if s.split_view {
                 s.active_pane = s.active_pane.toggle()
+                reset_search_state(mut s)
             }
         }
         .NavigateTo { path } => {
@@ -957,6 +1241,8 @@ pub fn on(
             s.editing_path = false
             s.rename = .None
             s.context_menu = .None
+            reset_search_state(mut s)
+            sync_watches(mut s)
         }
         .NavForward => {
             if s.split_view && s.active_pane == .Secondary {
@@ -973,6 +1259,8 @@ pub fn on(
             s.editing_path = false
             s.rename = .None
             s.context_menu = .None
+            reset_search_state(mut s)
+            sync_watches(mut s)
         }
         .NavUp => {
             let cur = active_path_of(s)
@@ -985,6 +1273,9 @@ pub fn on(
         }
         .NavRefresh => {
             refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            }
             s.context_menu = .None
         }
         .SortBy { pane, col } => {
@@ -999,14 +1290,17 @@ pub fn on(
             }
         }
         .SelectRow { pane, index, mods } => {
+            let was_search_focused = s.search_focused
             s.active_pane = pane
             s.rename = .None
             s.context_menu = .None
-            match pane {
-                .Primary => {
-                    if s.tabs.len() > 0u64 {
-                        let ix = active_tab_index(s)
-                        if index < s.tabs[ix].pane.entries.len() {
+            s.search_focused = false
+            let entries = active_effective_entries(s)
+            if index < entries.len() {
+                match pane {
+                    .Primary => {
+                        if s.tabs.len() > 0u64 {
+                            let ix = active_tab_index(s)
                             if mods.ctrl {
                                 s.tabs[ix].pane.selection.toggle(index)
                             } else if mods.shift {
@@ -1016,9 +1310,7 @@ pub fn on(
                             }
                         }
                     }
-                }
-                .Secondary => {
-                    if index < s.secondary_pane.entries.len() {
+                    .Secondary => {
                         if mods.ctrl {
                             s.secondary_pane.selection.toggle(index)
                         } else if mods.shift {
@@ -1029,31 +1321,29 @@ pub fn on(
                     }
                 }
             }
+            if was_search_focused {
+                cmds.focus(active_pane_id(s))
+            }
         }
         .SelectAll => {
+            let count = active_effective_entries(s).len()
             if s.split_view && s.active_pane == .Secondary {
-                s.secondary_pane.selection.select_all(s.secondary_pane.entries.len())
+                s.secondary_pane.selection.select_all(count)
             } else if s.tabs.len() > 0u64 {
                 let ix = active_tab_index(s)
-                s.tabs[ix].pane.selection.select_all(s.tabs[ix].pane.entries.len())
+                s.tabs[ix].pane.selection.select_all(count)
             }
         }
         .OpenRow { pane, index } => {
             s.context_menu = .None
+            s.search_focused = false
             open_row_in_pane(mut s, pane, index)
         }
         .OpenSelected => {
             s.context_menu = .None
             let side = active_side(s)
             let sel: Option<u64> = match side {
-                .Primary => {
-                    if s.tabs.len() > 0u64 {
-                        let ix = active_tab_index(s)
-                        focused_or_first(s.tabs[ix].pane.selection)
-                    } else {
-                        .None
-                    }
-                }
+                .Primary => if s.tabs.len() > 0u64 { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) } else { .None }
                 .Secondary => focused_or_first(s.secondary_pane.selection)
             }
             if sel is .Some(index) {
@@ -1061,58 +1351,86 @@ pub fn on(
             }
         }
         .KeyMove { delta } => {
+            let count = active_effective_entries(s).len()
             if s.split_view && s.active_pane == .Secondary {
-                move_selection(mut s.secondary_pane, delta)
-            } else if s.tabs.len() > 0u64 {
-                let ix = active_tab_index(s)
-                move_selection(mut s.tabs[ix].pane, delta)
-            }
-        }
-        .KeyHome => {
-            if s.split_view && s.active_pane == .Secondary {
-                if s.secondary_pane.entries.len() > 0u64 {
-                    s.secondary_pane.selection = explorer.core.selection.SelectionState.single(0u64)
-                    explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, 0u64)
+                move_selection(mut s.secondary_pane, count, delta)
+                if search_active(s) {
+                    if focused_or_first(s.secondary_pane.selection) is .Some(ni) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, ni)
+                    }
                 }
             } else if s.tabs.len() > 0u64 {
                 let ix = active_tab_index(s)
-                if s.tabs[ix].pane.entries.len() > 0u64 {
+                move_selection(mut s.tabs[ix].pane, count, delta)
+                if search_active(s) {
+                    if focused_or_first(s.tabs[ix].pane.selection) is .Some(ni) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, ni)
+                    }
+                }
+            }
+        }
+        .KeyHome => {
+            let count = active_effective_entries(s).len()
+            if count > 0u64 {
+                if s.split_view && s.active_pane == .Secondary {
+                    s.secondary_pane.selection = explorer.core.selection.SelectionState.single(0u64)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, 0u64)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, 0u64)
+                    }
+                } else if s.tabs.len() > 0u64 {
+                    let ix = active_tab_index(s)
                     s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(0u64)
-                    explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, 0u64)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, 0u64)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, 0u64)
+                    }
                 }
             }
         }
         .KeyEnd => {
-            if s.split_view && s.active_pane == .Secondary {
-                let n = s.secondary_pane.entries.len()
-                if n > 0u64 {
-                    s.secondary_pane.selection = explorer.core.selection.SelectionState.single(n - 1u64)
-                    explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, n - 1u64)
-                }
-            } else if s.tabs.len() > 0u64 {
-                let ix = active_tab_index(s)
-                let n = s.tabs[ix].pane.entries.len()
-                if n > 0u64 {
-                    s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(n - 1u64)
-                    explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, n - 1u64)
+            let count = active_effective_entries(s).len()
+            if count > 0u64 {
+                if s.split_view && s.active_pane == .Secondary {
+                    s.secondary_pane.selection = explorer.core.selection.SelectionState.single(count - 1u64)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, count - 1u64)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, count - 1u64)
+                    }
+                } else if s.tabs.len() > 0u64 {
+                    let ix = active_tab_index(s)
+                    s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(count - 1u64)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, count - 1u64)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, count - 1u64)
+                    }
                 }
             }
         }
         .ScrollList { pane, dy } => {
-            match pane {
-                .Primary => {
-                    if s.tabs.len() > 0u64 {
-                        let ix = active_tab_index(s)
-                        let _ = s.tabs[ix].pane.vlist.scroll_by(dy)
+            if active_side(s) == pane && search_active(s) {
+                let _ = s.search_vlist.scroll_by(dy)
+            } else {
+                match pane {
+                    .Primary => {
+                        if s.tabs.len() > 0u64 {
+                            let ix = active_tab_index(s)
+                            let _ = s.tabs[ix].pane.vlist.scroll_by(dy)
+                        }
                     }
-                }
-                .Secondary => {
-                    let _ = s.secondary_pane.vlist.scroll_by(dy)
+                    .Secondary => {
+                        let _ = s.secondary_pane.vlist.scroll_by(dy)
+                    }
                 }
             }
         }
         .StartEditPath => {
             s.editing_path = true
+            s.search_focused = false
             s.rename = .None
             s.context_menu = .None
             s.path_draft = active_path_of(s)
@@ -1157,6 +1475,9 @@ pub fn on(
                 match try explorer.services.FsService.rename_entry(r.from_path, to_path) {
                     .Ok(()) => {
                         refresh_visible_panes(mut s)
+                        if s.search_mode == .RecursiveTree && search_active(s) {
+                            run_recursive_search(mut s)
+                        }
                         if r.pane == .Secondary {
                             if find_entry_index(s.secondary_pane.entries.view_of(), to_path) is .Some(ni) {
                                 s.secondary_pane.selection = explorer.core.selection.SelectionState.single(ni)
@@ -1226,6 +1547,9 @@ pub fn on(
                 match try explorer.services.ShellService.recycle_entries(paths.view_of()) {
                     .Ok(()) => {
                         refresh_visible_panes(mut s)
+                        if s.search_mode == .RecursiveTree && search_active(s) {
+                            run_recursive_search(mut s)
+                        }
                         set_feedback(mut s, explorer.core.strings.MOVED_TO_RECYCLE_BIN, false)
                     }
                     .Err(err) => set_feedback(mut s, fs_error_message(err), true)
@@ -1260,6 +1584,9 @@ pub fn on(
                 }
                 s.confirm_delete = .None
                 refresh_visible_panes(mut s)
+                if s.search_mode == .RecursiveTree && search_active(s) {
+                    run_recursive_search(mut s)
+                }
                 if last_err is .Some(err) {
                     set_feedback(mut s, fs_error_message(err), true)
                 } else {
@@ -1272,17 +1599,19 @@ pub fn on(
         }
         .OpenRowMenu { pane, index, x, y } => {
             s.active_pane = pane
+            s.search_focused = false
+            let eff_len = active_effective_entries(s).len()
             match pane {
                 .Primary => {
                     if s.tabs.len() > 0u64 {
                         let ix = active_tab_index(s)
-                        if index < s.tabs[ix].pane.entries.len() && !s.tabs[ix].pane.selection.is_selected(index) {
+                        if index < eff_len && !s.tabs[ix].pane.selection.is_selected(index) {
                             s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(index)
                         }
                     }
                 }
                 .Secondary => {
-                    if index < s.secondary_pane.entries.len() && !s.secondary_pane.selection.is_selected(index) {
+                    if index < eff_len && !s.secondary_pane.selection.is_selected(index) {
                         s.secondary_pane.selection = explorer.core.selection.SelectionState.single(index)
                     }
                 }
@@ -1305,6 +1634,123 @@ pub fn on(
         }
         .DismissMenu => {
             s.context_menu = .None
+        }
+        .FocusSearch { tree_mode } => {
+            s.search_mode = if tree_mode { .RecursiveTree } else { .DirFilter }
+            s.search_focused = true
+            s.editing_path = false
+            s.context_menu = .None
+            if tree_mode && search_active(s) {
+                run_recursive_search(mut s)
+            }
+            cmds.focus(search_input_id())
+        }
+        .SearchQueryChanged { value } => {
+            s.search_query = move value
+            s.search_focused = true
+            if s.search_mode == .RecursiveTree {
+                run_recursive_search(mut s)
+            } else {
+                s.search_gen += 1u64
+                s.search_results = []
+                s.search_error = .None
+                rebuild_search_vlist(mut s)
+            }
+        }
+        .ToggleSearchMode => {
+            s.search_mode = match s.search_mode {
+                .DirFilter => .RecursiveTree
+                .RecursiveTree => .DirFilter
+            }
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            } else {
+                s.search_gen += 1u64
+                s.search_results = []
+                s.search_error = .None
+                rebuild_search_vlist(mut s)
+            }
+        }
+        .ClearSearch => {
+            reset_search_state(mut s)
+            cmds.focus(active_pane_id(s))
+        }
+        .ApplySearchResults { gen, matches } => {
+            if gen == s.search_gen {
+                let count = matches.len()
+                s.search_results = move matches
+                s.search_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+                s.search_error = .None
+            }
+        }
+        .OpenPalette => {
+            s.context_menu = .None
+            s.editing_path = false
+            s.search_focused = false
+            s.palette = .Some(explorer.ui.palette.PaletteState.open(
+                s.known_folders.view_of(),
+                s.drives.view_of(),
+                s.split_view,
+            ))
+            cmds.focus(palette_input_id())
+        }
+        .PaletteQueryChanged { value } => {
+            let all = explorer.core.search.build_palette_items(
+                s.known_folders.view_of(),
+                s.drives.view_of(),
+                s.split_view,
+            )
+            let filtered = explorer.core.search.filter_palette_items(all.view_of(), value)
+            s.palette = .Some(explorer.ui.palette.PaletteState {
+                query: move value,
+                items: move filtered,
+                selected_ix: 0u64,
+            })
+        }
+        .PaletteKeyNav { delta } => {
+            if std.mem.replace(mut s.palette, .None) is .Some(pal) {
+                let n = pal.items.len()
+                let next_ix: u64 = if n == 0u64 {
+                    0u64
+                } else {
+                    let raw = pal.selected_ix.to_i64() + delta
+                    if raw < 0i64 { n - 1u64 } else if raw >= n.to_i64() { 0u64 } else { raw.to_u64() }
+                }
+                s.palette = .Some(explorer.ui.palette.PaletteState { selected_ix: next_ix, ..pal })
+            }
+        }
+        .PaletteExecute { index } => {
+            if std.mem.replace(mut s.palette, .None) is .Some(pal) {
+                if index < pal.items.len() {
+                    let action = pal.items[index].action.clone()
+                    execute_palette_action(mut s, move action, mut cmds)
+                }
+            }
+        }
+        .DismissPalette => {
+            s.palette = .None
+        }
+        .WatchTick => {
+            let changed_p = explorer.services.WatchService.poll_changed(WATCH_SLOT_PRIMARY)
+            let changed_s = if s.split_view {
+                explorer.services.WatchService.poll_changed(WATCH_SLOT_SECONDARY)
+            } else {
+                false
+            }
+            if changed_p && s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                reload_pane_preserve_state(mut s.tabs[ix].pane)
+            }
+            if changed_s && s.split_view {
+                reload_pane_preserve_state(mut s.secondary_pane)
+            }
+            if changed_p || changed_s {
+                s.watch_refresh_count += 1u64
+                if s.search_mode == .RecursiveTree && search_active(s) {
+                    run_recursive_search(mut s)
+                }
+            }
+            cmds.after(std.time.millis(350), .WatchTick)
         }
         .Noop => ()
     }
