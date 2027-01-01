@@ -258,3 +258,54 @@ test "memory shell service file clipboard roundtrip simulates external copy and 
         assert ShellService.get_clipboard_files().is_empty()
     }
 }
+
+test "memory config service persists state across reads and sample explorer has hidden .env" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let cfg_a = backend.config_handle()
+    provide { FsService.MemoryShared(move fs_a), ConfigService.MemoryShared(move cfg_a) } {
+        let cfg = ConfigService.load_config()
+        assert cfg.theme_dark
+        cfg.show_hidden = true
+        let _ = explorer.core.config.pin_folder(mut cfg, "C:\\Users\\dev\\Documents")
+        assert ConfigService.save_config(cfg)
+
+        let reloaded = ConfigService.load_config()
+        assert reloaded.show_hidden
+        assert explorer.core.config.is_pinned(reloaded, "C:\\Users\\dev\\Documents")
+
+        let entries = FsService.list_dir("C:\\Users\\dev\\Documents\\projects\\explorer")?
+        let has_env = false
+        for e in entries {
+            if e.name == ".env" && e.is_hidden {
+                has_env = true
+            }
+        }
+        assert has_env
+    }
+}
+
+test "live win32 atomic config write and read roundtrip in isolated temp dir" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-cfg-")?
+        defer tmp.close()?
+        let cfg_path = explorer.core.nav.join_path(
+            explorer.core.nav.join_path(tmp.path(), "Blood-Explorer"),
+            "config.json",
+        )
+        let cfg = explorer.core.config.AppConfig.default()
+        cfg.show_hidden = true
+        cfg.theme_dark = false
+        let raw = explorer.core.config.encode_config(cfg)
+        assert explorer.win32.write_file_atomic(cfg_path, raw)
+
+        let .Some(read_back) = explorer.win32.read_file_text(cfg_path) else {
+            assert false
+            return
+        }
+        let decoded = explorer.core.config.decode_config(read_back)
+        assert decoded.show_hidden
+        assert !decoded.theme_dark
+    }
+}

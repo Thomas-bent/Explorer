@@ -46,6 +46,54 @@ priv fn draw_known_folder_row<Msg>(
     }
 }
 
+priv fn draw_pinned_row<Msg>(
+    mut v: ui.View<Msg>,
+    index: u64,
+    folder: explorer.core.config.PinnedFolder,
+    active: bool,
+    p: explorer.ui.tokens.Palette,
+    row_st: ui.StyleId,
+    text_st: ui.StyleId,
+    accent_bar_st: ui.StyleId,
+    unpin_st: ui.StyleId,
+    move nav_msg: Msg,
+    move unpin_msg: Msg,
+) {
+    let icon_color = if active { p.accent_ink } else { p.text2 }
+    v.row_at(
+        "pin",
+        index,
+        ui.Box {
+            h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+            gap: explorer.ui.tokens.SPACE_1,
+            align: .Center,
+            style: row_st,
+            pad: ui.Insets { left: explorer.ui.tokens.SPACE_2, right: explorer.ui.tokens.SPACE_1, top: 0.0, bottom: 0.0 },
+        },
+    ) { mut v =>
+        v.on_click(move nav_msg)
+        if active {
+            v.rect("active_bar", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(14.0), style: accent_bar_st })
+        }
+        explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
+        v.text_box("name", folder.label, .Fill, .Hug, text_st)
+        let csz = explorer.ui.tokens.TAB_CLOSE_SIZE
+        v.row(
+            "unpin",
+            ui.Box {
+                w: ui.Sizing.fixed(csz),
+                h: ui.Sizing.fixed(csz),
+                align: .Center,
+                justify: .Center,
+                style: unpin_st,
+            },
+        ) { mut v =>
+            v.on_click(move unpin_msg)
+            explorer.ui.icons.icon(mut v, "x", .Close, p.text3)
+        }
+    }
+}
+
 priv fn draw_drive_row<Msg>(
     mut v: ui.View<Msg>,
     index: u64,
@@ -97,11 +145,13 @@ pub fn draw_sidebar<Msg>(
     p: explorer.ui.tokens.Palette,
     active_path: str,
     known_folders: [explorer.core.model.KnownFolder],
+    pinned_folders: [explorer.core.config.PinnedFolder],
     drives: [explorer.core.model.DriveInfo],
     watch_active: bool,
     watch_refresh_count: u64,
     drop_target_dir: Option<str>,
     on_navigate: |str| -> Msg,
+    on_unpin: |str| -> Msg,
 ) {
     let sidebar_st = v.style(explorer.ui.tokens.style_sidebar(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
@@ -109,6 +159,7 @@ pub fn draw_sidebar<Msg>(
     let item_st = v.style(explorer.ui.tokens.style_nav_item(p))
     let item_active_st = v.style(explorer.ui.tokens.style_nav_item_active(p))
     let drop_st = v.style(explorer.ui.tokens.style_drop_target(p))
+    let unpin_st = v.style(explorer.ui.tokens.style_tab_close(p))
     let text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
     let text2_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
     let meta_tab_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
@@ -164,6 +215,35 @@ pub fn draw_sidebar<Msg>(
             }
 
             v.rect("sb_gap", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.SPACE_2) })
+
+            if pinned_folders.len() > 0u64 {
+                v.col("pinned", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
+                    draw_section_label(mut v, "pin_hdr", explorer.core.strings.PINNED_SECTION, section_st)
+                    for i in 0..pinned_folders.len() {
+                        let pf = pinned_folders[i]
+                        let is_act = paths_match(active_path, pf.path)
+                        let is_drop = match drop_target_dir {
+                            .Some(td) => paths_match(td, pf.path)
+                            .None => false
+                        }
+                        let row_st = if is_drop { drop_st } else if is_act { item_active_st } else { item_st }
+                        draw_pinned_row(
+                            mut v,
+                            i,
+                            pf,
+                            is_act,
+                            p,
+                            row_st,
+                            if is_act { text_st } else { text2_st },
+                            accent_bar_st,
+                            unpin_st,
+                            on_navigate(pf.path),
+                            on_unpin(pf.path),
+                        )
+                    }
+                }
+                v.rect("sb_pin_gap", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.SPACE_2) })
+            }
 
             v.col("drives", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
                 draw_section_label(mut v, "drives_hdr", explorer.core.strings.DRIVES, section_st)

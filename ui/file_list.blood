@@ -177,6 +177,8 @@ pub fn draw_pane<Msg>(
     let row_sel_st = v.style(explorer.ui.tokens.style_row_selected(p, data.display.is_active))
     let row_cut_st = v.style(explorer.ui.tokens.style_cut_row(p))
     let row_cut_sel_st = v.style(explorer.ui.tokens.style_cut_row_selected(p, data.display.is_active))
+    let row_hidden_st = v.style(explorer.ui.tokens.style_hidden_row(p))
+    let row_hidden_sel_st = v.style(explorer.ui.tokens.style_hidden_row_selected(p, data.display.is_active))
     let name_folder_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
     let name_file_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
     let rename_field_st = v.style(explorer.ui.tokens.style_input_focused(p))
@@ -281,6 +283,7 @@ pub fn draw_pane<Msg>(
                     let entry = data.entries[i]
                     let is_sel = selection.is_selected(i)
                     let is_cut = clipboard.contains_cut_path(entry.full_path)
+                    let is_hidden_entry = entry.is_hidden || entry.is_system
                     let is_renaming = data.rename_index == .Some(i)
                     let is_folder = entry.kind == .Folder
                     let row_is_drop = is_folder && match data.drop_target_dir {
@@ -291,6 +294,8 @@ pub fn draw_pane<Msg>(
                         pane_drop_st
                     } else if is_cut {
                         if is_sel { row_cut_sel_st } else { row_cut_st }
+                    } else if is_hidden_entry {
+                        if is_sel { row_hidden_sel_st } else { row_hidden_st }
                     } else if is_sel {
                         row_sel_st
                     } else {

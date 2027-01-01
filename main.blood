@@ -10,25 +10,27 @@ pub fn main() -> u8 {
         explorer.services.SearchService.Live,
         explorer.services.WatchService.Live,
         explorer.services.WindowChromeService.Live,
+        explorer.services.ConfigService.Live,
         ui.WindowHost,
     } {
+        let boot_cfg = explorer.services.ConfigService.load_config()
         let mode = ui.SurfaceMode.Standard {
             unified_toolbar: true,
             min_w_pt: explorer.ui.tokens.WINDOW_MIN_W,
             min_h_pt: explorer.ui.tokens.WINDOW_MIN_H,
         }
         let sh = ui.Window.open(
-            explorer.ui.tokens.WINDOW_DEFAULT_W,
-            explorer.ui.tokens.WINDOW_DEFAULT_H,
+            boot_cfg.window_w,
+            boot_cfg.window_h,
             explorer.core.strings.APP_TITLE,
-            .Dark,
+            if boot_cfg.theme_dark { .Dark } else { .Light },
             mode,
         )
         if !sh.is_open() { return 2u8 }
         defer sh.close()
         let scene = ui.Scene.new<explorer.ui.shell.ShellMsg>(
-            explorer.ui.tokens.WINDOW_DEFAULT_W,
-            explorer.ui.tokens.WINDOW_DEFAULT_H,
+            boot_cfg.window_w,
+            boot_cfg.window_h,
         )
         let state = explorer.ui.shell.ShellState.initial()
         state.host_handle = sh.host_handle()

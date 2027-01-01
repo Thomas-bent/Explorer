@@ -18,6 +18,7 @@ priv fn route_input_meta(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
     let done = false
@@ -51,6 +52,7 @@ priv fn click_node_mods(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -70,6 +72,7 @@ priv fn click_node(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     click_node_mods(mut w, mut s, id, ui.Mods {})
 }
@@ -84,6 +87,7 @@ priv fn right_click_node(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -105,6 +109,7 @@ priv fn send_key(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     route_input_meta(
         mut w,
@@ -123,6 +128,7 @@ priv fn dispatch(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
     let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
@@ -143,6 +149,7 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -222,6 +229,7 @@ test "shell live watch auto-refreshes pane while preserving selection" {
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         assert s.watch_active
@@ -260,6 +268,7 @@ test "shell command palette opens via Ctrl+K, filters, navigates, toggles split/
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -313,6 +322,7 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -383,6 +393,7 @@ test "shell titlebar tabs sync HTCLIENT hit rects, respect caption zone, and lin
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         s.host_handle = 42u64
@@ -482,6 +493,7 @@ test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V past
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -537,6 +549,7 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -609,5 +622,164 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         route_input_meta(mut w, mut s, ui.Input.Up { x: sx, y: sy }, ui.engine.InputMeta { time_ns: t + 2_020_000_000u64 })
         assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\Empty\\notes-app")
         assert !explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\notes-app")
+    }
+}
+
+test "shell Ctrl+H toggles hidden files visibility, preserves dimmed style, and passes layout lint" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Hidden .env is omitted by default in explorer folder (7 visible items).
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        assert !s.show_hidden
+        assert s.tabs[0u64].pane.entries.len() == 7u64
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        // Ctrl+H (cmd: true on Windows) shows hidden .env (8 items).
+        send_key(mut w, mut s, .Char { ch: 104u32 }, ui.Mods { cmd: true })
+        assert s.show_hidden
+        assert s.tabs[0u64].pane.entries.len() == 8u64
+        let found_env = false
+        for e in s.tabs[0u64].pane.entries {
+            if e.name == ".env" && e.is_hidden {
+                found_env = true
+            }
+        }
+        assert found_env
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Second Ctrl+H hides .env again.
+        send_key(mut w, mut s, .Char { ch: 104u32 }, ui.Mods { cmd: true })
+        assert !s.show_hidden
+        assert s.tabs[0u64].pane.entries.len() == 7u64
+
+        // Command Palette also exposes Show hidden files (via Ctrl+K).
+        send_key(mut w, mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+        dispatch(mut s, .PaletteQueryChanged { value: "hidden" })
+        dispatch(mut s, .PaletteExecute { index: 0u64 })
+        assert s.show_hidden
+        assert s.tabs[0u64].pane.entries.len() == 8u64
+    }
+}
+
+test "shell pin and unpin Quick access folders, drag onto pinned row, and lint cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Pin Empty folder via background context menu.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        dispatch(mut s, .OpenBgMenu { pane: .Primary, x: 300.0, y: 200.0 })
+        assert s.context_menu is .Some(m) && m.pin_visible && !m.pin_is_pinned
+        dispatch(mut s, .TogglePinMenuTarget)
+        assert s.pinned_folders.len() == 1u64
+        assert s.pinned_folders[0u64].path == "C:\\Users\\dev\\Documents\\Empty"
+
+        // Re-pinning same folder (case-insensitive) via TogglePinPath unpins it, so test dedup via NavigateTo + pin another.
+        dispatch(mut s, .TogglePinPath { path: "c:\\users\\dev\\downloads" })
+        assert s.pinned_folders.len() == 2u64
+
+        // Render with Pinned section visible and assert layout lint == 0.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects" })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Drag notes-app folder onto pinned Empty row in sidebar.
+        let list = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list")
+        let notes_rect = node_rect(w, list.child("row").index(1u64))
+        let pin0_rect = node_rect(w, ui.key("win_stack").child("root").child("body").child("sidebar_wrap").child("sidebar_col").child("pinned").child("pin").index(0u64))
+        let t = w.now_ns + 1_000_000_000u64
+        route_input_meta(mut w, mut s, ui.Input.Down { x: notes_rect.x + 40.0, y: notes_rect.y + 16.0 }, ui.engine.InputMeta { time_ns: t })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: pin0_rect.x + 40.0, y: pin0_rect.y + 14.0 }, ui.engine.InputMeta { time_ns: t + 10_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Up { x: pin0_rect.x + 40.0, y: pin0_rect.y + 14.0 }, ui.engine.InputMeta { time_ns: t + 20_000_000u64 })
+        assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\Empty\\notes-app")
+
+        // Click inline `x` unpin button on pinned row 0.
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, ui.key("win_stack").child("root").child("body").child("sidebar_wrap").child("sidebar_col").child("pinned").child("pin").index(0u64).child("unpin"))
+        assert s.pinned_folders.len() == 1u64
+        assert explorer.core.listing.cmp_ascii_ci(s.pinned_folders[0u64].path, "C:\\Users\\dev\\Downloads") == .Equal
+    }
+}
+
+test "shell persists theme, tabs, split view, sort, hidden files, and pinned folders across restart" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+    } {
+        let s1 = explorer.ui.shell.ShellState.initial()
+        dispatch(mut s1, .ToggleTheme)
+        dispatch(mut s1, .ToggleHidden)
+        dispatch(mut s1, .ToggleSplitView)
+        dispatch(mut s1, .AddTab)
+        dispatch(mut s1, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
+        dispatch(mut s1, .SortBy { pane: .Primary, col: .Size })
+        dispatch(mut s1, .TogglePinPath { path: "C:\\Users\\dev\\Documents\\Empty" })
+
+        // Simulate app restart by creating a fresh ShellState.initial() on the same ConfigService store.
+        let s2 = explorer.ui.shell.ShellState.initial()
+        assert s2.theme == .Light
+        assert s2.show_hidden
+        assert s2.split_view
+        assert s2.tabs.len() == 2u64
+        assert s2.active_tab_ix == 1u64
+        assert explorer.core.nav.current(s2.tabs[1u64].pane.history) == "C:\\Users\\dev\\Downloads"
+        assert s2.tabs[1u64].pane.sort.col == .Size
+        assert s2.pinned_folders.len() == 1u64
+        assert s2.pinned_folders[0u64].path == "C:\\Users\\dev\\Documents\\Empty"
     }
 }

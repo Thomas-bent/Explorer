@@ -40,6 +40,8 @@ pub extern service WinFsSys {
     fn watch_slot_raw(slot: u32, path: [u8]) -> i32 = "explorer_win_watch_slot"
     fn watch_poll_raw(slot: u32) -> i32 = "explorer_win_watch_poll"
     fn watch_close_raw(slot: u32) = "explorer_win_watch_close"
+    fn read_file_text_raw(path: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_read_file_text"
+    fn write_file_atomic_raw(path: [u8], data: [u8]) -> i32 = "explorer_win_write_file_atomic"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

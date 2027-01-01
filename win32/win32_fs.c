@@ -1149,3 +1149,133 @@ void explorer_win_clear_clipboard_files(void) {
     }
     CloseClipboard();
 }
+
+// Reads a UTF-8 file (up to 1 MiB) into out_buf.
+// Returns 0 ok, 1 missing/unreadable/too large, 2 buffer too small (*out_len = required).
+int32_t explorer_win_read_file_text(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!path_utf8 || path_len == 0) {
+        return 1;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > (1024LL * 1024LL)) {
+        CloseHandle(h);
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    size_t fsize = (size_t)size.QuadPart;
+    if (out_len) *out_len = (uint64_t)fsize;
+    if (fsize > out_cap || (fsize > 0 && !out_buf)) {
+        CloseHandle(h);
+        SetThreadErrorMode(old_mode, NULL);
+        return 2;
+    }
+    size_t total_read = 0;
+    while (total_read < fsize) {
+        DWORD got = 0;
+        if (!ReadFile(h, out_buf + total_read, (DWORD)(fsize - total_read), &got, NULL) || got == 0) {
+            CloseHandle(h);
+            SetThreadErrorMode(old_mode, NULL);
+            return 1;
+        }
+        total_read += (size_t)got;
+    }
+    CloseHandle(h);
+    SetThreadErrorMode(old_mode, NULL);
+    return 0;
+}
+
+// Atomically writes UTF-8 text to path_utf8 (creating parent dir if needed).
+// Returns 0 on success, 1 on failure.
+int32_t explorer_win_write_file_atomic(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    const uint8_t *data,
+    size_t data_len
+) {
+    if (!path_utf8 || path_len == 0) {
+        return 1;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 4);
+    if (!wpath) {
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+
+    // Ensure immediate parent directory exists.
+    size_t wlen = wcslen(wpath);
+    wchar_t *last_sep = NULL;
+    for (size_t i = 0; i < wlen; i++) {
+        if (wpath[i] == L'\\' || wpath[i] == L'/') {
+            last_sep = wpath + i;
+        }
+    }
+    if (last_sep && last_sep > wpath + 2) {
+        wchar_t saved = *last_sep;
+        *last_sep = L'\0';
+        CreateDirectoryW(wpath, NULL);
+        *last_sep = saved;
+    }
+
+    wchar_t *wtmp = (wchar_t *)malloc((wlen + 5u) * sizeof(wchar_t));
+    if (!wtmp) {
+        free(wpath);
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    memcpy(wtmp, wpath, wlen * sizeof(wchar_t));
+    memcpy(wtmp + wlen, L".tmp", 5u * sizeof(wchar_t));
+
+    HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(wtmp);
+        free(wpath);
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    size_t written_total = 0;
+    int ok = 1;
+    while (written_total < data_len) {
+        DWORD wrote = 0;
+        if (!WriteFile(h, data + written_total, (DWORD)(data_len - written_total), &wrote, NULL) || wrote == 0) {
+            ok = 0;
+            break;
+        }
+        written_total += (size_t)wrote;
+    }
+    if (ok) {
+        FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+    if (ok) {
+        if (!MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            ok = 0;
+            DeleteFileW(wtmp);
+        }
+    } else {
+        DeleteFileW(wtmp);
+    }
+    free(wtmp);
+    free(wpath);
+    SetThreadErrorMode(old_mode, NULL);
+    return ok ? 0 : 1;
+}
