@@ -47,3 +47,13 @@ pub fn read_file_head(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { WinF
     buf.truncate(out_len)
     .Some(move buf)
 }
+
+/// Writes raw bytes to `path`, creating missing parent directories recursively.
+pub fn write_file_bytes(path: str, data: [u8]) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let path_b = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.write_file_bytes_raw(path_b.view_of(), data, mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}

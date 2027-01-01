@@ -156,6 +156,9 @@ pub enum ShellMsg {
     CancelDeletePermanent
     OpenRowMenu { pane: explorer.core.tabs.ActivePane, index: u64, x: f32, y: f32 }
     OpenBgMenu { pane: explorer.core.tabs.ActivePane, x: f32, y: f32 }
+    OpenArchiveMenu
+    ExtractHereMenu
+    ExtractToFolderMenu
     OpenInTerminalMenu
     RevealInExplorerMenu
     ShowPropertiesMenu
@@ -209,11 +212,40 @@ priv fn fs_error_message(err: explorer.core.model.FsError) -> str {
     }
 }
 
-priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) needs { explorer.services.FsService } {
+priv fn is_archive_entry(entry: explorer.core.model.FileEntry) -> bool {
+    entry.kind == .File && (explorer.core.archive.is_archive_extension(entry.extension) || explorer.core.archive.is_archive_file_name(entry.name))
+}
+
+priv fn list_path_entries(
+    path: str,
+    show_hidden: bool,
+) -> Vec<explorer.core.model.FileEntry> needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} fails { explorer.core.model.FsError } {
+    let raw_list = if explorer.core.archive.split_archive_path(path) is .Some((arch_file, inner_dir)) {
+        explorer.services.ArchiveService.list_archive(arch_file, inner_dir)?
+    } else {
+        explorer.services.FsService.list_dir(explorer.core.nav.normalize_path(path))?
+    }
+    explorer.core.config.filter_hidden(raw_list.view_of(), show_hidden)
+}
+
+priv fn path_exists_for_restore(path: str) -> bool needs { explorer.services.FsService } {
+    if explorer.core.archive.split_archive_path(path) is .Some((arch_file, _)) {
+        explorer.services.FsService.exists(arch_file)
+    } else {
+        explorer.services.FsService.exists(path)
+    }
+}
+
+priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     let norm = explorer.core.nav.normalize_path(path)
-    match try explorer.services.FsService.list_dir(norm) {
-        .Ok(raw_list) => {
-            let list = explorer.core.config.filter_hidden(raw_list.view_of(), show_hidden)
+    match try list_path_entries(norm, show_hidden) {
+        .Ok(list) => {
             explorer.core.listing.sort_entries(mut list, pane.sort)
             let count = list.len()
             pane.vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
@@ -235,16 +267,18 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) ne
 }
 
 /// Reloads a pane while preserving selected entry path and `ui.VList` scroll offset.
-priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs { explorer.services.FsService } {
+priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     let cur = explorer.core.nav.current(pane.history)
     let prev_anchor = pane.vlist.anchor
     let prev_path: Option<str> = match focused_or_first(pane.selection) {
         .Some(i) => if i < pane.entries.len() { .Some(pane.entries[i].full_path.clone()) } else { .None }
         .None => .None
     }
-    match try explorer.services.FsService.list_dir(cur) {
-        .Ok(raw_list) => {
-            let list = explorer.core.config.filter_hidden(raw_list.view_of(), show_hidden)
+    match try list_path_entries(cur, show_hidden) {
+        .Ok(list) => {
             explorer.core.listing.sort_entries(mut list, pane.sort)
             let count = list.len()
             let next_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
@@ -297,7 +331,10 @@ priv fn existing_entry_names(entries: [explorer.core.model.FileEntry]) -> Vec<st
     out
 }
 
-priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden: bool) -> PaneState needs { explorer.services.FsService } {
+priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden: bool) -> PaneState needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     let norm = explorer.core.nav.normalize_path(path)
     let pane = PaneState {
         history: explorer.core.nav.history_new(norm),
@@ -359,6 +396,7 @@ pub fn ShellState.initial() -> ShellState needs {
     explorer.services.WatchService,
     explorer.services.ConfigService,
     explorer.services.PreviewService,
+    explorer.services.ArchiveService,
 } {
     let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
@@ -372,7 +410,7 @@ pub fn ShellState.initial() -> ShellState needs {
     let next_id: u64 = 1u64
     for raw in cfg.tab_paths {
         let norm = explorer.core.nav.normalize_path(raw)
-        if !norm.is_empty() && explorer.services.FsService.exists(norm) {
+        if !norm.is_empty() && path_exists_for_restore(norm) {
             tabs.push(TabItem {
                 id: next_id,
                 title: explorer.core.nav.folder_name(norm),
@@ -393,7 +431,7 @@ pub fn ShellState.initial() -> ShellState needs {
     let start_dir = explorer.core.nav.current(tabs[active_ix].pane.history)
 
     let sec_norm = explorer.core.nav.normalize_path(cfg.secondary_path)
-    let secondary_dir = if !sec_norm.is_empty() && explorer.services.FsService.exists(sec_norm) {
+    let secondary_dir = if !sec_norm.is_empty() && path_exists_for_restore(sec_norm) {
         sec_norm
     } else if drives.len() > 0u64 {
         drives[0u64].root_path.clone()
@@ -523,16 +561,36 @@ priv fn rebuild_search_vlist(mut s: ShellState) {
     s.search_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
 }
 
+priv fn watch_target_for(path: str) -> Option<str> {
+    if explorer.core.archive.split_archive_path(path) is .Some((arch_file, _)) {
+        explorer.core.nav.parent_path(arch_file)
+    } else {
+        .Some(path.clone())
+    }
+}
+
 priv fn sync_watches(mut s: ShellState) needs { explorer.services.WatchService } {
     let primary_ok = if s.tabs.len() > 0u64 {
         let p = explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history)
-        explorer.services.WatchService.watch_slot(WATCH_SLOT_PRIMARY, p)
+        match watch_target_for(p) {
+            .Some(wp) => explorer.services.WatchService.watch_slot(WATCH_SLOT_PRIMARY, wp)
+            .None => {
+                explorer.services.WatchService.unwatch_slot(WATCH_SLOT_PRIMARY)
+                false
+            }
+        }
     } else {
         false
     }
     if s.split_view {
         let sp = explorer.core.nav.current(s.secondary_pane.history)
-        let sec_ok = explorer.services.WatchService.watch_slot(WATCH_SLOT_SECONDARY, sp)
+        let sec_ok = match watch_target_for(sp) {
+            .Some(wsp) => explorer.services.WatchService.watch_slot(WATCH_SLOT_SECONDARY, wsp)
+            .None => {
+                explorer.services.WatchService.unwatch_slot(WATCH_SLOT_SECONDARY)
+                false
+            }
+        }
         s.watch_active = primary_ok || sec_ok
     } else {
         explorer.services.WatchService.unwatch_slot(WATCH_SLOT_SECONDARY)
@@ -627,13 +685,21 @@ priv fn selection_summary(pane: PaneState, entries: [explorer.core.model.FileEnt
     }
 }
 
-priv fn navigate_pane(mut pane: PaneState, raw_path: str, show_hidden: bool) needs { explorer.services.FsService } {
+priv fn navigate_pane(mut pane: PaneState, raw_path: str, show_hidden: bool) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     let norm = explorer.core.nav.normalize_path(raw_path)
     explorer.core.nav.push(mut pane.history, norm)
     load_dir_into_pane(mut pane, norm, show_hidden)
 }
 
-priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService, explorer.services.WatchService, explorer.services.ConfigService } {
+priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
+    explorer.services.FsService,
+    explorer.services.WatchService,
+    explorer.services.ConfigService,
+    explorer.services.ArchiveService,
+} {
     let norm = explorer.core.nav.normalize_path(raw_path)
     if s.split_view && s.active_pane == .Secondary {
         navigate_pane(mut s.secondary_pane, norm, s.show_hidden)
@@ -647,7 +713,10 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.
     persist_config(s)
 }
 
-priv fn refresh_visible_panes(mut s: ShellState) needs { explorer.services.FsService } {
+priv fn refresh_visible_panes(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
         reload_pane_preserve_state(mut s.tabs[ix].pane, s.show_hidden)
@@ -720,7 +789,13 @@ priv fn open_row_in_pane(
     mut s: ShellState,
     pane_side: explorer.core.tabs.ActivePane,
     index: u64,
-) needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService, explorer.services.ConfigService } {
+) needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.WatchService,
+    explorer.services.ConfigService,
+    explorer.services.ArchiveService,
+} {
     let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
         .Primary => {
             if s.tabs.len() == 0u64 { return }
@@ -736,6 +811,13 @@ priv fn open_row_in_pane(
     if entries[index].kind == .Folder {
         s.active_pane = pane_side
         navigate_active_pane(mut s, entries[index].full_path.clone())
+    } else if is_archive_entry(entries[index]) && !explorer.core.archive.is_archive_path(entries[index].full_path) {
+        s.active_pane = pane_side
+        navigate_active_pane(mut s, explorer.core.archive.join_archive_path(entries[index].full_path, ""))
+    } else if explorer.core.archive.is_archive_path(entries[index].full_path) {
+        s.active_pane = pane_side
+        s.preview_open = true
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, false)
     } else {
         match try explorer.services.ShellService.open_default(entries[index].full_path.clone()) {
             .Ok(()) => set_feedback(mut s, "", false)
@@ -782,6 +864,10 @@ priv fn rename_input_id(pane: explorer.core.tabs.ActivePane, row_ix: u64) -> ui.
 }
 
 priv fn begin_rename_on_active(mut s: ShellState, mut cmds: ui.Cmds<ShellMsg>) {
+    if explorer.core.archive.is_archive_path(active_path_of(s)) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
     let side = active_side(s)
     let entries = active_effective_entries(s)
     let sel_ix: Option<u64> = match side {
@@ -802,8 +888,15 @@ priv fn begin_rename_on_active(mut s: ShellState, mut cmds: ui.Cmds<ShellMsg>) {
     }
 }
 
-priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<ShellMsg>) needs { explorer.services.FsService } {
+priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<ShellMsg>) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
     let dir = active_path_of(s)
+    if explorer.core.archive.is_archive_path(dir) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
     let existing = if s.split_view && s.active_pane == .Secondary {
         existing_entry_names(s.secondary_pane.entries.view_of())
     } else if s.tabs.len() > 0u64 {
@@ -860,7 +953,16 @@ priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<Sh
     }
 }
 
-priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService, explorer.services.ShellService } {
+priv fn paste_into_active(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.ArchiveService,
+} {
+    let dest_dir = active_path_of(s)
+    if explorer.core.archive.is_archive_path(dest_dir) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
     let os_clip = explorer.services.ShellService.get_clipboard_files()
     let clip = if !os_clip.is_empty() {
         move os_clip
@@ -869,7 +971,6 @@ priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService
     } else {
         return
     }
-    let dest_dir = active_path_of(s)
     let existing = if s.split_view && s.active_pane == .Secondary {
         existing_entry_names(s.secondary_pane.entries.view_of())
     } else if s.tabs.len() > 0u64 {
@@ -1073,7 +1174,20 @@ priv fn execute_drop(
     paths: [str],
     target_dir: str,
     copy_mode: bool,
-) needs { explorer.services.FsService } {
+) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
+    if explorer.core.archive.is_archive_path(target_dir) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
+    for sp in paths {
+        if explorer.core.archive.is_archive_path(sp) {
+            set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+            return
+        }
+    }
     if !explorer.core.selection.can_drop_paths_onto_dir(paths, target_dir, copy_mode) {
         set_feedback(mut s, explorer.core.strings.DROP_INVALID_TARGET, true)
         return
@@ -1250,7 +1364,34 @@ priv fn focused_item_or_dir(s: ShellState) -> str {
     }
 }
 
-priv fn sync_preview(mut s: ShellState) needs { explorer.services.PreviewService } {
+priv fn load_archive_entry_preview(
+    entry: explorer.core.model.FileEntry,
+    arch_file: str,
+    inner_path: str,
+) -> explorer.core.preview.PreviewData needs { explorer.services.ArchiveService } {
+    let is_img = explorer.core.preview.is_image_extension(entry.extension)
+    let cap: u64 = if is_img { 4u64 * 1024u64 * 1024u64 } else { 64u64 * 1024u64 }
+    let bytes = match try explorer.services.ArchiveService.read_archive_entry(arch_file, inner_path, cap) {
+        .Ok(b) => move b
+        .Err(_) => return explorer.core.preview.PreviewData.from_entry(entry, .Error { message: explorer.core.strings.ARCHIVE_BAD }),
+    }
+    if is_img {
+        if explorer.core.preview.decode_image_preview(bytes.view_of(), 512u32) is .Some((ow, oh, tw, th, rgba, fmt)) {
+            return explorer.core.preview.PreviewData.from_entry(entry, .Image { width: ow, height: oh, tex_w: tw, tex_h: th, rgba, format: fmt })
+        }
+    }
+    if explorer.core.preview.extract_text_preview(bytes.view_of(), 80u64, 140u64) is .Some((lines, total, trunc)) {
+        return explorer.core.preview.PreviewData.from_entry(entry, .Text { lines, total_lines: total, truncated: trunc })
+    }
+    explorer.core.preview.PreviewData.from_entry(entry, .Binary {
+        header_hex: explorer.core.preview.format_hex_header(bytes.view_of(), 32u64),
+    })
+}
+
+priv fn sync_preview(mut s: ShellState) needs {
+    explorer.services.PreviewService,
+    explorer.services.ArchiveService,
+} {
     if !s.preview_open {
         if !(s.preview.kind is .Empty) {
             s.preview = explorer.core.preview.PreviewData.empty()
@@ -1284,8 +1425,73 @@ priv fn sync_preview(mut s: ShellState) needs { explorer.services.PreviewService
         return
     }
     s.preview_modified_s = entry.modified_unix_s
+    if entry.kind == .File {
+        if explorer.core.archive.split_archive_path(entry.full_path) is .Some((arch_file, inner_path)) {
+            s.preview = load_archive_entry_preview(entry, arch_file, inner_path)
+            s.preview_dirty_upload = true
+            return
+        }
+    }
     s.preview = explorer.services.PreviewService.load_preview(entry)
     s.preview_dirty_upload = true
+}
+
+priv fn archive_file_for_extract(s: ShellState) -> Option<str> {
+    if s.context_menu is .Some(menu) {
+        match menu.target {
+            .Row { pane, index } => {
+                let entries: Vec<explorer.core.model.FileEntry> = match pane {
+                    .Primary => if s.tabs.len() > 0u64 {
+                        let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+                        e
+                    } else { [] }
+                    .Secondary => {
+                        let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+                        e
+                    }
+                }
+                if index < entries.len() && is_archive_entry(entries[index]) {
+                    return .Some(entries[index].full_path.clone())
+                }
+            }
+            .Background { .. } => ()
+        }
+    }
+    if explorer.core.archive.split_archive_path(active_path_of(s)) is .Some((arch_file, _)) {
+        return .Some(arch_file)
+    }
+    let side = active_side(s)
+    let entries = active_effective_entries(s)
+    let sel_ix: Option<u64> = match side {
+        .Primary => if s.tabs.len() > 0u64 { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) } else { .None }
+        .Secondary => focused_or_first(s.secondary_pane.selection)
+    }
+    if sel_ix is .Some(i) && i < entries.len() && is_archive_entry(entries[i]) {
+        return .Some(entries[i].full_path.clone())
+    }
+    .None
+}
+
+priv fn run_extract(
+    mut s: ShellState,
+    arch_file: str,
+    to_subfolder: bool,
+) needs {
+    explorer.services.FsService,
+    explorer.services.ArchiveService,
+} {
+    let dest_dir = if to_subfolder {
+        explorer.core.archive.default_extract_folder(arch_file)
+    } else {
+        explorer.core.nav.parent_path(arch_file) ?? active_path_of(s)
+    }
+    match try explorer.services.ArchiveService.extract_archive(arch_file, dest_dir) {
+        .Ok(n) => {
+            refresh_visible_panes(mut s)
+            set_feedback(mut s, "${explorer.core.strings.EXTRACTED_STATUS} ${n} ${explorer.core.strings.STATUS_ITEMS}", false)
+        }
+        .Err(_) => set_feedback(mut s, explorer.core.strings.ARCHIVE_BAD, true)
+    }
 }
 
 priv fn clamp_col_widths_for_pane(s: ShellState, raw: explorer.core.config.ColumnWidths) -> explorer.core.config.ColumnWidths {
@@ -1318,6 +1524,7 @@ priv fn execute_palette_action(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.ArchiveService,
 } {
     match move action {
         .ToggleHidden => {
@@ -1358,6 +1565,16 @@ priv fn execute_palette_action(
             s.col_widths = explorer.core.config.ColumnWidths.default()
             s.col_resize = .None
             persist_config(s)
+        }
+        .ExtractHere => {
+            if archive_file_for_extract(s) is .Some(af) {
+                run_extract(mut s, af, false)
+            }
+        }
+        .ExtractToFolder => {
+            if archive_file_for_extract(s) is .Some(af) {
+                run_extract(mut s, af, true)
+            }
         }
         .Core { action: inner } => match move inner {
             .JumpToPath { path } => navigate_active_pane(mut s, path)
@@ -1780,6 +1997,9 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 vp,
                 explorer.ui.context_menu.MenuCallbacks {
                     on_open: .OpenSelected,
+                    on_open_archive: .OpenArchiveMenu,
+                    on_extract_here: .ExtractHereMenu,
+                    on_extract_to_folder: .ExtractToFolderMenu,
                     on_rename: .StartRename,
                     on_copy: .CopySelected,
                     on_cut: .CutSelected,
@@ -1837,6 +2057,7 @@ pub fn on(
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
     explorer.services.PreviewService,
+    explorer.services.ArchiveService,
 } {
     match move msg {
         .ToggleTheme => {
@@ -2425,6 +2646,10 @@ pub fn on(
         }
         .CopySelected => {
             s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                return move cmds
+            }
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
                 s.clipboard = explorer.core.selection.FileClipboard.set(.Copy, paths.clone())
@@ -2436,6 +2661,10 @@ pub fn on(
         }
         .CutSelected => {
             s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                return move cmds
+            }
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
                 s.clipboard = explorer.core.selection.FileClipboard.set(.Cut, paths.clone())
@@ -2462,6 +2691,10 @@ pub fn on(
         }
         .RecycleSelected => {
             s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                return move cmds
+            }
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
                 match try explorer.services.ShellService.recycle_entries(paths.view_of()) {
@@ -2478,6 +2711,10 @@ pub fn on(
         }
         .RequestDeletePermanent => {
             s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                return move cmds
+            }
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
                 let first_name = explorer.core.nav.folder_name(paths[0u64])
@@ -2537,19 +2774,24 @@ pub fn on(
                 }
             }
             let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
-            let (pin_vis, pin_on): (bool, bool) = {
+            let in_arch = explorer.core.archive.is_archive_path(active_path_of(s))
+            let (pin_vis, pin_on, arch_vis): (bool, bool, bool) = {
                 let entries = active_effective_entries(s)
                 if index < entries.len() && entries[index].kind == .Folder {
-                    (true, explorer.core.config.is_pinned(current_config(s), entries[index].full_path))
+                    (!in_arch, explorer.core.config.is_pinned(current_config(s), entries[index].full_path), false)
+                } else if index < entries.len() && is_archive_entry(entries[index]) && !in_arch {
+                    (false, false, true)
                 } else {
-                    (false, false)
+                    (false, false, false)
                 }
             }
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Row { pane, index },
-                paste_enabled: can_paste,
+                paste_enabled: can_paste && !in_arch,
                 pin_visible: pin_vis,
                 pin_is_pinned: pin_on,
+                archive_visible: arch_vis,
+                in_archive: in_arch,
                 anchor_x: x,
                 anchor_y: y,
             })
@@ -2559,14 +2801,38 @@ pub fn on(
             let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
             let cur_dir = active_path_of(s)
             let pin_on = explorer.core.config.is_pinned(current_config(s), cur_dir)
+            let in_arch = explorer.core.archive.is_archive_path(cur_dir)
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Background { pane },
-                paste_enabled: can_paste,
-                pin_visible: !cur_dir.is_empty(),
+                paste_enabled: can_paste && !in_arch,
+                pin_visible: !cur_dir.is_empty() && !in_arch,
                 pin_is_pinned: pin_on,
+                archive_visible: false,
+                in_archive: in_arch,
                 anchor_x: x,
                 anchor_y: y,
             })
+        }
+        .OpenArchiveMenu => {
+            let af = archive_file_for_extract(s)
+            s.context_menu = .None
+            if af is .Some(path) {
+                navigate_active_pane(mut s, explorer.core.archive.join_archive_path(path, ""))
+            }
+        }
+        .ExtractHereMenu => {
+            let af = archive_file_for_extract(s)
+            s.context_menu = .None
+            if af is .Some(path) {
+                run_extract(mut s, path, false)
+            }
+        }
+        .ExtractToFolderMenu => {
+            let af = archive_file_for_extract(s)
+            s.context_menu = .None
+            if af is .Some(path) {
+                run_extract(mut s, path, true)
+            }
         }
         .DismissMenu => {
             s.context_menu = .None

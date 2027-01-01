@@ -25,6 +25,16 @@ pub fn normalize_path(raw: str) -> str {
     if trimmed.is_empty() {
         return ""
     }
+    if (try trimmed.find("::")) is .Ok(sep_idx) {
+        let file_part = normalize_path(trimmed[0..sep_idx])
+        let inner_raw = if sep_idx + 2 < trimmed.len() {
+            trimmed[(sep_idx + 2)..trimmed.len()]
+        } else {
+            ""
+        }
+        let inner_clean = explorer.core.archive.normalize_inner_path(inner_raw)
+        return "$file_part::$inner_clean"
+    }
 
     let is_unc = trimmed.len() >= 2
         && (trimmed.byte(0) == '\\' || trimmed.byte(0) == '/')
@@ -90,6 +100,21 @@ pub fn parent_path(path: str) -> Option<str> {
     if norm.is_empty() || is_drive_root(norm) || norm == "\\\\" {
         return .None
     }
+    if explorer.core.archive.split_archive_path(norm) is .Some((file, inner)) {
+        if inner.is_empty() {
+            return parent_path(file)
+        }
+        let last_slash: Option<u64> = .None
+        for i in 0..inner.len() {
+            if inner.byte(i) == '/' {
+                last_slash = .Some(i)
+            }
+        }
+        return match last_slash {
+            .None => .Some("$file::"),
+            .Some(idx) => .Some("$file::${inner[0..idx]}"),
+        }
+    }
 
     let last_sep: Option<u64> = .None
     for i in 0..norm.len() {
@@ -122,6 +147,21 @@ pub fn folder_name(path: str) -> str {
     }
     if is_drive_root(norm) {
         return norm
+    }
+    if explorer.core.archive.split_archive_path(norm) is .Some((file, inner)) {
+        if inner.is_empty() {
+            return folder_name(file)
+        }
+        let last_slash: Option<u64> = .None
+        for i in 0..inner.len() {
+            if inner.byte(i) == '/' {
+                last_slash = .Some(i)
+            }
+        }
+        return match last_slash {
+            .None => inner,
+            .Some(idx) => inner[(idx + 1)..inner.len()].clone(),
+        }
     }
     let last_sep: Option<u64> = .None
     for i in 0..norm.len() {
@@ -164,6 +204,31 @@ pub fn breadcrumbs(path: str) -> Vec<explorer.core.model.Breadcrumb> {
     let out: Vec<explorer.core.model.Breadcrumb> = []
     if norm.is_empty() {
         return out
+    }
+    if explorer.core.archive.split_archive_path(norm) is .Some((file, inner)) {
+        let base_crumbs = breadcrumbs(file)
+        if !base_crumbs.is_empty() {
+            let last_ix = base_crumbs.len() - 1
+            base_crumbs[last_ix].path = "$file::"
+        }
+        if !inner.is_empty() {
+            let seg_start: u64 = 0
+            for i in 0..=inner.len() {
+                let at_end = i == inner.len()
+                let is_sep = if at_end { false } else { inner.byte(i) == '/' }
+                if at_end || is_sep {
+                    if i > seg_start {
+                        let sub = inner[0..i].clone()
+                        base_crumbs.push(explorer.core.model.Breadcrumb {
+                            label: inner[seg_start..i].clone(),
+                            path: "$file::$sub",
+                        })
+                    }
+                    seg_start = i + 1
+                }
+            }
+        }
+        return base_crumbs
     }
 
     if norm.len() >= 3 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == ':' && norm.byte(2) == '\\' {

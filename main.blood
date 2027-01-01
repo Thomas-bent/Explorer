@@ -42,6 +42,7 @@ pub fn main() -> u8 {
         explorer.services.WindowChromeService.Live,
         explorer.services.ConfigService.Live,
         explorer.services.PreviewService.Live,
+        explorer.services.ArchiveService.Live,
         ui.WindowHost,
     } {
         let boot_cfg = explorer.services.ConfigService.load_config()
