@@ -1,0 +1,228 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_VERSION: "0.0.30"
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Configure Git LF line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and existing release
+        id: ver
+        run: |
+          $text = Get-Content -Raw package.blood
+          if ($text -notmatch '(?m)^\s*version:\s*"([^"]+)"') {
+            throw "No version found in package.blood"
+          }
+          $version = $Matches[1]
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "package.blood version '$version' is not valid SemVer"
+          }
+          $tag = "v$version"
+          "version=$version" | Add-Content -Path $env:GITHUB_OUTPUT
+          "tag=$tag" | Add-Content -Path $env:GITHUB_OUTPUT
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            "skip=true" | Add-Content -Path $env:GITHUB_OUTPUT
+            "Release ``$tag`` already exists; nothing to publish. Bump ``version`` in ``package.blood`` to cut a new release." |
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          } else {
+            "skip=false" | Add-Content -Path $env:GITHUB_OUTPUT
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Cache Blood compiler cache
+        if: steps.ver.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\blood\cache
+          key: blood-cache-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.blood', 'package.lock') }}
+          restore-keys: |
+            blood-cache-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" `
+            -OutFile $installer `
+            -UseBasicParsing
+          & $installer -Version $env:BLOOD_VERSION -NoPathUpdate
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          if (-not (Test-Path (Join-Path $bloodBin "blood.exe"))) {
+            throw "blood.exe not found at $bloodBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$bloodBin;$env:PATH"
+          blood --version
+
+      - name: Ensure LLVM (clang.exe and lld-link.exe)
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          function Find-ToolDir {
+            param([string]$ToolName)
+            $cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
+            if ($cmd) { return Split-Path $cmd.Source -Parent }
+            $candidates = @(
+              "C:\Program Files\LLVM\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Preview\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir $ToolName)) { return $dir }
+            }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $found = & $vswhere -latest -products * -find "VC\Tools\Llvm\x64\bin\$ToolName" 2>$null | Select-Object -First 1
+              if ($found) { return Split-Path $found -Parent }
+            }
+            return $null
+          }
+
+          $clangDir = Find-ToolDir "clang.exe"
+          $lldDir = Find-ToolDir "lld-link.exe"
+          if (-not $clangDir -or -not $lldDir) {
+            Write-Host "Installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install LLVM (exit $LASTEXITCODE)" }
+            $clangDir = Find-ToolDir "clang.exe"
+            $lldDir = Find-ToolDir "lld-link.exe"
+          }
+          if (-not $clangDir -or -not $lldDir) {
+            throw "clang.exe or lld-link.exe still missing after lookup/install."
+          }
+          foreach ($dir in (@($clangDir, $lldDir) | Select-Object -Unique)) {
+            Add-Content -Path $env:GITHUB_PATH -Value $dir
+            $env:PATH = "$dir;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: blood check
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood test
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood lint
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood build
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          blood build explorer.main -o explorer.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item explorer.exe | Format-Table Name, Length, LastWriteTime
+
+      - name: Guard PE subsystem is Windows GUI
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path explorer.exe))
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) { throw "explorer.exe has no PE signature" }
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 24 + 68)
+          Write-Host "PE Subsystem = $subsystem (2 = Windows GUI, 3 = console)"
+          if ($subsystem -ne 2) { throw "explorer.exe must use the Windows GUI subsystem (2), found $subsystem" }
+
+      - name: Package release assets
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $zipName = "Blood-Explorer-v$version-windows-x64.zip"
+          $pkg = Join-Path $env:RUNNER_TEMP "pkg"
+          New-Item -ItemType Directory -Path $pkg, dist -Force | Out-Null
+          Copy-Item explorer.exe, LICENSE, tools/install.ps1, tools/uninstall.ps1 -Destination $pkg
+          Compress-Archive -Path (Join-Path $pkg "*") -DestinationPath (Join-Path dist $zipName) -Force
+          Copy-Item tools/install.ps1 dist/install.ps1
+          $lines = foreach ($name in @($zipName, "install.ps1")) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path dist $name)).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), [string[]]$lines)
+          Get-Content dist/SHA256SUMS.txt
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Smoke-test offline install and uninstall
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $zip = "dist/Blood-Explorer-v$version-windows-x64.zip"
+          $root = Join-Path $env:RUNNER_TEMP "smoke-install"
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1 `
+            -ArchivePath $zip -ChecksumsPath dist/SHA256SUMS.txt -InstallRoot $root -NoShortcuts
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed ($LASTEXITCODE)" }
+          if (-not (Test-Path (Join-Path $root "explorer.exe"))) { throw "explorer.exe missing after install" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/uninstall.ps1 -InstallRoot $root
+          if ($LASTEXITCODE -ne 0) { throw "uninstall.ps1 failed ($LASTEXITCODE)" }
+          if (Test-Path $root) { throw "Install root still exists after uninstall" }
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $notes = @"
+          ## Install
+
+          ``````powershell
+          irm https://github.com/$repo/releases/latest/download/install.ps1 | iex
+          ``````
+
+          Per-user install, no administrator rights needed. Archive integrity is verified against ``SHA256SUMS.txt`` before extraction.
+          Options: ``& ([scriptblock]::Create((irm https://github.com/$repo/releases/latest/download/install.ps1))) -DesktopShortcut -AddToPath``
+
+          ---
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes)
+          gh release create $tag `
+            "dist/Blood-Explorer-v$version-windows-x64.zip" `
+            dist/install.ps1 `
+            dist/SHA256SUMS.txt `
+            --target $env:GITHUB_SHA `
+            --title "Blood-Explorer v$version" `
+            --notes-file $notesFile `
+            --generate-notes `
+            --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "Published https://github.com/$repo/releases/tag/$tag" | Add-Content -Path $env:GITHUB_STEP_SUMMARY

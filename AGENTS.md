@@ -26,6 +26,12 @@ Native, ultra-fast Windows Explorer built in **Blood `v0.0.30`** (Win32 + D3D12 
   - Existing stdlib signatures before writing helpers → `blood map --sig 'std.*<kw>*'` or `blood guide std`.
   - Pre-alpha `v0.0.30` idioms and gotchas → `C:\Users\thoma\AppData\Local\Programs\Blood\share\blood\skill\SKILL.md`.
 
+## Windows `ui` Facts
+
+- **GUI subsystem:** `package.blood` sets `ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]`; keep it or `explorer.exe` opens a console window.
+- **Modifiers:** physical `Ctrl` is `ui.Mods { cmd: true }` (`ctrl` is the Windows key); `Alt` is `opt: true`.
+- **Titlebar clicks:** the top `36 px` is `HTCAPTION` unless tabs and `+` are registered as `HTCLIENT` cutouts via `WindowChromeService.set_titlebar_hit_rects`; update them on every tab or width change.
+
 ## Graphify
 
 Before refactoring shared modules or changing public signatures, query the Graphify MCP (`query_graph`, `graphify_impact`, `graphify_callers`) to map affected callers and dependencies.
@@ -38,6 +44,10 @@ Work on feature branches (`feat/...`, `fix/...`, `chore/...`, `ci/...`) — neve
 2. **Verify locally:** `blood check`, `blood test`, `blood lint`, `blood build explorer.main -o explorer.exe` all pass.
 3. **Open PR** targeting `main` and wait until both `ci.yml` and `graphify.yml` are green.
 4. **Squash-merge** (`delete_branch_on_merge: true` auto-deletes the remote branch); switch back to `main`, pull, and delete the local feature branch.
+
+## Releases
+
+Bump SemVer `version` in `package.blood` on every user-facing PR. On merge to `main`, `.github/workflows/release.yml` publishes `v<version>` (zip, `install.ps1`, `SHA256SUMS.txt`) to GitHub Releases; an unchanged version skips publishing.
 
 ## Swarm Workflow
 
