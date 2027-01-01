@@ -32,11 +32,33 @@ pub fn ensure_row_visible(mut l: ui.VList, row: u64) {
     }
 }
 
-/// Approximate visible row count for PageUp / PageDown navigation.
-pub fn page_rows(l: ui.VList) -> u64 {
+/// Computes the visible `ui.ListAt` range for `l` using a live viewport height in points.
+pub fn shown_for_height(l: ui.VList, view_h: f32) -> ui.ListAt {
+    let view_u = ui.engine.height_units(view_h)
+    let off = l.offset()
+    let first = l.rows.seek(off.saturating_sub(l.over)).row
+    let end = if l.len() == 0u64 {
+        0u64
+    } else {
+        let sought = l.rows.seek(off.saturating_add(view_u).saturating_add(l.over)).row + 1u64
+        if sought > l.len() { l.len() } else { sought }
+    }
+    ui.ListAt {
+        first,
+        end,
+        anchor: l.anchor.row,
+        top: ui.engine.points(0i64.saturating_sub(l.anchor.within)),
+        sticky: l.sticky(),
+        count: l.len(),
+    }
+}
+
+/// Approximate visible row count for PageUp / PageDown navigation at `view_h`.
+pub fn page_rows_for_height(view_h: f32) -> u64 {
     let row_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
+    let view_u = ui.engine.height_units(view_h)
     if row_u <= 0i64 { return 10u64 }
-    let n = l.view / row_u
+    let n = view_u / row_u
     if n < 1i64 { 1u64 } else { n.to_u64() }
 }
 
@@ -98,7 +120,7 @@ pub struct PaneDisplay {
 pub fn draw_pane<Msg>(
     mut v: ui.View<Msg>,
     key: str,
-    pane_title: str,
+    pane_label: str,
     pane_path: str,
     display: PaneDisplay,
     sort: explorer.core.model.SortSpec,
@@ -106,6 +128,7 @@ pub fn draw_pane<Msg>(
     selected_ix: Option<u64>,
     error: Option<explorer.core.model.FsError>,
     vlist: ui.VList,
+    list_view_h: f32,
     p: explorer.ui.tokens.Palette,
     move on_focus: Msg,
     on_sort: |explorer.core.model.SortColumn| -> Msg,
@@ -154,8 +177,9 @@ pub fn draw_pane<Msg>(
             ) { mut v =>
                 if display.is_active {
                     v.text("pane_badge", explorer.core.strings.ACTIVE_PANE, active_lbl_st)
+                    v.text("pane_label", pane_label, muted_st)
                 } else {
-                    v.text("pane_title", pane_title, muted_st)
+                    v.text("pane_title", pane_label, muted_st)
                 }
                 v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
                 v.text("pane_path", pane_path, muted_st)
@@ -210,7 +234,7 @@ pub fn draw_pane<Msg>(
                 v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
             }
         } else {
-            let at = vlist.shown()
+            let at = shown_for_height(vlist, list_view_h)
             let end_ix = if at.end < entries.len() { at.end } else { entries.len() }
             let first_ix = if at.first < end_ix { at.first } else { end_ix }
             v.list("file_list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>

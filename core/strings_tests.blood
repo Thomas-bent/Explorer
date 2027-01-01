@@ -43,7 +43,12 @@ priv fn all_strings() -> Vec<str> {
         COL_SIZE,
         NEW_TAB,
         CLOSE_TAB,
+        NEXT_TAB,
+        PREV_TAB,
         ACTIVE_PANE,
+        PANE_1,
+        PANE_2,
+        SWITCH_PANE,
         NO_ITEMS,
         UNIFIED_TITLEBAR,
         STATUS_ITEMS,
@@ -61,7 +66,7 @@ priv fn all_strings() -> Vec<str> {
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 38
+    assert entries.len() == 43
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

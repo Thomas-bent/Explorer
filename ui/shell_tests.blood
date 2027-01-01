@@ -289,3 +289,124 @@ test "shell tabs, theme toggle, split view, and keyboard row selection" {
         assert s.tabs.len() == 1u64
     }
 }
+
+test "shell multi-tab shortcuts isolate path, history, sort, and selection per tab" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Tab 0 navigates into explorer and sorts by Size Desc
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        dispatch(mut s, .SortBy { pane: .Primary, col: .Size })
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 4u64 })
+
+        // Ctrl+T creates Tab 1 inheriting active path ("explorer")
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { ctrl: true })
+        assert s.tabs.len() == 2u64
+        assert s.active_tab_ix == 1u64
+        assert explorer.core.nav.current(s.tabs[1u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
+
+        // Navigate Tab 1 independently to D:\
+        dispatch(mut s, .NavigateTo { path: "D:\\" })
+        assert s.tabs[1u64].title == "D:\\"
+        assert s.tabs[0u64].title == "explorer"
+
+        // Ctrl+T creates Tab 2, test Ctrl+Tab / Ctrl+Shift+Tab wrap-around and Ctrl+1..9 jump
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { ctrl: true })
+        assert s.tabs.len() == 3u64
+        assert s.active_tab_ix == 2u64
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Tab, ui.Mods { ctrl: true })
+        assert s.active_tab_ix == 0u64
+        // Verify Tab 0 preserved sort & selection
+        assert s.tabs[0u64].pane.sort.col == .Size
+        assert s.tabs[0u64].pane.selected_ix == .Some(4u64)
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Tab, ui.Mods { ctrl: true, shift: true })
+        assert s.active_tab_ix == 2u64
+
+        // Ctrl+2 jumps to Tab 1; Ctrl+9 out of range leaves active tab unchanged
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 50u32 }, ui.Mods { ctrl: true })
+        assert s.active_tab_ix == 1u64
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 57u32 }, ui.Mods { ctrl: true })
+        assert s.active_tab_ix == 1u64
+
+        // Ctrl+W closes active Tab 1
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 119u32 }, ui.Mods { ctrl: true })
+        assert s.tabs.len() == 2u64
+        assert s.active_tab_ix == 1u64
+    }
+}
+
+test "shell split view routes F6, toolbar, and sidebar independently to active pane" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Ctrl+\ toggles Split View on
+        send_key(mut w, mut s, .Char { ch: 92u32 }, ui.Mods { ctrl: true })
+        assert s.split_view
+        assert s.active_pane == .Primary
+
+        // F6 switches to Secondary pane
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .F { n: 6u8 }, ui.Mods {})
+        assert s.active_pane == .Secondary
+
+        let primary_before = explorer.core.nav.current(s.tabs[0u64].pane.history)
+
+        // Sidebar click (Downloads index 3) routes to Secondary pane only
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let sb = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col")
+        click_node(mut w, mut s, sb.child("quick_access").child("qa").index(3u64))
+        assert explorer.core.nav.current(s.secondary_pane.history) == "C:\\Users\\dev\\Downloads"
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == primary_before
+
+        // Toolbar Back routes to Secondary pane only
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let tb = ui.key("root").child("toolbar").child("toolbar_row").child("nav_btns")
+        click_node(mut w, mut s, tb.child("btn_back"))
+        assert explorer.core.nav.current(s.secondary_pane.history) == "C:\\"
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == primary_before
+
+        // Click Primary pane to switch focus back
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let primary_pane = ui.key("root").child("body").child("panes").child("pane_primary")
+        click_node(mut w, mut s, primary_pane)
+        assert s.active_pane == .Primary
+
+        // Layout lint clean in Split View Dark mode
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: .Dark,
+        })
+        assert findings.len() == 0u64
+    }
+}
+
+test "file list dynamically adapts visible rows to tall and short viewports" {
+    let vl = explorer.ui.file_list.make_vlist(50u64, 300.0)
+    let short_h = explorer.core.tabs.content_list_height_pt(480.0, 76.0, 28.0, 33.0, 31.0, false)
+    let tall_h = explorer.core.tabs.content_list_height_pt(1200.0, 76.0, 28.0, 33.0, 31.0, false)
+    let at_short = explorer.ui.file_list.shown_for_height(vl, short_h)
+    let at_tall = explorer.ui.file_list.shown_for_height(vl, tall_h)
+    assert tall_h > short_h
+    assert (at_tall.end - at_tall.first) > (at_short.end - at_short.first)
+    assert explorer.ui.file_list.page_rows_for_height(tall_h) > explorer.ui.file_list.page_rows_for_height(short_h)
+}
