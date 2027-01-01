@@ -137,6 +137,7 @@ priv fn sample_memory_fs() -> MemoryFsData {
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\Empty", [])
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Downloads", [
         mem_file("C:\\Users\\dev\\Downloads", "archive.zip", 10485760, 1735650000),
+        mem_file("C:\\Users\\dev\\Downloads", "bundle.zip", 2048, 1735660000),
         mem_file("C:\\Users\\dev\\Downloads", "installer.exe", 52428800, 1735640000),
     ])
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects", [
@@ -1075,5 +1076,135 @@ pub layer PreviewService.MemoryShared(
 
     fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
         std.sync.Shared.with_mutex(fs) { mut d => mem_load_preview(d, entry) }
+    }
+}
+
+priv fn sample_archive_members() -> Vec<explorer.core.archive.ArchiveMember> {
+    [
+        explorer.core.archive.ArchiveMember {
+            rel_path: "docs/readme.md",
+            is_dir: false,
+            size_bytes: 28,
+            modified_unix_s: 1735660000,
+        },
+        explorer.core.archive.ArchiveMember {
+            rel_path: "app.blood",
+            is_dir: false,
+            size_bytes: 34,
+            modified_unix_s: 1735660100,
+        },
+    ]
+}
+
+priv fn sample_archive_content(inner_path: str) -> Option<Vec<u8>> {
+    let clean = explorer.core.archive.normalize_inner_path(inner_path)
+    if explorer.core.listing.cmp_ascii_ci(clean, "docs/readme.md") == .Equal {
+        .Some(std.bytes.of_str("# Bundle\nSample archive doc\n"))
+    } else if explorer.core.listing.cmp_ascii_ci(clean, "app.blood") == .Equal {
+        .Some(std.bytes.of_str("namespace bundle\npub fn ok() {}\n"))
+    } else {
+        .None
+    }
+}
+
+priv fn mem_ensure_dir(mut data: MemoryFsData, path: str) {
+    if !data.dirs.contains(path) {
+        match (try mem_create_entry(mut data, path, .Folder)) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}
+
+priv fn mem_extract_archive_into(
+    mut data: MemoryFsData,
+    dest_dir: str,
+) -> u64 {
+    let dest = explorer.core.nav.normalize_path(dest_dir)
+    mem_ensure_dir(mut data, dest)
+    let count: u64 = 0
+    for m in sample_archive_members() {
+        if explorer.core.archive.sanitize_extract_rel_path(m.rel_path) is .Some(safe_rel) {
+            let full = explorer.core.nav.join_path(dest, safe_rel)
+            if explorer.core.nav.parent_path(full) is .Some(parent) {
+                mem_ensure_dir(mut data, parent)
+            }
+            match (try mem_create_entry(mut data, full, .File)) {
+                .Ok(_) | .Err(_) => (),
+            }
+            count += 1
+        }
+    }
+    count
+}
+
+/// Default deterministic in-memory `ArchiveService`.
+pub layer ArchiveService.Memory: ArchiveService {
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
+
+    fn list_archive(
+        archive_path: str,
+        inner_dir: str,
+    ) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(archive_path)
+        explorer.core.archive.list_archive_dir(sample_archive_members(), norm, inner_dir)
+    }
+
+    fn read_archive_entry(
+        archive_path: str,
+        inner_path: str,
+        max_bytes: u64,
+    ) -> Vec<u8> fails { explorer.core.model.FsError } {
+        let .Some(bytes) = sample_archive_content(inner_path) else {
+            fail archive_err(archive_path, 2u32)
+        }
+        if max_bytes > 0 && bytes.len() > max_bytes {
+            bytes.truncate(max_bytes)
+        }
+        bytes
+    }
+
+    fn extract_archive(
+        archive_path: str,
+        dest_dir: str,
+    ) -> u64 fails { explorer.core.model.FsError } {
+        let _ = archive_path
+        state.with { mut d => mem_extract_archive_into(mut d, dest_dir) }
+    }
+}
+
+/// Shared stateful in-memory `ArchiveService` extracting directly into `MemoryBackend`.
+pub layer ArchiveService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+): ArchiveService {
+    defer release_mem_fs(move fs)
+
+    fn list_archive(
+        archive_path: str,
+        inner_dir: str,
+    ) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(archive_path)
+        explorer.core.archive.list_archive_dir(sample_archive_members(), norm, inner_dir)
+    }
+
+    fn read_archive_entry(
+        archive_path: str,
+        inner_path: str,
+        max_bytes: u64,
+    ) -> Vec<u8> fails { explorer.core.model.FsError } {
+        let .Some(bytes) = sample_archive_content(inner_path) else {
+            fail archive_err(archive_path, 2u32)
+        }
+        if max_bytes > 0 && bytes.len() > max_bytes {
+            bytes.truncate(max_bytes)
+        }
+        bytes
+    }
+
+    fn extract_archive(
+        archive_path: str,
+        dest_dir: str,
+    ) -> u64 fails { explorer.core.model.FsError } {
+        let _ = archive_path
+        std.sync.Shared.with_mutex(fs) { mut d => mem_extract_archive_into(mut d, dest_dir) }
     }
 }

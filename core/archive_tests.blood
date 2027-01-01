@@ -1,0 +1,81 @@
+namespace explorer.core.archive
+
+test "archive extension, file name, and virtual path helpers" {
+    assert is_archive_extension("zip")
+    assert is_archive_extension("TAR")
+    assert is_archive_extension("tgz")
+    assert !is_archive_extension("txt")
+
+    assert is_archive_file_name("bundle.zip")
+    assert is_archive_file_name("backup.tar.gz")
+    assert !is_archive_file_name("notes.md")
+
+    let joined = join_archive_path("C:/Users/dev/Downloads/bundle.zip", "\\docs//guide/")
+    assert joined == "C:\\Users\\dev\\Downloads\\bundle.zip::docs/guide"
+    assert is_archive_path(joined)
+    assert !is_archive_path("C:\\Users\\dev\\Downloads")
+
+    let .Some((file, inner)) = split_archive_path(joined) else { assert false; return }
+    assert file == "C:\\Users\\dev\\Downloads\\bundle.zip"
+    assert inner == "docs/guide"
+
+    assert default_extract_folder("C:\\a\\b.zip") == "C:\\a\\b"
+    assert default_extract_folder("C:\\a\\b.tar.gz") == "C:\\a\\b"
+    assert default_extract_folder("C:\\a\\b.tgz") == "C:\\a\\b"
+}
+
+test "sanitize_extract_rel_path blocks zip-slip and illegal Windows paths" {
+    assert sanitize_extract_rel_path("docs/readme.md") == .Some("docs/readme.md")
+    assert sanitize_extract_rel_path("docs\\sub\\file.txt") == .Some("docs/sub/file.txt")
+    assert sanitize_extract_rel_path("./docs/a.txt") == .Some("docs/a.txt")
+
+    assert sanitize_extract_rel_path("") == .None
+    assert sanitize_extract_rel_path("/etc/passwd") == .None
+    assert sanitize_extract_rel_path("\\Windows\\System32\\cmd.exe") == .None
+    assert sanitize_extract_rel_path("../evil.txt") == .None
+    assert sanitize_extract_rel_path("docs/../../evil.txt") == .None
+    assert sanitize_extract_rel_path("C:evil.txt") == .None
+    assert sanitize_extract_rel_path("C:/evil.txt") == .None
+    assert sanitize_extract_rel_path("bad<name.txt") == .None
+    assert sanitize_extract_rel_path("bad|name.txt") == .None
+    assert sanitize_extract_rel_path("trailing./a.txt") == .None
+    assert sanitize_extract_rel_path("docs/trailing ") == .None
+}
+
+test "list_archive_dir synthesizes intermediate folders and nav exits cleanly" {
+    let members = [
+        ArchiveMember { rel_path: "docs/readme.md", is_dir: false, size_bytes: 120, modified_unix_s: 100 },
+        ArchiveMember { rel_path: "docs/guides/start.md", is_dir: false, size_bytes: 240, modified_unix_s: 200 },
+        ArchiveMember { rel_path: "app.blood", is_dir: false, size_bytes: 512, modified_unix_s: 300 },
+    ]
+    let arch = "C:\\Users\\dev\\Downloads\\bundle.zip"
+    let root = list_archive_dir(members, arch, "")
+    assert root.len() == 2
+    assert root[0].name == "docs"
+    assert root[0].kind == .Folder
+    assert root[0].full_path == "$arch::docs"
+    assert root[1].name == "app.blood"
+    assert root[1].kind == .File
+
+    let docs = list_archive_dir(members, arch, "docs")
+    assert docs.len() == 2
+    assert docs[0].name == "readme.md"
+    assert docs[1].name == "guides"
+    assert docs[1].kind == .Folder
+
+    // Nav integration: parent exits archive cleanly, breadcrumbs link to archive root & inner dirs.
+    assert explorer.core.nav.parent_path("$arch::docs/guides") == .Some("$arch::docs")
+    assert explorer.core.nav.parent_path("$arch::docs") == .Some("$arch::")
+    assert explorer.core.nav.parent_path("$arch::") == .Some("C:\\Users\\dev\\Downloads")
+    assert explorer.core.nav.folder_name("$arch::") == "bundle.zip"
+    assert explorer.core.nav.folder_name("$arch::docs/guides") == "guides"
+
+    let crumbs = explorer.core.nav.breadcrumbs("$arch::docs/guides")
+    assert crumbs.len() == 7
+    assert crumbs[4].label == "bundle.zip"
+    assert crumbs[4].path == "$arch::"
+    assert crumbs[5].label == "docs"
+    assert crumbs[5].path == "$arch::docs"
+    assert crumbs[6].label == "guides"
+    assert crumbs[6].path == "$arch::docs/guides"
+}

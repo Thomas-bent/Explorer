@@ -18,6 +18,8 @@ pub enum UiPaletteAction {
     RevealInExplorer
     ShowProperties
     ResetColumns
+    ExtractHere
+    ExtractToFolder
 }
 
 /// One UI command palette row.
@@ -88,6 +90,16 @@ pub fn build_ui_palette_items(
         label: explorer.core.strings.RESET_COLUMNS,
         hint: "",
         action: .ResetColumns,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.EXTRACT_HERE,
+        hint: "",
+        action: .ExtractHere,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.EXTRACT_TO_FOLDER,
+        hint: "",
+        action: .ExtractToFolder,
     })
     out
 }

@@ -1,0 +1,379 @@
+namespace explorer.services
+
+/// Service boundary for virtual browsing, preview reads, and Zip-Slip-safe extraction
+/// of `.zip`, `.tar`, `.tar.gz`, and `.tgz` archives.
+pub service ArchiveService {
+    fn list_archive(
+        archive_path: str,
+        inner_dir: str,
+    ) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError }
+    fn read_archive_entry(
+        archive_path: str,
+        inner_path: str,
+        max_bytes: u64,
+    ) -> Vec<u8> fails { explorer.core.model.FsError }
+    fn extract_archive(
+        archive_path: str,
+        dest_dir: str,
+    ) -> u64 fails { explorer.core.model.FsError }
+}
+
+priv fn archive_err(path: str, code: u32) -> explorer.core.model.FsError {
+    explorer.core.model.FsError {
+        kind: .IoError,
+        path: path.clone(),
+        code,
+    }
+}
+
+priv fn is_zip_name(path: str) -> bool {
+    path.len() >= 4 && explorer.core.listing.cmp_ascii_ci(path[(path.len() - 4)..path.len()], ".zip") == .Equal
+}
+
+priv fn is_gzip_tar_name(path: str) -> bool {
+    (path.len() >= 7 && explorer.core.listing.cmp_ascii_ci(path[(path.len() - 7)..path.len()], ".tar.gz") == .Equal)
+        || (path.len() >= 4 && explorer.core.listing.cmp_ascii_ci(path[(path.len() - 4)..path.len()], ".tgz") == .Equal)
+}
+
+priv fn load_tar_bytes(raw: [u8], path: str) -> Vec<u8> fails { explorer.core.model.FsError } {
+    if is_gzip_tar_name(path) {
+        let max_decompressed: u64 = 128u64 * 1024u64 * 1024u64
+        let res = try std.compress.gzip.decompress(raw, max_decompressed)
+        let .Ok(out) = res else {
+            fail archive_err(path, 13u32)
+        }
+        out
+    } else {
+        raw.to_vec()
+    }
+}
+
+priv fn read_archive_file_bytes(archive_path: str) -> Vec<u8> needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let max_archive_bytes: u64 = 64u64 * 1024u64 * 1024u64
+    let .Some(bytes) = explorer.win32.read_file_head(archive_path, max_archive_bytes) else {
+        fail archive_err(archive_path, 2u32)
+    }
+    bytes
+}
+
+priv fn collect_zip_members(arch: zip.Archive) -> Vec<explorer.core.archive.ArchiveMember> {
+    let out: Vec<explorer.core.archive.ArchiveMember> = []
+    for e in arch.entries() {
+        let is_dir = !e.path.is_empty() && e.path.byte(e.path.len() - 1) == '/'
+        out.push(explorer.core.archive.ArchiveMember {
+            rel_path: e.path.clone(),
+            is_dir,
+            size_bytes: e.uncompressed_size,
+            modified_unix_s: 0,
+        })
+    }
+    out
+}
+
+priv fn collect_tar_members(tar_bytes: [u8], path: str) -> Vec<explorer.core.archive.ArchiveMember> fails { explorer.core.model.FsError } {
+    let r = tar.Reader.new()
+    r.push(tar_bytes)
+    r.finish()
+    let out: Vec<explorer.core.archive.ArchiveMember> = []
+    let steps: u64 = 0
+    while steps < 20000 {
+        steps += 1
+        let step_res = try r.next()
+        let .Ok(step) = step_res else {
+            fail archive_err(path, 13u32)
+        }
+        match step {
+            .Entry { header } => {
+                let is_dir = header.kind == .Directory
+                out.push(explorer.core.archive.ArchiveMember {
+                    rel_path: header.path.clone(),
+                    is_dir,
+                    size_bytes: header.size,
+                    modified_unix_s: header.mtime,
+                })
+            },
+            .Data { .. } => {
+                let _ = r.skip_data()
+            },
+            .EntryEnd => (),
+            .End | .NeedMore => break,
+        }
+    }
+    out
+}
+
+priv fn live_list_archive(
+    archive_path: str,
+    inner_dir: str,
+) -> Vec<explorer.core.model.FileEntry> needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(archive_path)
+    let raw = read_archive_file_bytes(norm)?
+    let members: Vec<explorer.core.archive.ArchiveMember> = if is_zip_name(norm) {
+        let arch_res = try zip.Archive.from_bytes(raw.view_of())
+        let .Ok(arch) = arch_res else {
+            fail archive_err(norm, 13u32)
+        }
+        collect_zip_members(arch)
+    } else {
+        let tar_bytes = load_tar_bytes(raw.view_of(), norm)?
+        collect_tar_members(tar_bytes.view_of(), norm)?
+    }
+    explorer.core.archive.list_archive_dir(members.view_of(), norm, inner_dir)
+}
+
+priv fn ensure_dir_all(dir: str) needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(dir)
+    if norm.is_empty() || explorer.win32.exists(norm) {
+        return
+    }
+    let missing: Vec<str> = []
+    let cur = norm
+    let steps: u64 = 0
+    while steps < 256 && !explorer.win32.exists(cur) {
+        steps += 1
+        missing.push(cur.clone())
+        let .Some(parent) = explorer.core.nav.parent_path(cur) else {
+            break
+        }
+        cur = parent
+    }
+    let i = missing.len()
+    while i > 0 {
+        i -= 1
+        match (try explorer.win32.create_dir(missing[i])) {
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.code != 183u32 && err.code != 80u32 {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+priv fn is_harmless_root_entry(raw: str) -> bool {
+    let t = raw.trim()
+    t == "." || t == "./" || t == ".\\"
+}
+
+priv fn live_read_archive_entry(
+    archive_path: str,
+    inner_path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(archive_path)
+    let target = explorer.core.archive.normalize_inner_path(inner_path)
+    let raw = read_archive_file_bytes(norm)?
+    if is_zip_name(norm) {
+        let arch_res = try zip.Archive.from_bytes(raw.view_of())
+        let .Ok(arch) = arch_res else {
+            fail archive_err(norm, 13u32)
+        }
+        let read_cap: u64 = 64u64 * 1024u64 * 1024u64
+        let opts = zip.Options {
+            max_entry_bytes: read_cap,
+            max_inflate_bytes: read_cap,
+            max_inflated_bytes: read_cap,
+            ..zip.Options.default()
+        }
+        for i in 0..arch.entries().len() {
+            let e = arch.entries()[i]
+            if explorer.core.listing.cmp_ascii_ci(explorer.core.archive.normalize_inner_path(e.path), target) == .Equal {
+                if e.uncompressed_size > read_cap {
+                    fail archive_err(norm, 87u32)
+                }
+                let data_res = try arch.bytes_at(i, opts)
+                let .Ok(data) = data_res else {
+                    fail archive_err(norm, 13u32)
+                }
+                if max_bytes > 0 && data.len() > max_bytes {
+                    data.truncate(max_bytes)
+                }
+                return data
+            }
+        }
+        fail archive_err(norm, 2u32)
+    }
+    let tar_bytes = load_tar_bytes(raw.view_of(), norm)?
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let matching = false
+    let buf: Vec<u8> = []
+    while true {
+        let step_res = try r.next()
+        let .Ok(step) = step_res else {
+            fail archive_err(norm, 13u32)
+        }
+        match step {
+            .Entry { header } => {
+                matching = header.kind == .Regular
+                    && explorer.core.listing.cmp_ascii_ci(explorer.core.archive.normalize_inner_path(header.path), target) == .Equal
+                if matching {
+                    buf.clear()
+                }
+            },
+            .Data { at, len } => {
+                if matching {
+                    let slice = r.buffer()[at..(at + len)]
+                    let room = if max_bytes > 0 && buf.len() >= max_bytes {
+                        0u64
+                    } else if max_bytes > 0 && buf.len() + slice.len() > max_bytes {
+                        max_bytes - buf.len()
+                    } else {
+                        slice.len()
+                    }
+                    for b in slice[0..room] {
+                        buf.push(b)
+                    }
+                }
+                let _ = r.skip_data()
+            },
+            .EntryEnd => {
+                if matching {
+                    return buf
+                }
+            },
+            .End | .NeedMore => break,
+        }
+    }
+    fail archive_err(norm, 2u32)
+}
+
+priv fn live_extract_archive(
+    archive_path: str,
+    dest_dir: str,
+) -> u64 needs { explorer.win32.WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(archive_path)
+    let dest = explorer.core.nav.normalize_path(dest_dir)
+    let raw = read_archive_file_bytes(norm)?
+    let max_total_bytes: u64 = 256u64 * 1024u64 * 1024u64
+    let max_entries: u64 = 5000
+    let total_bytes: u64 = 0
+    let extracted: u64 = 0
+    ensure_dir_all(dest)?
+
+    if is_zip_name(norm) {
+        let arch_res = try zip.Archive.from_bytes(raw.view_of())
+        let .Ok(arch) = arch_res else {
+            fail archive_err(norm, 13u32)
+        }
+        let entries = arch.entries()
+        if entries.len() > max_entries {
+            fail archive_err(norm, 87u32)
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let is_dir = !e.path.is_empty() && e.path.byte(e.path.len() - 1) == '/'
+            let .Some(safe_rel) = explorer.core.archive.sanitize_extract_rel_path(e.path) else {
+                if is_harmless_root_entry(e.path) {
+                    continue
+                }
+                fail archive_err(norm, 87u32)
+            }
+            let out_path = explorer.core.nav.join_path(dest, safe_rel)
+            if is_dir {
+                ensure_dir_all(out_path)?
+            } else {
+                if total_bytes + e.uncompressed_size > max_total_bytes {
+                    fail archive_err(norm, 87u32)
+                }
+                let data_res = try arch.bytes_at(i, zip.Options.default())
+                let .Ok(data) = data_res else {
+                    fail archive_err(norm, 13u32)
+                }
+                if total_bytes + data.len() > max_total_bytes {
+                    fail archive_err(norm, 87u32)
+                }
+                explorer.win32.write_file_bytes(out_path, data.view_of())?
+                total_bytes += data.len()
+                extracted += 1
+            }
+        }
+        return extracted
+    }
+
+    let tar_bytes = load_tar_bytes(raw.view_of(), norm)?
+    let r = tar.Reader.new()
+    r.push(tar_bytes.view_of())
+    r.finish()
+    let cur_path: Option<str> = .None
+    let cur_data: Vec<u8> = []
+    let entry_count: u64 = 0
+
+    while true {
+        let step_res = try r.next()
+        let .Ok(step) = step_res else {
+            fail archive_err(norm, 13u32)
+        }
+        match step {
+            .Entry { header } => {
+                entry_count += 1
+                if entry_count > max_entries {
+                    fail archive_err(norm, 87u32)
+                }
+                cur_path = .None
+                cur_data.clear()
+                let .Some(safe_rel) = explorer.core.archive.sanitize_extract_rel_path(header.path) else {
+                    if is_harmless_root_entry(header.path) {
+                        continue
+                    }
+                    fail archive_err(norm, 87u32)
+                }
+                let out_path = explorer.core.nav.join_path(dest, safe_rel)
+                if header.kind == .Directory {
+                    ensure_dir_all(out_path)?
+                } else if header.kind == .Regular {
+                    cur_path = .Some(out_path)
+                }
+            },
+            .Data { at, len } => {
+                if cur_path.is_some() {
+                    if total_bytes + len > max_total_bytes {
+                        fail archive_err(norm, 87u32)
+                    }
+                    for b in r.buffer()[at..(at + len)] {
+                        cur_data.push(b)
+                    }
+                    total_bytes += len
+                }
+                let _ = r.skip_data()
+            },
+            .EntryEnd => {
+                if cur_path is .Some(out_path) {
+                    explorer.win32.write_file_bytes(out_path, cur_data.view_of())?
+                    extracted += 1
+                }
+                cur_path = .None
+                cur_data.clear()
+            },
+            .End | .NeedMore => break,
+        }
+    }
+    extracted
+}
+
+/// Live Windows archive layer backed by Blood's pure-Blood `zip`/`tar` packages and `explorer.win32`.
+pub layer ArchiveService.Live: ArchiveService needs { explorer.win32.WinFsSys } {
+    fn list_archive(
+        archive_path: str,
+        inner_dir: str,
+    ) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        live_list_archive(archive_path, inner_dir)?
+    }
+
+    fn read_archive_entry(
+        archive_path: str,
+        inner_path: str,
+        max_bytes: u64,
+    ) -> Vec<u8> fails { explorer.core.model.FsError } {
+        live_read_archive_entry(archive_path, inner_path, max_bytes)?
+    }
+
+    fn extract_archive(
+        archive_path: str,
+        dest_dir: str,
+    ) -> u64 fails { explorer.core.model.FsError } {
+        live_extract_archive(archive_path, dest_dir)?
+    }
+}

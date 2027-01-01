@@ -1426,3 +1426,59 @@ int32_t explorer_win_read_file_head(
     if (out_len) *out_len = (uint64_t)got;
     return 0;
 }
+
+static void ensure_parent_dirs_w(wchar_t *wpath) {
+    size_t len = wcslen(wpath);
+    for (size_t i = 3; i < len; i++) {
+        if (wpath[i] == L'\\' || wpath[i] == L'/') {
+            wchar_t saved = wpath[i];
+            wpath[i] = L'\0';
+            CreateDirectoryW(wpath, NULL);
+            wpath[i] = saved;
+        }
+    }
+}
+
+// Writes raw bytes to path_utf8, creating missing parent directories recursively.
+int32_t explorer_win_write_file_bytes(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    const uint8_t *data,
+    size_t data_len,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = 0;
+    if (!path_utf8 || path_len == 0) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    ensure_parent_dirs_w(wpath);
+    HANDLE h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    int ok = (h != INVALID_HANDLE_VALUE);
+    if (ok) {
+        size_t pos = 0;
+        while (pos < data_len) {
+            DWORD wrote = 0;
+            DWORD chunk = (data_len - pos > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (DWORD)(data_len - pos);
+            if (!WriteFile(h, data + pos, chunk, &wrote, NULL) || wrote == 0) {
+                err = GetLastError();
+                ok = 0;
+                break;
+            }
+            pos += (size_t)wrote;
+        }
+        CloseHandle(h);
+    }
+    SetThreadErrorMode(old_mode, NULL);
+    free(wpath);
+    if (!ok && out_err) *out_err = err;
+    return ok ? 0 : 1;
+}

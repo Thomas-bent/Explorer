@@ -15,6 +15,8 @@ pub struct ContextMenuState {
     pub paste_enabled: bool
     pub pin_visible: bool
     pub pin_is_pinned: bool
+    pub archive_visible: bool
+    pub in_archive: bool
     pub anchor_x: f32
     pub anchor_y: f32
 }
@@ -23,6 +25,9 @@ pub struct ContextMenuState {
 @derive(Copy)
 pub struct MenuCallbacks<Msg> {
     pub on_open: Msg
+    pub on_open_archive: Msg
+    pub on_extract_here: Msg
+    pub on_extract_to_folder: Msg
     pub on_rename: Msg
     pub on_copy: Msg
     pub on_cut: Msg
@@ -114,11 +119,11 @@ pub fn draw_context_menu<Msg>(
 
     let is_row = menu.target is .Row { .. }
     let est_h: f32 = if is_row {
-        if menu.pin_visible { 500.0 } else { 468.0 }
-    } else if menu.pin_visible {
-        260.0
+        let base_h: f32 = if menu.pin_visible { 500.0 } else { 468.0 }
+        if menu.archive_visible { base_h + 104.0 } else { base_h }
     } else {
-        228.0
+        let base_h: f32 = if menu.pin_visible { 260.0 } else { 228.0 }
+        if menu.in_archive { base_h + 72.0 } else { base_h }
     }
     let max_x = vp.w - explorer.ui.tokens.CONTEXT_MENU_W - explorer.ui.tokens.SPACE_2
     let max_y = vp.h - est_h - explorer.ui.tokens.SPACE_2
@@ -158,36 +163,47 @@ pub fn draw_context_menu<Msg>(
             },
         ) { mut v =>
             if is_row {
+                let rw = !menu.in_archive
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_open", label: explorer.core.strings.OPEN, shortcut: "Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_rename", label: explorer.core.strings.RENAME, shortcut: "F2", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_rename)
+                if menu.archive_visible {
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_open_arch", label: explorer.core.strings.OPEN_ARCHIVE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_archive)
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_here", label: explorer.core.strings.EXTRACT_HERE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_here)
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_dir", label: explorer.core.strings.EXTRACT_TO_FOLDER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_to_folder)
+                }
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_rename", label: explorer.core.strings.RENAME, shortcut: "F2", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_rename)
                 if menu.pin_visible {
                     let pin_lbl = if menu.pin_is_pinned { explorer.core.strings.UNPIN_FROM_QUICK_ACCESS } else { explorer.core.strings.PIN_TO_QUICK_ACCESS }
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_pin", label: pin_lbl, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_toggle_pin)
                 }
                 draw_menu_divider(mut v, "div_1", hairline_st)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_copy", label: explorer.core.strings.COPY, shortcut: "Ctrl+C", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_cut", label: explorer.core.strings.CUT, shortcut: "Ctrl+X", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_cut)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_copy", label: explorer.core.strings.COPY, shortcut: "Ctrl+C", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_cut", label: explorer.core.strings.CUT, shortcut: "Ctrl+X", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_cut)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled && rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_copy_path", label: explorer.core.strings.COPY_PATH, shortcut: "Ctrl+Shift+C", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy_path)
                 draw_menu_divider(mut v, "div_2", hairline_st)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
                 draw_menu_divider(mut v, "div_shell", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_props", label: explorer.core.strings.SHOW_PROPERTIES, shortcut: "Alt+Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_properties)
                 draw_menu_divider(mut v, "div_3", hairline_st)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_recycle", label: explorer.core.strings.MOVE_TO_RECYCLE_BIN, shortcut: "Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_recycle)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_recycle", label: explorer.core.strings.MOVE_TO_RECYCLE_BIN, shortcut: "Del", enabled: rw, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_recycle)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: rw, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
             } else {
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                let rw = !menu.in_archive
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled && rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                if menu.in_archive {
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_here", label: explorer.core.strings.EXTRACT_HERE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_here)
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_dir", label: explorer.core.strings.EXTRACT_TO_FOLDER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_to_folder)
+                }
                 if menu.pin_visible {
                     let pin_lbl = if menu.pin_is_pinned { explorer.core.strings.UNPIN_FROM_QUICK_ACCESS } else { explorer.core.strings.PIN_TO_QUICK_ACCESS }
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_pin", label: pin_lbl, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_toggle_pin)
                 }
                 draw_menu_divider(mut v, "div_bg", hairline_st)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
-                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
                 draw_menu_divider(mut v, "div_bg_shell", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)

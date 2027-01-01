@@ -1,0 +1,254 @@
+namespace explorer.core.archive
+
+/// Metadata for a single member inside a `.zip`, `.tar`, or `.tar.gz`/`.tgz` archive.
+@derive(Eq, Show)
+pub struct ArchiveMember {
+    pub rel_path: str
+    pub is_dir: bool
+    pub size_bytes: u64
+    pub modified_unix_s: i64
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    explorer.core.listing.cmp_ascii_ci(a, b) == .Equal
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    eq_ci(s[(s.len() - suffix.len())..s.len()], suffix)
+}
+
+/// Returns true for supported archive extensions (`zip`, `tar`, `tgz`, `gz` via `.tar.gz`).
+pub fn is_archive_extension(ext: str) -> bool {
+    eq_ci(ext, "zip") || eq_ci(ext, "tar") || eq_ci(ext, "tgz")
+}
+
+/// Returns true if a filename ends with `.zip`, `.tar`, `.tgz`, or `.tar.gz`.
+pub fn is_archive_file_name(name: str) -> bool {
+    ends_with_ci(name, ".zip")
+        || ends_with_ci(name, ".tar")
+        || ends_with_ci(name, ".tgz")
+        || ends_with_ci(name, ".tar.gz")
+}
+
+/// Returns true when `path` is a virtual archive path containing `::`.
+pub fn is_archive_path(path: str) -> bool {
+    (try path.find("::")).is_ok()
+}
+
+/// Normalizes an archive inner path to forward slashes with no leading/trailing `/`
+/// and collapsed duplicate slashes.
+pub fn normalize_inner_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_slash = true
+    for i in 0..trimmed.len() {
+        let rb = trimmed.byte(i)
+        let b = if rb == '\\' { '/' } else { rb }
+        if b == '/' {
+            if !prev_slash {
+                buf.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            buf.push_byte(b)
+            prev_slash = false
+        }
+    }
+    let out = buf.to_str() ?? ""
+    while !out.is_empty() && out.byte(out.len() - 1) == '/' {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    out
+}
+
+/// Splits `<real_archive_path>::<inner_path>` into `(norm_archive_file, clean_inner)`.
+pub fn split_archive_path(path: str) -> Option<(str, str)> {
+    let idx_res = try path.find("::")
+    let .Ok(idx) = idx_res else {
+        return .None
+    }
+    let file_part = explorer.core.nav.normalize_path(path[0..idx])
+    if file_part.is_empty() {
+        return .None
+    }
+    let inner_raw = if idx + 2 < path.len() {
+        path[(idx + 2)..path.len()]
+    } else {
+        ""
+    }
+    .Some((file_part, normalize_inner_path(inner_raw)))
+}
+
+/// Constructs a canonical virtual archive path `<archive_file>::<inner_path>`.
+pub fn join_archive_path(archive_file: str, inner_path: str) -> str {
+    let file = explorer.core.nav.normalize_path(archive_file)
+    let inner = normalize_inner_path(inner_path)
+    "$file::$inner"
+}
+
+/// Strict Zip-Slip guard for archive extraction paths.
+/// Rejects empty paths, leading `/` or `\`, drive prefixes (`C:`), `..` segments,
+/// NUL/control bytes, and Windows-illegal filename characters.
+/// Returns a normalized forward-slash relative path, or `.None` if unsafe.
+pub fn sanitize_extract_rel_path(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .None
+    }
+    let first = raw.byte(0)
+    if first == '/' || first == '\\' {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32u8 {
+            return .None
+        }
+        match b {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => return .None,
+            _ => (),
+        }
+    }
+
+    let unified_buf = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_slash = false
+    for i in 0..raw.len() {
+        let rb = raw.byte(i)
+        let b = if rb == '\\' { '/' } else { rb }
+        if b == '/' {
+            if !prev_slash {
+                unified_buf.push_byte('/')
+                prev_slash = true
+            }
+        } else {
+            unified_buf.push_byte(b)
+            prev_slash = false
+        }
+    }
+    let unified = unified_buf.to_str() ?? return .None
+    if unified.is_empty() {
+        return .None
+    }
+    let parts = unified.split("/")
+    let clean: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            return .None
+        }
+        let last = seg.byte(seg.len() - 1)
+        if last == '.' || last == ' ' {
+            return .None
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+/// Suggests an extraction folder path by stripping `.tar.gz`/`.tgz`/`.zip`/`.tar`.
+pub fn default_extract_folder(archive_file: str) -> str {
+    let norm = explorer.core.nav.normalize_path(archive_file)
+    if ends_with_ci(norm, ".tar.gz") {
+        norm[0..(norm.len() - 7)].clone()
+    } else if ends_with_ci(norm, ".tgz") || ends_with_ci(norm, ".zip") || ends_with_ci(norm, ".tar") {
+        norm[0..(norm.len() - 4)].clone()
+    } else {
+        "${norm}_extracted"
+    }
+}
+
+priv fn has_entry_name_ci(entries: [explorer.core.model.FileEntry], name: str) -> bool {
+    for e in entries {
+        if eq_ci(e.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists direct children of `inner_dir` inside an archive, synthesizing
+/// intermediate directory entries when archives only list leaf files.
+pub fn list_archive_dir(
+    members: [ArchiveMember],
+    archive_file: str,
+    inner_dir: str,
+) -> Vec<explorer.core.model.FileEntry> {
+    let clean_dir = normalize_inner_path(inner_dir)
+    let prefix = if clean_dir.is_empty() { "" } else { "$clean_dir/" }
+    let out: Vec<explorer.core.model.FileEntry> = []
+
+    for m in members {
+        let mpath = normalize_inner_path(m.rel_path)
+        if mpath.is_empty() {
+            continue
+        }
+        let rest: str = if prefix.is_empty() {
+            mpath.clone()
+        } else if mpath.len() > prefix.len() && eq_ci(mpath[0..prefix.len()], prefix) {
+            mpath[prefix.len()..mpath.len()].clone()
+        } else {
+            continue
+        }
+        if rest.is_empty() {
+            continue
+        }
+        let slash_res = try rest.find("/")
+        match slash_res {
+            .Ok(slash_idx) => {
+                if slash_idx == 0 {
+                    continue
+                }
+                let child_name = rest[0..slash_idx].clone()
+                if !has_entry_name_ci(out.view_of(), child_name) {
+                    let child_inner = if prefix.is_empty() {
+                        child_name.clone()
+                    } else {
+                        "$prefix$child_name"
+                    }
+                    out.push(explorer.core.model.FileEntry {
+                        name: child_name,
+                        full_path: join_archive_path(archive_file, child_inner),
+                        kind: .Folder,
+                        size_bytes: 0,
+                        modified_unix_s: m.modified_unix_s,
+                        extension: "",
+                        is_hidden: false,
+                        is_system: false,
+                    })
+                }
+            },
+            .Err(_) => {
+                if !has_entry_name_ci(out.view_of(), rest) {
+                    let kind: explorer.core.model.EntryKind = if m.is_dir { .Folder } else { .File }
+                    let child_inner = if prefix.is_empty() {
+                        rest.clone()
+                    } else {
+                        "$prefix$rest"
+                    }
+                    let ext = explorer.core.nav.file_extension_lower(rest, kind)
+                    out.push(explorer.core.model.FileEntry {
+                        name: rest,
+                        full_path: join_archive_path(archive_file, child_inner),
+                        kind,
+                        size_bytes: if m.is_dir { 0 } else { m.size_bytes },
+                        modified_unix_s: m.modified_unix_s,
+                        extension: ext,
+                        is_hidden: false,
+                        is_system: false,
+                    })
+                }
+            },
+        }
+    }
+    out
+}

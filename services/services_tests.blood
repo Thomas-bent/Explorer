@@ -404,3 +404,91 @@ test "live win32 preview reads text head and decodes PNG in isolated temp dir" {
         assert pv.kind is .Text { total_lines: 2, truncated: false, .. }
     }
 }
+
+test "memory archive service lists, reads, and extracts bundle.zip" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    provide { FsService.MemoryShared(move fs_a), ArchiveService.MemoryShared(move fs_b) } {
+        let arch = "C:\\Users\\dev\\Downloads\\bundle.zip"
+        let root = ArchiveService.list_archive(arch, "")?
+        assert root.len() == 2
+        let docs = ArchiveService.list_archive(arch, "docs")?
+        assert docs.len() == 1
+        assert docs[0].name == "readme.md"
+
+        let bytes = ArchiveService.read_archive_entry(arch, "docs/readme.md", 1024)?
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        assert text.contains("Bundle")
+
+        let extracted = ArchiveService.extract_archive(arch, "C:\\Users\\dev\\Downloads\\bundle")?
+        assert extracted == 2
+        assert FsService.exists("C:\\Users\\dev\\Downloads\\bundle\\docs")
+        assert FsService.list_dir("C:\\Users\\dev\\Downloads\\bundle\\docs")?[0].name == "readme.md"
+    }
+}
+
+test "live win32 zip archive browse, preview read, and zip-slip-safe extract" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, FsService.Live, ArchiveService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-zip-")?
+        defer tmp.close()?
+        let z = zip.Archive.new()
+        z.put("docs/", [], .Stored)?
+        z.put("docs/sub/", [], .Stored)?
+        z.put("docs/hello.txt", std.bytes.of_str("hello zip\n").view_of(), .Deflated)?
+        let zip_bytes = z.to_bytes()
+        let zip_path = explorer.core.nav.join_path(tmp.path(), "test.zip")
+        explorer.win32.write_file_bytes(zip_path, zip_bytes.view_of())?
+
+        let docs = ArchiveService.list_archive(zip_path, "docs")?
+        assert docs.len() == 2
+
+        let read_bytes = ArchiveService.read_archive_entry(zip_path, "docs/hello.txt", 1024)?
+        assert std.text.from_utf8_slice(read_bytes.view_of())? == "hello zip\n"
+
+        // Extract into a non-existent nested directory with explicit dir entries.
+        let dest = explorer.core.nav.join_path(explorer.core.nav.join_path(tmp.path(), "nested"), "out")
+        let count = ArchiveService.extract_archive(zip_path, dest)?
+        assert count == 1
+        assert FsService.exists(explorer.core.nav.join_path(dest, "docs\\sub"))
+
+        // Zip-slip archive is rejected fail-closed by zip path validation before extraction.
+        let evil = zip.Archive.new()
+        evil.put("../escape.txt", std.bytes.of_str("evil").view_of(), .Stored)?
+        let evil_path = explorer.core.nav.join_path(tmp.path(), "evil.zip")
+        explorer.win32.write_file_bytes(evil_path, evil.to_bytes().view_of())?
+        let evil_res = try ArchiveService.extract_archive(evil_path, dest)
+        assert evil_res.is_err()
+        assert !FsService.exists(explorer.core.nav.join_path(tmp.path(), "escape.txt"))
+
+        // .tar.gz with explicit dir entries extracts cleanly into non-existent destination.
+        let tw = tar.Writer.new()
+        let tar_out: Vec<u8> = []
+        tw.write_entry(tar.Header.dir("alpha/"), [], mut tar_out)?
+        tw.write_entry(tar.Header.dir("alpha/beta/"), [], mut tar_out)?
+        let tdata = std.bytes.of_str("hello tar\n")
+        tw.write_entry(tar.Header.file("alpha/beta/hi.txt", tdata.len()), tdata.view_of(), mut tar_out)?
+        tw.finish(mut tar_out)?
+        let tgz_bytes = std.compress.gzip.compress(tar_out.view_of())
+        let tgz_path = explorer.core.nav.join_path(tmp.path(), "sample.tar.gz")
+        explorer.win32.write_file_bytes(tgz_path, tgz_bytes.view_of())?
+
+        let tgz_dest = explorer.core.nav.join_path(tmp.path(), "tgz-out")
+        let tcount = ArchiveService.extract_archive(tgz_path, tgz_dest)?
+        assert tcount == 1
+        assert FsService.exists(explorer.core.nav.join_path(tgz_dest, "alpha\\beta"))
+
+        // Malicious .tar with ../ traversal fails closed and writes nothing outside dest.
+        let evil_tw = tar.Writer.with_options(tar.Options.raw())
+        let evil_tar: Vec<u8> = []
+        let ebytes = std.bytes.of_str("bad")
+        evil_tw.write_entry(tar.Header.file("../tar-escape.txt", ebytes.len()), ebytes.view_of(), mut evil_tar)?
+        evil_tw.finish(mut evil_tar)?
+        let evil_tar_path = explorer.core.nav.join_path(tmp.path(), "evil.tar")
+        explorer.win32.write_file_bytes(evil_tar_path, evil_tar.view_of())?
+        let evil_tar_res = try ArchiveService.extract_archive(evil_tar_path, tgz_dest)
+        assert evil_tar_res.is_err()
+        assert !FsService.exists(explorer.core.nav.join_path(tmp.path(), "tar-escape.txt"))
+    }
+}

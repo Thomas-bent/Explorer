@@ -137,3 +137,11 @@ pub const PREVIEW_ATTRIBUTES: str = "Attributes"
 pub const ATTR_HIDDEN: str = "Hidden"
 pub const ATTR_SYSTEM: str = "System"
 pub const ATTR_NORMAL: str = "Standard"
+
+// Virtual archive browsing and extraction
+pub const OPEN_ARCHIVE: str = "Open archive"
+pub const EXTRACT_HERE: str = "Extract here"
+pub const EXTRACT_TO_FOLDER: str = "Extract to folder"
+pub const EXTRACTED_STATUS: str = "Extracted"
+pub const ARCHIVE_READ_ONLY: str = "Archives are read-only"
+pub const ARCHIVE_BAD: str = "Unable to read archive"
