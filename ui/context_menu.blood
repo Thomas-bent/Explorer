@@ -29,6 +29,9 @@ pub struct MenuCallbacks<Msg> {
     pub on_paste: Msg
     pub on_copy_path: Msg
     pub on_toggle_pin: Msg
+    pub on_open_terminal: Msg
+    pub on_reveal: Msg
+    pub on_properties: Msg
     pub on_new_folder: Msg
     pub on_new_file: Msg
     pub on_recycle: Msg
@@ -111,11 +114,11 @@ pub fn draw_context_menu<Msg>(
 
     let is_row = menu.target is .Row { .. }
     let est_h: f32 = if is_row {
-        if menu.pin_visible { 396.0 } else { 356.0 }
+        if menu.pin_visible { 500.0 } else { 468.0 }
     } else if menu.pin_visible {
-        156.0
+        260.0
     } else {
-        116.0
+        228.0
     }
     let max_x = vp.w - explorer.ui.tokens.CONTEXT_MENU_W - explorer.ui.tokens.SPACE_2
     let max_y = vp.h - est_h - explorer.ui.tokens.SPACE_2
@@ -169,6 +172,10 @@ pub fn draw_context_menu<Msg>(
                 draw_menu_divider(mut v, "div_2", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+                draw_menu_divider(mut v, "div_shell", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_props", label: explorer.core.strings.SHOW_PROPERTIES, shortcut: "Alt+Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_properties)
                 draw_menu_divider(mut v, "div_3", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_recycle", label: explorer.core.strings.MOVE_TO_RECYCLE_BIN, shortcut: "Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_recycle)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
@@ -181,6 +188,10 @@ pub fn draw_context_menu<Msg>(
                 draw_menu_divider(mut v, "div_bg", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+                draw_menu_divider(mut v, "div_bg_shell", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_props", label: explorer.core.strings.SHOW_PROPERTIES, shortcut: "Alt+Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_properties)
             }
         }
     }

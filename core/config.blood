@@ -7,6 +7,31 @@ pub struct PinnedFolder {
     pub path: str
 }
 
+/// Persisted widths for the right-aligned Details table columns.
+@derive(Copy, Eq, Show)
+pub struct ColumnWidths {
+    pub modified_w: f32
+    pub type_w: f32
+    pub size_w: f32
+}
+
+pub fn ColumnWidths.default() -> ColumnWidths {
+    ColumnWidths {
+        modified_w: 136.0,
+        type_w: 104.0,
+        size_w: 88.0,
+    }
+}
+
+/// Clamps column widths safely (including NaN fallback to defaults).
+pub fn clamp_column_widths(w: ColumnWidths) -> ColumnWidths {
+    ColumnWidths {
+        modified_w: clamp_f32(w.modified_w, 96.0, 240.0, 136.0),
+        type_w: clamp_f32(w.type_w, 72.0, 220.0, 104.0),
+        size_w: clamp_f32(w.size_w, 64.0, 180.0, 88.0),
+    }
+}
+
 /// Persisted session, layout, preference, and bookmark state for Blood-Explorer.
 @derive(std.Json, Eq, Show)
 pub struct AppConfig {
@@ -22,6 +47,9 @@ pub struct AppConfig {
     pub pinned_folders: Vec<PinnedFolder>
     pub window_w: f32
     pub window_h: f32
+    pub col_modified_w: f32 = 136.0
+    pub col_type_w: f32 = 104.0
+    pub col_size_w: f32 = 88.0
 }
 
 /// Default clean configuration for first launch or corrupt-config fallback.
@@ -39,6 +67,9 @@ pub fn AppConfig.default() -> AppConfig {
         pinned_folders: [],
         window_w: 1200.0,
         window_h: 760.0,
+        col_modified_w: 136.0,
+        col_type_w: 104.0,
+        col_size_w: 88.0,
     }
 }
 
@@ -72,6 +103,14 @@ pub fn decode_config(raw: str) -> AppConfig {
     }
     cfg.window_w = clamp_f32(cfg.window_w, 800.0, 7680.0, 1200.0)
     cfg.window_h = clamp_f32(cfg.window_h, 480.0, 4320.0, 760.0)
+    let clamped_cols = clamp_column_widths(ColumnWidths {
+        modified_w: cfg.col_modified_w,
+        type_w: cfg.col_type_w,
+        size_w: cfg.col_size_w,
+    })
+    cfg.col_modified_w = clamped_cols.modified_w
+    cfg.col_type_w = clamped_cols.type_w
+    cfg.col_size_w = clamped_cols.size_w
     if cfg.tab_paths.is_empty() {
         cfg.active_tab_ix = 0
     } else if cfg.active_tab_ix >= cfg.tab_paths.len() {
@@ -194,4 +233,21 @@ pub fn filter_hidden(
         }
     }
     out
+}
+
+/// Extracts clamped `ColumnWidths` from `cfg`.
+pub fn column_widths_from_config(cfg: AppConfig) -> ColumnWidths {
+    clamp_column_widths(ColumnWidths {
+        modified_w: cfg.col_modified_w,
+        type_w: cfg.col_type_w,
+        size_w: cfg.col_size_w,
+    })
+}
+
+/// Writes clamped `ColumnWidths` back into `cfg`.
+pub fn apply_column_widths(mut cfg: AppConfig, w: ColumnWidths) {
+    let c = clamp_column_widths(w)
+    cfg.col_modified_w = c.modified_w
+    cfg.col_type_w = c.type_w
+    cfg.col_size_w = c.size_w
 }

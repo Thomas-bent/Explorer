@@ -89,3 +89,36 @@ test "filter_hidden hides hidden and system entries when disabled" {
     let hidden_on = filter_hidden(entries, true)
     assert hidden_on.len() == 4
 }
+
+test "column widths clamp safely, persist, and decode v0.2.1 JSON without new keys" {
+    let clamped = clamp_column_widths(ColumnWidths {
+        modified_w: 10.0,
+        type_w: 999.0,
+        size_w: 120.0,
+    })
+    assert clamped.modified_w == 96.0
+    assert clamped.type_w == 220.0
+    assert clamped.size_w == 120.0
+
+    let cfg = AppConfig.default()
+    apply_sort_spec(mut cfg, explorer.core.model.SortSpec.default())
+    apply_column_widths(mut cfg, ColumnWidths {
+        modified_w: 180.0,
+        type_w: 140.0,
+        size_w: 110.0,
+    })
+    let restored = decode_config(encode_config(cfg))
+    let cols = column_widths_from_config(restored)
+    assert cols.modified_w == 180.0
+    assert cols.type_w == 140.0
+    assert cols.size_w == 110.0
+
+    // Older v0.2.1 config JSON omitting col_*_w should load cleanly with default widths.
+    let legacy_json = "{\"theme_dark\":false,\"show_hidden\":true,\"split_view\":false,\"tab_paths\":[\"C:\\\\\"],\"active_tab_ix\":0,\"secondary_path\":\"\",\"sort_col\":\"name\",\"sort_asc\":true,\"folders_first\":true,\"pinned_folders\":[],\"window_w\":1280.0,\"window_h\":720.0}"
+    let legacy = decode_config(legacy_json)
+    assert !legacy.theme_dark
+    assert legacy.show_hidden
+    assert legacy.window_w == 1280.0
+    let legacy_cols = column_widths_from_config(legacy)
+    assert legacy_cols == ColumnWidths.default()
+}

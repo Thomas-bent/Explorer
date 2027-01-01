@@ -80,9 +80,11 @@ pub const PALETTE_W: f32 = 520.0
 pub const PALETTE_ROW_H: f32 = 36.0
 pub const DRIVE_BAR_H: f32 = 4.0
 pub const STATUS_DOT_SIZE: f32 = 6.0
-pub const COL_MODIFIED_W: f32 = 152.0
-pub const COL_TYPE_W: f32 = 112.0
-pub const COL_SIZE_W: f32 = 96.0
+pub const COL_MODIFIED_W: f32 = 136.0
+pub const COL_TYPE_W: f32 = 104.0
+pub const COL_SIZE_W: f32 = 88.0
+pub const COL_RESIZE_HANDLE_W: f32 = 6.0
+pub const COL_NAME_MIN_W: f32 = 160.0
 pub const CONTEXT_MENU_W: f32 = 228.0
 pub const CONTEXT_MENU_ROW_H: f32 = 32.0
 pub const CONFIRM_DIALOG_W: f32 = 360.0
@@ -433,6 +435,22 @@ pub fn style_hidden_row_selected(p: Palette, focused: bool) -> ui.Style {
         border: if focused { .Some(p.accent) } else { .None },
         opacity: 0.65,
     }
+}
+
+pub fn style_col_resize_handle(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+    }
+}
+
+pub fn style_col_resize_bar(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.hairline) }
+}
+
+pub fn style_col_resize_bar_active(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.accent) }
 }
 
 pub fn style_menu_backdrop() -> ui.Style {

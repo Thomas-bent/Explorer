@@ -12,6 +12,9 @@ pub struct MemoryShellLog {
     pub recycled_paths: Vec<str>
     pub clipboard_texts: Vec<str>
     pub clipboard_files: explorer.core.selection.FileClipboard
+    pub terminal_dirs: Vec<str>
+    pub properties_paths: Vec<str>
+    pub revealed_paths: Vec<str>
 }
 
 priv fn empty_shell_log() -> MemoryShellLog {
@@ -20,6 +23,9 @@ priv fn empty_shell_log() -> MemoryShellLog {
         recycled_paths: [],
         clipboard_texts: [],
         clipboard_files: explorer.core.selection.FileClipboard.empty(),
+        terminal_dirs: [],
+        properties_paths: [],
+        revealed_paths: [],
     }
 }
 
@@ -630,6 +636,27 @@ pub layer ShellService.MemoryShared(
             l.clipboard_files = explorer.core.selection.FileClipboard.empty()
         }
     }
+
+    fn open_in_terminal(dir_path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(dir_path)
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.terminal_dirs.push(norm)
+        }
+    }
+
+    fn show_properties(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.properties_paths.push(norm)
+        }
+    }
+
+    fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.revealed_paths.push(norm)
+        }
+    }
 }
 
 /// Default deterministic in-memory `ShellService` matching the sample tree.
@@ -677,6 +704,21 @@ pub layer ShellService.Memory: ShellService {
 
     fn clear_clipboard_files() {
         log.with { mut l => l.clipboard_files = explorer.core.selection.FileClipboard.empty() }
+    }
+
+    fn open_in_terminal(dir_path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(dir_path)
+        log.with { mut l => l.terminal_dirs.push(norm) }
+    }
+
+    fn show_properties(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        log.with { mut l => l.properties_paths.push(norm) }
+    }
+
+    fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        log.with { mut l => l.revealed_paths.push(norm) }
     }
 }
 

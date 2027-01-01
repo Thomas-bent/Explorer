@@ -51,6 +51,13 @@ pub struct DragState {
     pub drop_target: Option<DropTarget>
 }
 
+@derive(Copy, Eq, Show)
+pub struct ColResizeState {
+    pub col: u8
+    pub start_x: f32
+    pub orig_widths: explorer.core.config.ColumnWidths
+}
+
 pub struct ShellState {
     pub theme: explorer.ui.tokens.ThemeMode = .Dark
     pub tabs: Vec<TabItem>
@@ -85,6 +92,8 @@ pub struct ShellState {
     pub win_width_pt: f32 = explorer.ui.tokens.WINDOW_DEFAULT_W
     pub win_height_pt: f32 = explorer.ui.tokens.WINDOW_DEFAULT_H
     pub drag: Option<DragState> = .None
+    pub col_widths: explorer.core.config.ColumnWidths = explorer.core.config.ColumnWidths.default()
+    pub col_resize: Option<ColResizeState> = .None
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
@@ -141,6 +150,12 @@ pub enum ShellMsg {
     CancelDeletePermanent
     OpenRowMenu { pane: explorer.core.tabs.ActivePane, index: u64, x: f32, y: f32 }
     OpenBgMenu { pane: explorer.core.tabs.ActivePane, x: f32, y: f32 }
+    OpenInTerminalMenu
+    RevealInExplorerMenu
+    ShowPropertiesMenu
+    ShowPropertiesFocused
+    ColResizeEvent { kind: u8, col: u8, x: f32 }
+    ResetColumns
     DismissMenu
     FocusSearch { tree_mode: bool }
     SearchQueryChanged { value: str }
@@ -318,8 +333,12 @@ priv fn current_config(s: ShellState) -> explorer.core.config.AppConfig {
         pinned_folders: pinned,
         window_w: s.win_width_pt,
         window_h: s.win_height_pt,
+        col_modified_w: s.col_widths.modified_w,
+        col_type_w: s.col_widths.type_w,
+        col_size_w: s.col_widths.size_w,
     }
     explorer.core.config.apply_sort_spec(mut cfg, active_sort)
+    explorer.core.config.apply_column_widths(mut cfg, s.col_widths)
     cfg
 }
 
@@ -418,6 +437,8 @@ pub fn ShellState.initial() -> ShellState needs {
         win_width_pt: cfg.window_w,
         win_height_pt: cfg.window_h,
         drag: .None,
+        col_widths: explorer.core.config.column_widths_from_config(cfg),
+        col_resize: .None,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
 }
@@ -1161,12 +1182,83 @@ priv fn draw_drag_badge(
     }
 }
 
+priv fn menu_target_path_and_dir(s: ShellState) -> (str, str) {
+    let fallback_dir = active_path_of(s)
+    match s.context_menu {
+        .Some(menu) => match menu.target {
+            .Row { pane, index } => {
+                let entries: Vec<explorer.core.model.FileEntry> = match pane {
+                    .Primary => if s.tabs.len() > 0u64 {
+                        let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+                        e
+                    } else { [] }
+                    .Secondary => {
+                        let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+                        e
+                    }
+                }
+                if index < entries.len() {
+                    let item_path = entries[index].full_path.clone()
+                    let term_dir = if entries[index].kind == .Folder {
+                        item_path.clone()
+                    } else {
+                        explorer.core.nav.parent_path(item_path) ?? fallback_dir
+                    }
+                    (item_path, term_dir)
+                } else {
+                    (fallback_dir.clone(), fallback_dir)
+                }
+            }
+            .Background { pane } => {
+                let dir = match pane {
+                    .Primary => if s.tabs.len() > 0u64 { explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history) } else { fallback_dir }
+                    .Secondary => explorer.core.nav.current(s.secondary_pane.history)
+                }
+                (dir.clone(), dir)
+            }
+        }
+        .None => (fallback_dir.clone(), fallback_dir)
+    }
+}
+
+priv fn focused_item_or_dir(s: ShellState) -> str {
+    let side = active_side(s)
+    let entries = active_effective_entries(s)
+    let sel_ix: Option<u64> = match side {
+        .Primary => if s.tabs.len() > 0u64 { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) } else { .None }
+        .Secondary => focused_or_first(s.secondary_pane.selection)
+    }
+    match sel_ix {
+        .Some(i) => if i < entries.len() { entries[i].full_path.clone() } else { active_path_of(s) }
+        .None => active_path_of(s)
+    }
+}
+
+priv fn clamp_col_widths_for_pane(s: ShellState, raw: explorer.core.config.ColumnWidths) -> explorer.core.config.ColumnWidths {
+    let c = explorer.core.config.clamp_column_widths(raw)
+    let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W
+    let pane_w = if s.split_view { (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { panes_w }
+    let chrome = explorer.ui.tokens.SPACE_2 * 2.0 + explorer.ui.tokens.COL_RESIZE_HANDLE_W * 3.0
+    let max_sum = pane_w - chrome - explorer.ui.tokens.COL_NAME_MIN_W
+    let cur_sum = c.modified_w + c.type_w + c.size_w
+    if max_sum <= 0.0 || cur_sum <= max_sum {
+        return c
+    }
+    let scale = max_sum / cur_sum
+    explorer.core.config.clamp_column_widths(explorer.core.config.ColumnWidths {
+        modified_w: c.modified_w * scale,
+        type_w: c.type_w * scale,
+        size_w: c.size_w * scale,
+    })
+}
+
 priv fn execute_palette_action(
     mut s: ShellState,
     move action: explorer.ui.palette.UiPaletteAction,
     mut cmds: ui.Cmds<ShellMsg>,
 ) needs {
     explorer.services.FsService,
+    explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
@@ -1180,6 +1272,32 @@ priv fn execute_palette_action(
                 run_recursive_search(mut s)
             }
             set_feedback(mut s, if s.show_hidden { explorer.core.strings.HIDDEN_SHOWN } else { explorer.core.strings.HIDDEN_HIDDEN }, false)
+            persist_config(s)
+        }
+        .OpenTerminal => {
+            let dir = active_path_of(s)
+            match try explorer.services.ShellService.open_in_terminal(dir) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.OPENED_IN_TERMINAL, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .RevealInExplorer => {
+            let target = focused_item_or_dir(s)
+            match try explorer.services.ShellService.reveal_in_explorer(target) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.REVEALED_IN_EXPLORER, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .ShowProperties => {
+            let target = focused_item_or_dir(s)
+            match try explorer.services.ShellService.show_properties(target) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.OPENED_PROPERTIES, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .ResetColumns => {
+            s.col_widths = explorer.core.config.ColumnWidths.default()
+            s.col_resize = .None
             persist_config(s)
         }
         .Core { action: inner } => match move inner {
@@ -1362,6 +1480,11 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
         .None => .None
     }
 
+    let resizing_col: Option<u8> = match s.col_resize {
+        .Some(rs) => .Some(rs.col)
+        .None => .None
+    }
+
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
             if drag_active {
@@ -1396,6 +1519,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 let page = explorer.ui.file_list.page_rows_for_height(list_view_h).to_i64()
                 v.key(.PageUp, ui.Mods {}, .KeyMove { delta: 0 - page })
                 v.key(.PageDown, ui.Mods {}, .KeyMove { delta: page })
+                v.key(.Enter, ui.Mods { opt: true }, .ShowPropertiesFocused)
                 v.key(.Enter, ui.Mods {}, .OpenSelected)
                 v.key(.Backspace, ui.Mods {}, .NavUp)
                 v.key(.F { n: 2u8 }, ui.Mods {}, .StartRename)
@@ -1491,6 +1615,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 list_view_h,
                                 pointer_down,
                                 drop_target_dir: drop_target_dir.clone(),
+                                col_widths: s.col_widths,
+                                resizing_col,
                             },
                             s.tabs[ix].pane.selection,
                             s.clipboard,
@@ -1499,6 +1625,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             p,
                             .FocusPane { pane: .Primary },
                             |col| ShellMsg.SortBy { pane: .Primary, col },
+                            |kind, col, x| ShellMsg.ColResizeEvent { kind, col, x },
                             |row_ix, mods, x, y| ShellMsg.RowPointerDown { pane: .Primary, index: row_ix, mods, x, y },
                             |kind, x, y, copy_mode| ShellMsg.DragStep { kind, x, y, copy_mode },
                             |row_ix| ShellMsg.OpenRow { pane: .Primary, index: row_ix },
@@ -1531,6 +1658,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 list_view_h,
                                 pointer_down,
                                 drop_target_dir: drop_target_dir.clone(),
+                                col_widths: s.col_widths,
+                                resizing_col,
                             },
                             s.secondary_pane.selection,
                             s.clipboard,
@@ -1539,6 +1668,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             p,
                             .FocusPane { pane: .Secondary },
                             |col| ShellMsg.SortBy { pane: .Secondary, col },
+                            |kind, col, x| ShellMsg.ColResizeEvent { kind, col, x },
                             |row_ix, mods, x, y| ShellMsg.RowPointerDown { pane: .Secondary, index: row_ix, mods, x, y },
                             |kind, x, y, copy_mode| ShellMsg.DragStep { kind, x, y, copy_mode },
                             |row_ix| ShellMsg.OpenRow { pane: .Secondary, index: row_ix },
@@ -1578,6 +1708,9 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     on_paste: .Paste,
                     on_copy_path: .CopyPath,
                     on_toggle_pin: .TogglePinMenuTarget,
+                    on_open_terminal: .OpenInTerminalMenu,
+                    on_reveal: .RevealInExplorerMenu,
+                    on_properties: .ShowPropertiesMenu,
                     on_new_folder: .NewFolder,
                     on_new_file: .NewFile,
                     on_recycle: .RecycleSelected,
@@ -2354,6 +2487,69 @@ pub fn on(
         }
         .DismissMenu => {
             s.context_menu = .None
+        }
+        .OpenInTerminalMenu => {
+            let (_, term_dir) = menu_target_path_and_dir(s)
+            s.context_menu = .None
+            match try explorer.services.ShellService.open_in_terminal(term_dir) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.OPENED_IN_TERMINAL, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .RevealInExplorerMenu => {
+            let (item_path, _) = menu_target_path_and_dir(s)
+            s.context_menu = .None
+            match try explorer.services.ShellService.reveal_in_explorer(item_path) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.REVEALED_IN_EXPLORER, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .ShowPropertiesMenu => {
+            let (item_path, _) = menu_target_path_and_dir(s)
+            s.context_menu = .None
+            match try explorer.services.ShellService.show_properties(item_path) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.OPENED_PROPERTIES, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .ShowPropertiesFocused => {
+            let target = focused_item_or_dir(s)
+            match try explorer.services.ShellService.show_properties(target) {
+                .Ok(()) => set_feedback(mut s, explorer.core.strings.OPENED_PROPERTIES, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
+        .ColResizeEvent { kind, col, x } => {
+            if kind == 3u8 {
+                s.col_widths = explorer.core.config.ColumnWidths.default()
+                s.col_resize = .None
+                persist_config(s)
+            } else if kind == 4u8 {
+                s.col_resize = .None
+            } else if kind == 0u8 {
+                s.col_resize = .Some(ColResizeState {
+                    col,
+                    start_x: x,
+                    orig_widths: s.col_widths,
+                })
+            } else if s.col_resize is .Some(rs) {
+                let delta = rs.start_x - x
+                let raw = match rs.col {
+                    0u8 => explorer.core.config.ColumnWidths { modified_w: rs.orig_widths.modified_w + delta, ..rs.orig_widths }
+                    1u8 => explorer.core.config.ColumnWidths { type_w: rs.orig_widths.type_w + delta, ..rs.orig_widths }
+                    _ => explorer.core.config.ColumnWidths { size_w: rs.orig_widths.size_w + delta, ..rs.orig_widths }
+                }
+                s.col_widths = clamp_col_widths_for_pane(s, raw)
+                if kind == 2u8 {
+                    s.col_resize = .None
+                    persist_config(s)
+                }
+            }
+        }
+        .ResetColumns => {
+            s.col_widths = explorer.core.config.ColumnWidths.default()
+            s.col_resize = .None
+            persist_config(s)
         }
         .FocusSearch { tree_mode } => {
             s.search_mode = if tree_mode { .RecursiveTree } else { .DirFilter }

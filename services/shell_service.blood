@@ -14,6 +14,9 @@ pub service ShellService {
     ) fails { explorer.core.model.FsError }
     fn get_clipboard_files() -> explorer.core.selection.FileClipboard
     fn clear_clipboard_files()
+    fn open_in_terminal(dir_path: str) fails { explorer.core.model.FsError }
+    fn show_properties(path: str) fails { explorer.core.model.FsError }
+    fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError }
 }
 
 /// Live Windows shell layer backed by `explorer.win32`.
@@ -55,5 +58,17 @@ pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
 
     fn clear_clipboard_files() {
         explorer.win32.clear_clipboard_files()
+    }
+
+    fn open_in_terminal(dir_path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.open_in_terminal(dir_path)?
+    }
+
+    fn show_properties(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.show_properties(path)?
+    }
+
+    fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.reveal_in_explorer(path)?
     }
 }

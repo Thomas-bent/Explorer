@@ -199,3 +199,33 @@ pub fn get_clipboard_files() -> explorer.core.selection.FileClipboard needs { Wi
 pub fn clear_clipboard_files() needs { WinFsSys } {
     WinFsSys.clear_clipboard_files_raw()
 }
+
+/// Opens Windows Terminal (falling back to PowerShell) at `dir_path`.
+pub fn open_in_terminal(dir_path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.open_in_terminal_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Shows the native Windows Properties dialog for `path`.
+pub fn show_properties(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.show_properties_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Reveals `path` inside Windows File Explorer (`/select`).
+pub fn reveal_in_explorer(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.reveal_in_explorer_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}

@@ -309,3 +309,18 @@ test "live win32 atomic config write and read roundtrip in isolated temp dir" {
         assert !decoded.theme_dark
     }
 }
+
+test "memory shell service logs terminal, properties, and reveal actions" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide { ShellService.MemoryShared(move fs_a, move log_a) } {
+        ShellService.open_in_terminal("C:/Users/dev/Documents")?
+        ShellService.show_properties("C:/Users/dev/notes.md")?
+        ShellService.reveal_in_explorer("C:/Users/dev/notes.md")?
+    }
+    assert backend.terminal_dirs() == ["C:\\Users\\dev\\Documents"]
+    assert backend.properties_paths() == ["C:\\Users\\dev\\notes.md"]
+    assert backend.revealed_paths() == ["C:\\Users\\dev\\notes.md"]
+}
