@@ -783,3 +783,108 @@ test "shell persists theme, tabs, split view, sort, hidden files, and pinned fol
         assert s2.pinned_folders[0u64].path == "C:\\Users\\dev\\Documents\\Empty"
     }
 }
+
+test "shell Windows shell actions dispatch to ShellService and Alt+Enter opens Properties" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Focus TODO.md (index 2), press Alt+Enter -> Properties logged for TODO.md.
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Enter, ui.Mods { opt: true })
+        let props = backend.properties_paths()
+        assert props.len() == 1u64
+        assert props[0u64] == "C:\\Users\\dev\\Documents\\projects\\TODO.md"
+
+        // Context menu on folder row 0 (`explorer`) -> Open in Terminal (inside explorer) & Reveal in Windows Explorer.
+        dispatch(mut s, .OpenRowMenu { pane: .Primary, index: 0u64, x: 300.0, y: 120.0 })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        dispatch(mut s, .OpenInTerminalMenu)
+        let terms = backend.terminal_dirs()
+        assert terms.len() == 1u64
+        assert terms[0u64] == "C:\\Users\\dev\\Documents\\projects\\explorer"
+
+        dispatch(mut s, .OpenRowMenu { pane: .Primary, index: 2u64, x: 300.0, y: 180.0 })
+        dispatch(mut s, .RevealInExplorerMenu)
+        let revs = backend.revealed_paths()
+        assert revs.len() == 1u64
+        assert revs[0u64] == "C:\\Users\\dev\\Documents\\projects\\TODO.md"
+    }
+}
+
+test "shell draggable column resize clamps bounds, persists across restart, resets, and lints cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        assert s.col_widths == explorer.core.config.ColumnWidths.default()
+
+        // Drag `resize_mod` handle 40 pt to the left -> widens Modified from 136 to 176.
+        let hdr = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("col_header")
+        let hr = node_rect(w, hdr.child("resize_mod"))
+        let hx = hr.x + hr.w * 0.5
+        let hy = hr.y + hr.h * 0.5
+        let t = w.now_ns + 1_000_000_000u64
+        route_input_meta(mut w, mut s, ui.Input.Down { x: hx, y: hy }, ui.engine.InputMeta { time_ns: t })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: hx - 40.0, y: hy }, ui.engine.InputMeta { time_ns: t + 10_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Up { x: hx - 40.0, y: hy }, ui.engine.InputMeta { time_ns: t + 20_000_000u64 })
+        assert s.col_widths.modified_w == 176.0
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Clamp check: dragging 500 pt left clamps Modified to max 240.0.
+        dispatch(mut s, .ColResizeEvent { kind: 0u8, col: 0u8, x: 600.0 })
+        dispatch(mut s, .ColResizeEvent { kind: 2u8, col: 0u8, x: 100.0 })
+        assert s.col_widths.modified_w == 240.0
+
+        // Fresh ShellState restores persisted column widths.
+        let s2 = explorer.ui.shell.ShellState.initial()
+        assert s2.col_widths.modified_w == 240.0
+
+        // Command palette Reset column widths restores defaults.
+        dispatch(mut s, .ResetColumns)
+        assert s.col_widths == explorer.core.config.ColumnWidths.default()
+    }
+}

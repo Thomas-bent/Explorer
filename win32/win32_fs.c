@@ -1279,3 +1279,105 @@ int32_t explorer_win_write_file_atomic(
     SetThreadErrorMode(old_mode, NULL);
     return ok ? 0 : 1;
 }
+
+// Opens Windows Terminal (falling back to PowerShell) rooted at dir_utf8.
+int32_t explorer_win_open_in_terminal(const uint8_t *dir_utf8, size_t dir_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wdir = utf8_to_wide_alloc(dir_utf8, dir_len, 2);
+    if (!wdir) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    size_t wlen = wcslen(wdir);
+    // Strip trailing backslash on non-root paths so \" doesn't escape the closing quote.
+    int is_root = (wlen == 3 && wdir[1] == L':' && wdir[2] == L'\\');
+    if (!is_root && wlen > 0 && (wdir[wlen - 1] == L'\\' || wdir[wlen - 1] == L'/')) {
+        wdir[--wlen] = L'\0';
+    }
+    // Format: -d "<dir>" (for drive roots like C:\, double trailing backslash to C:\\).
+    size_t extra = is_root ? 1u : 0u;
+    size_t params_len = wlen + extra + 8u;
+    wchar_t *params = (wchar_t *)malloc(params_len * sizeof(wchar_t));
+    if (!params) {
+        free(wdir);
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    memcpy(params, L"-d \"", 4u * sizeof(wchar_t));
+    memcpy(params + 4, wdir, wlen * sizeof(wchar_t));
+    size_t ppos = 4u + wlen;
+    if (is_root) {
+        params[ppos++] = L'\\';
+    }
+    params[ppos++] = L'"';
+    params[ppos] = L'\0';
+
+    HINSTANCE res = ShellExecuteW(NULL, L"open", L"wt.exe", params, wdir, SW_SHOWNORMAL);
+    free(params);
+    if ((INT_PTR)res <= 32) {
+        res = ShellExecuteW(NULL, L"open", L"powershell.exe", L"-NoExit", wdir, SW_SHOWNORMAL);
+    }
+    DWORD err = ((INT_PTR)res <= 32) ? GetLastError() : 0;
+    free(wdir);
+    if ((INT_PTR)res <= 32) {
+        if (out_err) *out_err = (err != 0) ? err : ERROR_GEN_FAILURE;
+        return 1;
+    }
+    return 0;
+}
+
+// Displays the native Windows Properties dialog for path_utf8.
+int32_t explorer_win_show_properties(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof(sei));
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_INVOKEIDLIST;
+    sei.lpVerb = L"properties";
+    sei.lpFile = wpath;
+    sei.nShow = SW_SHOW;
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wpath);
+    if (!ok) {
+        if (out_err) *out_err = (err != 0) ? err : ERROR_GEN_FAILURE;
+        return 1;
+    }
+    return 0;
+}
+
+// Opens Windows File Explorer selecting path_utf8 (/select,"<path>").
+int32_t explorer_win_reveal_in_explorer(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    size_t wlen = wcslen(wpath);
+    wchar_t *params = (wchar_t *)malloc((wlen + 12u) * sizeof(wchar_t));
+    if (!params) {
+        free(wpath);
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    memcpy(params, L"/select,\"", 9u * sizeof(wchar_t));
+    memcpy(params + 9, wpath, wlen * sizeof(wchar_t));
+    params[9u + wlen] = L'"';
+    params[10u + wlen] = L'\0';
+
+    HINSTANCE res = ShellExecuteW(NULL, L"open", L"explorer.exe", params, NULL, SW_SHOWNORMAL);
+    DWORD err = ((INT_PTR)res <= 32) ? GetLastError() : 0;
+    free(params);
+    free(wpath);
+    if ((INT_PTR)res <= 32) {
+        if (out_err) *out_err = (err != 0) ? err : ERROR_GEN_FAILURE;
+        return 1;
+    }
+    return 0;
+}

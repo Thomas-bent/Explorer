@@ -114,3 +114,12 @@ pub const HIDE_HIDDEN: str = "Hide hidden files"
 pub const HIDDEN_SHOWN: str = "Showing hidden files"
 pub const HIDDEN_HIDDEN: str = "Hiding hidden files"
 pub const PINNED_SECTION: str = "Pinned"
+
+// Windows shell actions and resizable columns
+pub const OPEN_IN_TERMINAL: str = "Open in Terminal"
+pub const SHOW_PROPERTIES: str = "Properties"
+pub const REVEAL_IN_EXPLORER: str = "Reveal in Windows Explorer"
+pub const OPENED_IN_TERMINAL: str = "Opened in Terminal"
+pub const OPENED_PROPERTIES: str = "Opened Properties"
+pub const REVEALED_IN_EXPLORER: str = "Revealed in Windows Explorer"
+pub const RESET_COLUMNS: str = "Reset column widths"

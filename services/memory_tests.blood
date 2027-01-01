@@ -64,6 +64,24 @@ pub fn MemoryBackend.clipboard_files(b: MemoryBackend) -> explorer.core.selectio
     }
 }
 
+pub fn MemoryBackend.terminal_dirs(b: MemoryBackend) -> Vec<str> {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.terminal_dirs.clone()
+    }
+}
+
+pub fn MemoryBackend.properties_paths(b: MemoryBackend) -> Vec<str> {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.properties_paths.clone()
+    }
+}
+
+pub fn MemoryBackend.revealed_paths(b: MemoryBackend) -> Vec<str> {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.revealed_paths.clone()
+    }
+}
+
 pub fn MemoryBackend.close(move b: MemoryBackend) {
     let MemoryBackend { fs, log, watch, chrome, config } = move b
     release_mem_fs(move fs)

@@ -13,6 +13,10 @@ pub struct PaletteFlags {
 pub enum UiPaletteAction {
     Core { action: explorer.core.search.PaletteAction }
     ToggleHidden
+    OpenTerminal
+    RevealInExplorer
+    ShowProperties
+    ResetColumns
 }
 
 /// One UI command palette row.
@@ -59,6 +63,26 @@ pub fn build_ui_palette_items(
         hint: "Ctrl+H",
         action: .ToggleHidden,
     })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.OPEN_IN_TERMINAL,
+        hint: "",
+        action: .OpenTerminal,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.REVEAL_IN_EXPLORER,
+        hint: "",
+        action: .RevealInExplorer,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.SHOW_PROPERTIES,
+        hint: "Alt+Enter",
+        action: .ShowProperties,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.RESET_COLUMNS,
+        hint: "",
+        action: .ResetColumns,
+    })
     out
 }
 
@@ -101,7 +125,7 @@ pub fn filter_ui_palette_items(items: [UiPaletteItem], query: str) -> Vec<UiPale
                     action: action.clone(),
                 })
             }
-            .ToggleHidden => ui_only.push(it.clone())
+            _ => ui_only.push(it.clone())
         }
     }
     let filtered_core = explorer.core.search.filter_palette_items(core_items.view_of(), query)
