@@ -452,3 +452,162 @@ test "shell titlebar tabs sync HTCLIENT hit rects, respect caption zone, and lin
         assert ok
     }
 }
+
+priv fn fs_has_entry(dir: str, name: str) -> bool needs { explorer.services.FsService } {
+    match try explorer.services.FsService.list_dir(dir) {
+        .Ok(entries) => {
+            for e in entries {
+                if explorer.core.listing.cmp_ascii_ci(e.name, name) == .Equal {
+                    return true
+                }
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V paste" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Select TODO.md (index 2) and Ctrl+C writes Copy to simulated OS clipboard.
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 99u32 }, ui.Mods { cmd: true })
+        let clip_copy = backend.clipboard_files()
+        assert clip_copy.mode == .Copy
+        assert clip_copy.paths.len() == 1u64
+        assert clip_copy.paths[0u64] == "C:\\Users\\dev\\Documents\\projects\\TODO.md"
+
+        // Ctrl+X writes Cut to simulated OS clipboard.
+        send_key(mut w, mut s, .Char { ch: 120u32 }, ui.Mods { cmd: true })
+        let clip_cut = backend.clipboard_files()
+        assert clip_cut.mode == .Cut
+        assert clip_cut.paths.len() == 1u64
+
+        // Simulate external Windows Explorer Copy of README.txt, clear internal clipboard, then Ctrl+V pastes into Empty.
+        s.clipboard = explorer.core.selection.FileClipboard.empty()
+        backend.set_external_clipboard_files(.Copy, ["C:\\README.txt"])
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 118u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "README.txt")
+
+        // Simulate external Windows Explorer Cut of notes.md; pasting moves it and clears OS clipboard.
+        backend.set_external_clipboard_files(.Cut, ["C:\\Users\\dev\\notes.md"])
+        dispatch(mut s, .Paste)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
+        assert !fs_has_entry("C:\\Users\\dev", "notes.md")
+        assert backend.clipboard_files().is_empty()
+    }
+}
+
+test "shell internal drag and drop moves to folder, copies to sidebar, drops cross-pane, rejects self-drop, cancels on Esc, and lints cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let list = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list")
+        let todo_rect = node_rect(w, list.child("row").index(2u64))
+        let explorer_rect = node_rect(w, list.child("row").index(0u64))
+        let tx = todo_rect.x + todo_rect.w * 0.5
+        let ty = todo_rect.y + todo_rect.h * 0.5
+        let ex = explorer_rect.x + explorer_rect.w * 0.5
+        let ey = explorer_rect.y + explorer_rect.h * 0.5
+        let t = w.now_ns + 1_000_000_000u64
+
+        // 1. Start drag on TODO.md, hover explorer folder row, verify lint == 0 during active drag overlay, then drop (Move).
+        route_input_meta(mut w, mut s, ui.Input.Down { x: tx, y: ty }, ui.engine.InputMeta { time_ns: t })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 10_000_000u64 })
+        assert s.drag is .Some(_)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        route_input_meta(mut w, mut s, ui.Input.Up { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 20_000_000u64 })
+        assert s.drag is .None
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\projects\\explorer", "TODO.md")
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\projects", "TODO.md")
+
+        // 2. Self-drop rejection: dragging explorer folder onto itself leaves it untouched with error feedback.
+        route_input_meta(mut w, mut s, ui.Input.Down { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 500_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: ex + 10.0, y: ey }, ui.engine.InputMeta { time_ns: t + 510_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Up { x: ex + 10.0, y: ey }, ui.engine.InputMeta { time_ns: t + 520_000_000u64 })
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.DROP_INVALID_TARGET
+        assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\explorer")
+
+        // 3. Escape cancels an active drag cleanly.
+        route_input_meta(mut w, mut s, ui.Input.Down { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 1_000_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: ex + 20.0, y: ey }, ui.engine.InputMeta { time_ns: t + 1_010_000_000u64 })
+        assert s.drag is .Some(_)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Escape, ui.Mods {})
+        assert s.drag is .None
+
+        // 4. Copy (cmd: true) drag onto Sidebar Quick Access (Downloads, index 3).
+        let qa_dl = node_rect(w, ui.key("win_stack").child("root").child("body").child("sidebar_wrap").child("sidebar_col").child("quick_access").child("qa").index(3u64))
+        let dx = qa_dl.x + qa_dl.w * 0.5
+        let dy = qa_dl.y + qa_dl.h * 0.5
+        route_input_meta(mut w, mut s, ui.Input.Down { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 1_500_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: dx, y: dy }, ui.engine.InputMeta { mods: ui.Mods { cmd: true }, time_ns: t + 1_510_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Up { x: dx, y: dy }, ui.engine.InputMeta { mods: ui.Mods { cmd: true }, time_ns: t + 1_520_000_000u64 })
+        assert explorer.services.FsService.exists("C:\\Users\\dev\\Downloads\\explorer")
+        assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\explorer")
+
+        // 5. Split View cross-pane drop onto secondary pane background (C:\Users\dev\Documents\Empty).
+        dispatch(mut s, .ToggleSplitView)
+        dispatch(mut s, .FocusPane { pane: .Secondary })
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        dispatch(mut s, .FocusPane { pane: .Primary })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let notes_rect = node_rect(w, list.child("row").index(1u64))
+        let nx = notes_rect.x + notes_rect.w * 0.5
+        let ny = notes_rect.y + notes_rect.h * 0.5
+        let sec_rect = node_rect(w, ui.key("win_stack").child("root").child("body").child("panes").child("pane_secondary"))
+        let sx = sec_rect.x + sec_rect.w * 0.5
+        let sy = sec_rect.y + 300.0
+        route_input_meta(mut w, mut s, ui.Input.Down { x: nx, y: ny }, ui.engine.InputMeta { time_ns: t + 2_000_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Move { x: sx, y: sy }, ui.engine.InputMeta { time_ns: t + 2_010_000_000u64 })
+        route_input_meta(mut w, mut s, ui.Input.Up { x: sx, y: sy }, ui.engine.InputMeta { time_ns: t + 2_020_000_000u64 })
+        assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\Empty\\notes-app")
+        assert !explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\notes-app")
+    }
+}

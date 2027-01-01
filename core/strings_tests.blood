@@ -96,12 +96,16 @@ priv fn all_strings() -> Vec<str> {
         PALETTE_JUMP_TO,
         WATCH_ACTIVE,
         WATCH_PAUSED,
+        DROP_MOVE_TO,
+        DROP_COPY_TO,
+        MOVED_STATUS,
+        DROP_INVALID_TARGET,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 78
+    assert entries.len() == 82
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

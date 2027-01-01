@@ -70,7 +70,9 @@ priv fn draw_drive_row<Msg>(
         "drv",
         index,
         ui.Box {
+            h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_ROW_H),
             gap: explorer.ui.tokens.SPACE_1,
+            justify: .Center,
             style: row_st,
             pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, explorer.ui.tokens.SPACE_1),
         },
@@ -98,6 +100,7 @@ pub fn draw_sidebar<Msg>(
     drives: [explorer.core.model.DriveInfo],
     watch_active: bool,
     watch_refresh_count: u64,
+    drop_target_dir: Option<str>,
     on_navigate: |str| -> Msg,
 ) {
     let sidebar_st = v.style(explorer.ui.tokens.style_sidebar(p))
@@ -105,6 +108,7 @@ pub fn draw_sidebar<Msg>(
     let section_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_medium()))
     let item_st = v.style(explorer.ui.tokens.style_nav_item(p))
     let item_active_st = v.style(explorer.ui.tokens.style_nav_item_active(p))
+    let drop_st = v.style(explorer.ui.tokens.style_drop_target(p))
     let text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
     let text2_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
     let meta_tab_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
@@ -140,13 +144,18 @@ pub fn draw_sidebar<Msg>(
                 for i in 0..known_folders.len() {
                     let kf = known_folders[i]
                     let is_act = paths_match(active_path, kf.path)
+                    let is_drop = match drop_target_dir {
+                        .Some(td) => paths_match(td, kf.path)
+                        .None => false
+                    }
+                    let row_st = if is_drop { drop_st } else if is_act { item_active_st } else { item_st }
                     draw_known_folder_row(
                         mut v,
                         i,
                         kf,
                         is_act,
                         p,
-                        if is_act { item_active_st } else { item_st },
+                        row_st,
                         if is_act { text_st } else { text2_st },
                         accent_bar_st,
                         on_navigate(kf.path),
@@ -161,13 +170,18 @@ pub fn draw_sidebar<Msg>(
                 for i in 0..drives.len() {
                     let drv = drives[i]
                     let is_act = paths_match(active_path, drv.root_path)
+                    let is_drop = match drop_target_dir {
+                        .Some(td) => paths_match(td, drv.root_path)
+                        .None => false
+                    }
+                    let row_st = if is_drop { drop_st } else if is_act { item_active_st } else { item_st }
                     draw_drive_row(
                         mut v,
                         i,
                         drv,
                         is_act,
                         p,
-                        if is_act { item_active_st } else { item_st },
+                        row_st,
                         if is_act { text_st } else { text2_st },
                         meta_tab_st,
                         track_st,

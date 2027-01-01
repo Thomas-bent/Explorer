@@ -8,6 +8,12 @@ pub service ShellService {
     fn open_default(path: str) fails { explorer.core.model.FsError }
     fn recycle_entries(paths: [str]) fails { explorer.core.model.FsError }
     fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError }
+    fn set_clipboard_files(
+        mode: explorer.core.selection.ClipboardMode,
+        paths: [str],
+    ) fails { explorer.core.model.FsError }
+    fn get_clipboard_files() -> explorer.core.selection.FileClipboard
+    fn clear_clipboard_files()
 }
 
 /// Live Windows shell layer backed by `explorer.win32`.
@@ -34,5 +40,20 @@ pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
 
     fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError } {
         explorer.win32.copy_text_to_clipboard(text)?
+    }
+
+    fn set_clipboard_files(
+        mode: explorer.core.selection.ClipboardMode,
+        paths: [str],
+    ) fails { explorer.core.model.FsError } {
+        explorer.win32.set_clipboard_files(mode, paths)?
+    }
+
+    fn get_clipboard_files() -> explorer.core.selection.FileClipboard {
+        explorer.win32.get_clipboard_files()
+    }
+
+    fn clear_clipboard_files() {
+        explorer.win32.clear_clipboard_files()
     }
 }

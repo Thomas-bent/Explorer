@@ -4,6 +4,7 @@
 #include <string.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -907,4 +908,244 @@ void explorer_win_watch_close(uint32_t slot) {
     AcquireSRWLockExclusive(&g_watch_lock);
     close_watch_slot_locked(slot);
     ReleaseSRWLockExclusive(&g_watch_lock);
+}
+
+static UINT preferred_drop_effect_format(void) {
+    return RegisterClipboardFormatW(L"Preferred DropEffect");
+}
+
+// Writes packed UTF-8 paths ([u32 len][bytes]...) as CF_HDROP plus
+// Preferred DropEffect (DROPEFFECT_MOVE when is_cut != 0, else DROPEFFECT_COPY).
+int32_t explorer_win_set_clipboard_files(
+    const uint8_t *packed,
+    size_t packed_len,
+    uint32_t is_cut,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = 0;
+    if (!packed || packed_len == 0) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return 1;
+    }
+
+    size_t pos = 0;
+    size_t total_chars = 1;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos);
+        pos += 4;
+        if (pos + plen > packed_len) {
+            if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+            return 1;
+        }
+        if (plen > 0) {
+            int needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)(packed + pos), (int)plen, NULL, 0);
+            if (needed <= 0) {
+                if (out_err) *out_err = ERROR_INVALID_NAME;
+                return 1;
+            }
+            total_chars += (size_t)needed + 1u;
+        }
+        pos += plen;
+    }
+    if (total_chars <= 1) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return 1;
+    }
+
+    size_t drop_bytes = sizeof(DROPFILES) + total_chars * sizeof(wchar_t);
+    HGLOBAL hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, drop_bytes);
+    if (!hdrop) {
+        if (out_err) *out_err = GetLastError();
+        return 1;
+    }
+    DROPFILES *df = (DROPFILES *)GlobalLock(hdrop);
+    if (!df) {
+        DWORD err = GetLastError();
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    df->pFiles = (DWORD)sizeof(DROPFILES);
+    df->fWide = TRUE;
+    wchar_t *dst = (wchar_t *)((uint8_t *)df + sizeof(DROPFILES));
+
+    pos = 0;
+    size_t wpos = 0;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos);
+        pos += 4;
+        if (plen > 0) {
+            int written = MultiByteToWideChar(
+                CP_UTF8,
+                0,
+                (const char *)(packed + pos),
+                (int)plen,
+                dst + wpos,
+                (int)(total_chars - wpos)
+            );
+            if (written <= 0) {
+                GlobalUnlock(hdrop);
+                GlobalFree(hdrop);
+                if (out_err) *out_err = ERROR_INVALID_NAME;
+                return 1;
+            }
+            wpos += (size_t)written;
+            dst[wpos++] = L'\0';
+        }
+        pos += plen;
+    }
+    dst[wpos] = L'\0';
+    GlobalUnlock(hdrop);
+
+    HGLOBAL heffect = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    if (!heffect) {
+        DWORD err = GetLastError();
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    DWORD *eff_ptr = (DWORD *)GlobalLock(heffect);
+    if (!eff_ptr) {
+        DWORD err = GetLastError();
+        GlobalFree(heffect);
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    *eff_ptr = is_cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+    GlobalUnlock(heffect);
+
+    if (!OpenClipboard(NULL)) {
+        DWORD err = GetLastError();
+        GlobalFree(heffect);
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    if (!EmptyClipboard()) {
+        DWORD err = GetLastError();
+        CloseClipboard();
+        GlobalFree(heffect);
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    if (!SetClipboardData(CF_HDROP, hdrop)) {
+        DWORD err = GetLastError();
+        CloseClipboard();
+        GlobalFree(heffect);
+        GlobalFree(hdrop);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    UINT fmt = preferred_drop_effect_format();
+    if (fmt == 0 || !SetClipboardData(fmt, heffect)) {
+        GlobalFree(heffect);
+    }
+    CloseClipboard();
+    return 0;
+}
+
+// Reads CF_HDROP + Preferred DropEffect from the Windows clipboard into packed
+// UTF-8 buffer ([u32 len][bytes]...). Returns 0 ok (empty if absent), 2 if
+// buffer too small (*out_len set to required byte length).
+int32_t explorer_win_get_clipboard_files(
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_is_cut,
+    uint32_t *out_count
+) {
+    if (out_len) *out_len = 0;
+    if (out_is_cut) *out_is_cut = 0;
+    if (out_count) *out_count = 0;
+
+    if (!IsClipboardFormatAvailable(CF_HDROP)) {
+        return 0;
+    }
+    if (!OpenClipboard(NULL)) {
+        return 0;
+    }
+
+    HANDLE hdata = GetClipboardData(CF_HDROP);
+    if (!hdata) {
+        CloseClipboard();
+        return 0;
+    }
+    HDROP hdrop = (HDROP)hdata;
+
+    uint32_t is_cut = 0;
+    UINT fmt = preferred_drop_effect_format();
+    if (fmt != 0 && IsClipboardFormatAvailable(fmt)) {
+        HANDLE heff = GetClipboardData(fmt);
+        if (heff) {
+            const DWORD *eff_ptr = (const DWORD *)GlobalLock(heff);
+            if (eff_ptr) {
+                DWORD eff = *eff_ptr;
+                if ((eff & DROPEFFECT_MOVE) != 0 && (eff & DROPEFFECT_COPY) == 0) {
+                    is_cut = 1u;
+                }
+                GlobalUnlock(heff);
+            }
+        }
+    }
+
+    UINT file_count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+    size_t pos = 0;
+    uint32_t written_count = 0;
+    int overflow = 0;
+
+    for (UINT i = 0; i < file_count; i++) {
+        UINT wchars = DragQueryFileW(hdrop, i, NULL, 0);
+        if (wchars == 0) {
+            continue;
+        }
+        wchar_t *wbuf = (wchar_t *)malloc(((size_t)wchars + 1u) * sizeof(wchar_t));
+        if (!wbuf) {
+            continue;
+        }
+        UINT got = DragQueryFileW(hdrop, i, wbuf, wchars + 1u);
+        if (got == 0) {
+            free(wbuf);
+            continue;
+        }
+        int utf8_len = wide_to_utf8(wbuf, (int)got, NULL, 0);
+        if (utf8_len <= 0) {
+            free(wbuf);
+            continue;
+        }
+        size_t rec_size = 4u + (size_t)utf8_len;
+        if (pos + rec_size > out_cap || !out_buf) {
+            overflow = 1;
+            pos += rec_size;
+            written_count++;
+            free(wbuf);
+            continue;
+        }
+        write_u32_le(out_buf + pos, (uint32_t)utf8_len);
+        wide_to_utf8(wbuf, (int)got, out_buf + pos + 4, utf8_len);
+        pos += rec_size;
+        written_count++;
+        free(wbuf);
+    }
+
+    CloseClipboard();
+    if (out_len) *out_len = (uint64_t)pos;
+    if (out_is_cut) *out_is_cut = is_cut;
+    if (out_count) *out_count = written_count;
+    return overflow ? 2 : 0;
+}
+
+// Clears the Windows clipboard if it currently holds CF_HDROP file data.
+void explorer_win_clear_clipboard_files(void) {
+    if (!IsClipboardFormatAvailable(CF_HDROP)) {
+        return;
+    }
+    if (!OpenClipboard(NULL)) {
+        return;
+    }
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+        EmptyClipboard();
+    }
+    CloseClipboard();
 }

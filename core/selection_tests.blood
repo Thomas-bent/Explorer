@@ -112,3 +112,24 @@ test "conflict-safe copy and new naming helpers" {
     assert next_new_name("New file", "txt", existing) == "New file (2).txt"
     assert next_new_name("Other", ".md", existing) == "Other.md"
 }
+
+test "can_drop_paths_onto_dir rejects self, subtree, empty, and same-folder move" {
+    assert !can_drop_paths_onto_dir([], "C:\\target", false)
+    assert !can_drop_paths_onto_dir(["C:\\work\\a.txt"], "", false)
+
+    // Cannot drop folder onto itself or any descendant (case-insensitive).
+    assert !can_drop_paths_onto_dir(["C:\\work\\dir"], "c:/WORK/dir", false)
+    assert !can_drop_paths_onto_dir(["C:\\work\\dir"], "C:\\work\\dir\\sub", false)
+    assert !can_drop_paths_onto_dir(["C:\\work\\dir"], "C:\\work\\dir\\sub", true)
+    assert !can_drop_paths_onto_dir(["C:\\"], "C:\\Users", false)
+
+    // Prefix that is not a path segment boundary is allowed.
+    assert can_drop_paths_onto_dir(["C:\\work\\dir"], "C:\\work\\dir2", false)
+
+    // Same-folder move is a no-op; same-folder copy is allowed.
+    assert !can_drop_paths_onto_dir(["C:\\work\\a.txt"], "C:\\work", false)
+    assert can_drop_paths_onto_dir(["C:\\work\\a.txt"], "C:\\work", true)
+
+    // Mixed sources where at least one moves from another directory is allowed.
+    assert can_drop_paths_onto_dir(["C:\\work\\a.txt", "C:\\other\\b.txt"], "C:\\work", false)
+}

@@ -40,6 +40,22 @@ pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
     }
 }
 
+pub fn MemoryBackend.set_external_clipboard_files(
+    b: MemoryBackend,
+    mode: explorer.core.selection.ClipboardMode,
+    paths: [str],
+) {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        mem_set_clipboard_files(mut l, mode, paths)
+    }
+}
+
+pub fn MemoryBackend.clipboard_files(b: MemoryBackend) -> explorer.core.selection.FileClipboard {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.clipboard_files.clone()
+    }
+}
+
 pub fn MemoryBackend.close(move b: MemoryBackend) {
     let MemoryBackend { fs, log, watch, chrome } = move b
     release_mem_fs(move fs)

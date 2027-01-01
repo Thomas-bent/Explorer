@@ -202,6 +202,7 @@ pub fn draw_toolbar<Msg>(
     flags: ToolbarFlags,
     path_draft: str,
     search_query: str,
+    drop_target_dir: Option<str>,
     move on_back: Msg,
     move on_forward: Msg,
     move on_up: Msg,
@@ -227,6 +228,7 @@ pub fn draw_toolbar<Msg>(
     let input_st = v.style(explorer.ui.tokens.style_input_box(p))
     let input_focus_st = v.style(explorer.ui.tokens.style_input_focused(p))
     let crumb_st = v.style(explorer.ui.tokens.style_control(p))
+    let drop_st = v.style(explorer.ui.tokens.style_drop_target(p))
     let path_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
     let path_field_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
     let mode_lbl = if flags.search_tree { explorer.core.strings.MODE_TREE } else { explorer.core.strings.MODE_DIR }
@@ -316,18 +318,24 @@ pub fn draw_toolbar<Msg>(
                     explorer.ui.icons.icon(mut v, "bc_ico", .Folder, p.text3)
                     for i in 0..crumbs.len() {
                         if i > 0u64 {
-                            v.row("sep_${i}", ui.Box { w: .Hug, h: ui.Sizing.fixed(16.0), align: .Center }) { mut v =>
+                            v.row("sep_${i}", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.TOOLBAR_CRUMB_SEP_W), h: ui.Sizing.fixed(16.0), align: .Center, justify: .Center }) { mut v =>
                                 explorer.ui.icons.icon(mut v, "chev", .ChevronRight, p.text3)
                             }
                         }
                         let crumb = crumbs[i]
+                        let is_drop = match drop_target_dir {
+                            .Some(td) => explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(td), explorer.core.nav.normalize_path(crumb.path)) == .Equal
+                            .None => false
+                        }
+                        let cw = explorer.ui.tokens.crumb_width_pt(crumb.label)
                         v.row(
                             "crumb_${i}",
                             ui.Box {
-                                w: .Hug,
+                                w: ui.Sizing.fixed(cw),
                                 h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 6.0),
                                 align: .Center,
-                                style: crumb_st,
+                                justify: .Center,
+                                style: if is_drop { drop_st } else { crumb_st },
                                 pad: ui.Insets.xy(explorer.ui.tokens.SPACE_1, 0.0),
                             },
                         ) { mut v =>
