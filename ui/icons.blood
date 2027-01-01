@@ -1,0 +1,138 @@
+/// Single 1.5 px stroke icon set for Blood-Explorer rendered via ui.View.canvas_static.
+/// Zero emojis, zero fills/gradients, flat rounded caps matching Graphite Steel discipline.
+namespace explorer.ui.icons
+
+@derive(Copy, Eq)
+pub enum Icon {
+    AppMark
+    Back
+    Forward
+    Up
+    Refresh
+    Search
+    Folder
+    FolderPlus
+    Plus
+    Close
+    Split
+    Moon
+    Sun
+    Drive
+    ChevronRight
+}
+
+priv fn pen(color: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {
+        width: explorer.ui.tokens.ICON_STROKE_W,
+        ink: color,
+        caps: ui.CAP_ROUND,
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+priv fn stroke_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x, y), pt(x + w, y), st)
+    c.line(pt(x + w, y), pt(x + w, y + h), st)
+    c.line(pt(x + w, y + h), pt(x, y + h), st)
+    c.line(pt(x, y + h), pt(x, y), st)
+}
+
+priv fn draw_icon_paths(mut c: ui.canvas.Ctx, icon: Icon, color: ui.Color) {
+    let st = pen(color)
+    match icon {
+        .AppMark => {
+            c.line(pt(2.5, 4.5), pt(6.5, 4.5), st)
+            c.line(pt(6.5, 4.5), pt(8.0, 6.0), st)
+            c.line(pt(8.0, 6.0), pt(13.5, 6.0), st)
+            c.line(pt(13.5, 6.0), pt(13.5, 12.5), st)
+            c.line(pt(13.5, 12.5), pt(2.5, 12.5), st)
+            c.line(pt(2.5, 12.5), pt(2.5, 4.5), st)
+            c.line(pt(5.5, 9.2), pt(10.5, 9.2), st)
+        }
+        .Back => {
+            c.line(pt(12.5, 8.0), pt(3.5, 8.0), st)
+            c.line(pt(7.0, 4.5), pt(3.5, 8.0), st)
+            c.line(pt(3.5, 8.0), pt(7.0, 11.5), st)
+        }
+        .Forward => {
+            c.line(pt(3.5, 8.0), pt(12.5, 8.0), st)
+            c.line(pt(9.0, 4.5), pt(12.5, 8.0), st)
+            c.line(pt(12.5, 8.0), pt(9.0, 11.5), st)
+        }
+        .Up => {
+            c.line(pt(8.0, 12.5), pt(8.0, 3.5), st)
+            c.line(pt(4.5, 7.0), pt(8.0, 3.5), st)
+            c.line(pt(8.0, 3.5), pt(11.5, 7.0), st)
+        }
+        .Refresh => {
+            c.arc(pt(8.0, 8.0), 4.5, 0.35, 5.35, st)
+            c.line(pt(11.0, 3.2), pt(11.4, 6.0), st)
+            c.line(pt(11.4, 6.0), pt(8.6, 5.6), st)
+        }
+        .Search => {
+            c.arc(pt(7.0, 7.0), 3.8, 0.0, 6.283185, st)
+            c.line(pt(9.8, 9.8), pt(13.0, 13.0), st)
+        }
+        .Folder => {
+            c.line(pt(2.5, 4.5), pt(6.2, 4.5), st)
+            c.line(pt(6.2, 4.5), pt(7.5, 6.0), st)
+            c.line(pt(7.5, 6.0), pt(13.5, 6.0), st)
+            c.line(pt(13.5, 6.0), pt(13.5, 12.5), st)
+            c.line(pt(13.5, 12.5), pt(2.5, 12.5), st)
+            c.line(pt(2.5, 12.5), pt(2.5, 4.5), st)
+        }
+        .FolderPlus => {
+            c.line(pt(2.5, 4.5), pt(6.2, 4.5), st)
+            c.line(pt(6.2, 4.5), pt(7.5, 6.0), st)
+            c.line(pt(7.5, 6.0), pt(13.5, 6.0), st)
+            c.line(pt(13.5, 6.0), pt(13.5, 12.5), st)
+            c.line(pt(13.5, 12.5), pt(2.5, 12.5), st)
+            c.line(pt(2.5, 12.5), pt(2.5, 4.5), st)
+            c.line(pt(8.0, 7.6), pt(8.0, 11.0), st)
+            c.line(pt(6.3, 9.3), pt(9.7, 9.3), st)
+        }
+        .Plus => {
+            c.line(pt(8.0, 3.5), pt(8.0, 12.5), st)
+            c.line(pt(3.5, 8.0), pt(12.5, 8.0), st)
+        }
+        .Close => {
+            c.line(pt(4.8, 4.8), pt(11.2, 11.2), st)
+            c.line(pt(11.2, 4.8), pt(4.8, 11.2), st)
+        }
+        .Split => {
+            stroke_rect(mut c, 2.5, 3.5, 11.0, 9.0, st)
+            c.line(pt(8.0, 3.5), pt(8.0, 12.5), st)
+        }
+        .Moon => {
+            c.arc(pt(8.5, 8.0), 4.6, 0.85, 5.45, st)
+            c.arc(pt(10.8, 6.8), 3.7, 1.55, 4.40, st)
+        }
+        .Sun => {
+            c.arc(pt(8.0, 8.0), 2.8, 0.0, 6.283185, st)
+            c.line(pt(8.0, 2.5), pt(8.0, 3.8), st)
+            c.line(pt(8.0, 12.2), pt(8.0, 13.5), st)
+            c.line(pt(2.5, 8.0), pt(3.8, 8.0), st)
+            c.line(pt(12.2, 8.0), pt(13.5, 8.0), st)
+        }
+        .Drive => {
+            stroke_rect(mut c, 2.5, 5.5, 11.0, 6.0, st)
+            c.line(pt(2.5, 8.5), pt(13.5, 8.5), st)
+            c.line(pt(10.8, 10.0), pt(11.6, 10.0), st)
+        }
+        .ChevronRight => {
+            c.line(pt(6.2, 4.8), pt(9.8, 8.0), st)
+            c.line(pt(9.8, 8.0), pt(6.2, 11.2), st)
+        }
+    }
+}
+
+/// Draws a 16 × 16 pt single-stroke icon at `1.5 px` stroke width.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, kind: Icon, color: ui.Color) {
+    let box_sz = explorer.ui.tokens.ICON_BOX
+    v.canvas_static(key, ui.Size.new(box_sz, box_sz), |mut c| {
+        draw_icon_paths(mut c, kind, color)
+    })
+}

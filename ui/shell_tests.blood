@@ -1,0 +1,164 @@
+/// Headless ui.Scene tests for Blood-Explorer shell (never invokes ui.run).
+namespace explorer.ui.shell_tests
+
+priv fn node_rect(w: ui.Scene<explorer.ui.shell.ShellMsg>, id: ui.Id) -> ui.Rect {
+    let assert .Some(row) = w.slab.shown.find(id)
+    w.slab.shown.presented[row]
+}
+
+priv fn click_node(
+    mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
+    mut s: explorer.ui.shell.ShellState,
+    id: ui.Id,
+) {
+    let r = node_rect(w, id)
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, explorer.ui.shell.draw, explorer.ui.shell.on)
+    w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, explorer.ui.shell.draw, explorer.ui.shell.on)
+}
+
+test "shell initial layout matches locked Unified Titlebar dimensions and passes ui.lint_layout" {
+    let s = explorer.ui.shell.ShellState.initial()
+    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+    let root = ui.key("root")
+    let titlebar = node_rect(w, root.child("titlebar"))
+    let toolbar = node_rect(w, root.child("toolbar"))
+    let sidebar = node_rect(w, root.child("body").child("sidebar_wrap"))
+    let status_bar = node_rect(w, root.child("status_bar"))
+    let col_hdr = node_rect(w, root.child("body").child("panes").child("pane_primary").child("col_header"))
+
+    assert titlebar.h == explorer.ui.tokens.TITLEBAR_H
+    assert toolbar.h == explorer.ui.tokens.TOOLBAR_H
+    assert titlebar.h + toolbar.h == explorer.ui.tokens.TOP_CHROME_H
+    assert sidebar.w == explorer.ui.tokens.SIDEBAR_W
+    assert status_bar.h == explorer.ui.tokens.STATUS_BAR_H
+    assert col_hdr.h == explorer.ui.tokens.TABLE_HEADER_H
+    assert w.slab.shown.find(root.child("body").child("panes").child("pane_primary")) is .Some
+    assert w.slab.shown.find(root.child("body").child("panes").child("pane_secondary")) is .None
+
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+        theme: if s.theme == .Dark { .Dark } else { .Light },
+    })
+    assert findings.len() == 0u64
+}
+
+test "shell theme toggle switches cleanly between Dark and Light modes" {
+    let s = explorer.ui.shell.ShellState.initial()
+    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    assert s.theme == .Dark
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+    let theme_btn = ui.key("root").child("toolbar").child("toolbar_row").child("btn_theme")
+    click_node(mut w, mut s, theme_btn)
+    assert s.theme == .Light
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+        theme: if s.theme == .Dark { .Dark } else { .Light },
+    })
+    assert findings.len() == 0u64
+
+    click_node(mut w, mut s, theme_btn)
+    assert s.theme == .Dark
+}
+
+test "shell tabs support add, switch, close, and keep at least one tab" {
+    let s = explorer.ui.shell.ShellState.initial()
+    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    assert s.tabs.len() == 1u64
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+    let add_btn = ui.key("root").child("titlebar").child("titlebar_row").child("add_tab")
+    click_node(mut w, mut s, add_btn)
+    assert s.tabs.len() == 2u64
+    assert s.active_tab_ix == 1u64
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let tabs_id = ui.key("root").child("titlebar").child("titlebar_row").child("tabs")
+    let tab0_id = tabs_id.child("tab").index(0u64)
+    click_node(mut w, mut s, tab0_id)
+    assert s.active_tab_ix == 0u64
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let close0_id = tab0_id.child("inner").child("close")
+    click_node(mut w, mut s, close0_id)
+    assert s.tabs.len() == 1u64
+    assert s.active_tab_ix == 0u64
+
+    // Closing the last remaining tab is a safe no-op.
+    let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
+    let _ = explorer.ui.shell.on(mut s, .CloseTab { index: 0u64 }, move cmds)
+    assert s.tabs.len() == 1u64
+}
+
+test "shell split view toggles secondary pane and switches active pane focus" {
+    let s = explorer.ui.shell.ShellState.initial()
+    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let split_btn = ui.key("root").child("toolbar").child("toolbar_row").child("btn_split")
+    click_node(mut w, mut s, split_btn)
+    assert s.split_view
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let panes = ui.key("root").child("body").child("panes")
+    assert w.slab.shown.find(panes.child("pane_primary")) is .Some
+    assert w.slab.shown.find(panes.child("pane_secondary")) is .Some
+
+    click_node(mut w, mut s, panes.child("pane_secondary"))
+    assert s.active_pane == .Secondary
+
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+        theme: if s.theme == .Dark { .Dark } else { .Light },
+    })
+    assert findings.len() == 0u64
+
+    click_node(mut w, mut s, split_btn)
+    assert !s.split_view
+    assert s.active_pane == .Primary
+}
+
+test "shell sidebar quick access updates active tab label and path" {
+    let s = explorer.ui.shell.ShellState.initial()
+    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+    let dl_id = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col").child("quick_access").child("qa_downloads")
+    click_node(mut w, mut s, dl_id)
+    assert s.tabs[0u64].quick_access == .Some(.Downloads)
+    assert s.tabs[0u64].title == explorer.core.strings.PLACEHOLDER_DOWNLOADS
+}
+
+test "design tokens enforce tabular digits and distinct Dark vs Light Graphite Steel surfaces" {
+    let dark = explorer.ui.tokens.palette(.Dark)
+    let light = explorer.ui.tokens.palette(.Light)
+    assert !(dark.bg == light.bg)
+    assert !(dark.chrome == light.chrome)
+    assert !(dark.accent == light.accent)
+    assert explorer.ui.tokens.font_meta_tabular_right().tabular_digits
+    assert explorer.ui.tokens.font_caption_tabular().tabular_digits
+}

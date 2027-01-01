@@ -1,0 +1,46 @@
+namespace explorer.core.strings
+
+// App identity
+pub const APP_TITLE: str = "Blood-Explorer"
+
+// Toolbar tooltips and labels
+pub const BACK: str = "Back"
+pub const FORWARD: str = "Forward"
+pub const UP: str = "Up"
+pub const REFRESH: str = "Refresh"
+pub const FILTER_FOLDER: str = "Filter folder"
+pub const SEARCH_SUBFOLDERS: str = "Search subfolders"
+pub const NEW_FOLDER: str = "New folder"
+pub const SPLIT_VIEW: str = "Split view"
+pub const THEME_DARK: str = "Dark"
+pub const THEME_LIGHT: str = "Light"
+pub const COMMAND_PALETTE: str = "Command palette"
+
+// Sidebar section labels
+pub const QUICK_ACCESS: str = "Quick access"
+pub const DRIVES: str = "Drives"
+pub const LIVE_WATCH: str = "Live watch"
+
+// Quick-access placeholder labels
+pub const PLACEHOLDER_PROJECTS: str = "Projects"
+pub const PLACEHOLDER_DESKTOP: str = "Desktop"
+pub const PLACEHOLDER_DOCUMENTS: str = "Documents"
+pub const PLACEHOLDER_DOWNLOADS: str = "Downloads"
+
+// Table column headers
+pub const COL_NAME: str = "Name"
+pub const COL_MODIFIED: str = "Modified"
+pub const COL_TYPE: str = "Type"
+pub const COL_SIZE: str = "Size"
+
+// Tab and pane labels
+pub const NEW_TAB: str = "New tab"
+pub const CLOSE_TAB: str = "Close tab"
+pub const ACTIVE_PANE: str = "Active pane"
+pub const NO_ITEMS: str = "No items"
+pub const UNIFIED_TITLEBAR: str = "Unified titlebar"
+
+// Status bar fragments
+pub const STATUS_ITEMS: str = "items"
+pub const STATUS_SELECTED: str = "selected"
+pub const STATUS_FREE: str = "free"

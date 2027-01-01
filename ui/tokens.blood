@@ -1,0 +1,322 @@
+/// Graphite Steel three-layer design tokens for Blood-Explorer.
+/// Layer 1: raw palette constants (Dark and Light).
+/// Layer 2: semantic Palette struct resolved by ThemeMode.
+/// Layer 3: spacing, radii, chrome dimensions, typography, and reusable ui.Style builders.
+namespace explorer.ui.tokens
+
+/// Active color theme for Blood-Explorer (Dark is default).
+@derive(Copy, Eq, Show)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+pub fn ThemeMode.toggle(m: ThemeMode) -> ThemeMode {
+    match m {
+        .Dark => .Light
+        .Light => .Dark
+    }
+}
+
+pub fn ThemeMode.label(m: ThemeMode) -> str {
+    match m {
+        .Dark => explorer.core.strings.THEME_DARK
+        .Light => explorer.core.strings.THEME_LIGHT
+    }
+}
+
+/// 4 px spacing grid tokens (logical points).
+pub const SPACE_1: f32 = 4.0
+pub const SPACE_2: f32 = 8.0
+pub const SPACE_3: f32 = 12.0
+pub const SPACE_4: f32 = 16.0
+pub const SPACE_5: f32 = 20.0
+pub const SPACE_6: f32 = 24.0
+pub const SPACE_8: f32 = 32.0
+
+/// Corner radius tokens (logical points).
+pub const RADIUS_KEYCAP: f32 = 4.0
+pub const RADIUS_CONTROL: f32 = 6.0
+pub const RADIUS_PANEL: f32 = 8.0
+pub const RADIUS_WINDOW: f32 = 12.0
+
+/// Window and chrome geometry (logical points, locked Unified Titlebar layout).
+pub const WINDOW_DEFAULT_W: f32 = 1200.0
+pub const WINDOW_DEFAULT_H: f32 = 760.0
+pub const WINDOW_MIN_W: f32 = 800.0
+pub const WINDOW_MIN_H: f32 = 480.0
+
+pub const TITLEBAR_H: f32 = 36.0
+pub const TOOLBAR_H: f32 = 40.0
+pub const TOP_CHROME_H: f32 = 76.0
+pub const SIDEBAR_W: f32 = 224.0
+pub const TABLE_HEADER_H: f32 = 32.0
+pub const PANE_HEADER_H: f32 = 28.0
+pub const STATUS_BAR_H: f32 = 28.0
+pub const HAIRLINE_W: f32 = 1.0
+
+/// Native Windows caption button clearance (3 × 46 pt drawn by ui host when unified_toolbar is true).
+pub const WIN_CAPTION_INSET_RIGHT: f32 = 138.0
+
+/// Control and icon sizing tokens.
+pub const CONTROL_H: f32 = 28.0
+pub const TAB_H: f32 = 28.0
+pub const TAB_MIN_W: f32 = 128.0
+pub const TAB_MAX_W: f32 = 200.0
+pub const TAB_CLOSE_SIZE: f32 = 20.0
+pub const ICON_BOX: f32 = 16.0
+pub const ICON_SIZE: f32 = 14.0
+pub const ICON_STROKE_W: f32 = 1.5
+pub const FILTER_W: f32 = 180.0
+pub const DRIVE_BAR_H: f32 = 4.0
+pub const STATUS_DOT_SIZE: f32 = 6.0
+pub const COL_MODIFIED_W: f32 = 152.0
+pub const COL_TYPE_W: f32 = 112.0
+pub const COL_SIZE_W: f32 = 96.0
+
+/// Typography sizes (pt).
+pub const FONT_TITLE_PT: f32 = 12.0
+pub const FONT_BODY_PT: f32 = 13.0
+pub const FONT_CAPTION_PT: f32 = 11.0
+pub const FONT_META_PT: f32 = 12.0
+
+/// Semantic Graphite Steel color palette (flat solid surfaces, zero gradients/glows).
+pub struct Palette {
+    pub chrome: ui.Color
+    pub sidebar: ui.Color
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub raised: ui.Color
+    pub hover: ui.Color
+    pub hairline: ui.Color
+    pub hairline_strong: ui.Color
+    pub text: ui.Color
+    pub text2: ui.Color
+    pub text3: ui.Color
+    pub accent: ui.Color
+    pub accent_ink: ui.Color
+    pub accent_tint: ui.Color
+    pub positive: ui.Color
+    pub negative: ui.Color
+}
+
+/// Resolves the Graphite Steel palette for the active theme mode.
+pub fn palette(mode: ThemeMode) -> Palette {
+    match mode {
+        .Dark => {
+            let accent = ui.Color.from_rgb(0x4c8dff, 1.0)
+            let bg = ui.Color.from_rgb(0x141415, 1.0)
+            Palette {
+                chrome: ui.Color.from_rgb(0x0f0f10, 1.0),
+                sidebar: ui.Color.from_rgb(0x111113, 1.0),
+                bg,
+                surface: ui.Color.from_rgb(0x19191b, 1.0),
+                raised: ui.Color.from_rgb(0x232325, 1.0),
+                hover: ui.Color.from_rgb(0x1f1f22, 1.0),
+                hairline: ui.Color.from_rgb(0xededed, 0.08),
+                hairline_strong: ui.Color.from_rgb(0xededed, 0.14),
+                text: ui.Color.from_rgb(0xededed, 1.0),
+                text2: ui.Color.from_rgb(0xa1a1a6, 1.0),
+                text3: ui.Color.from_rgb(0x7e7e85, 1.0),
+                accent,
+                accent_ink: ui.Color.from_rgb(0x7cb0ff, 1.0),
+                accent_tint: ui.Color.over_srgb(bg, accent, 0.14),
+                positive: ui.Color.from_rgb(0x4cc38a, 1.0),
+                negative: ui.Color.from_rgb(0xe5484d, 1.0),
+            }
+        }
+        .Light => {
+            let accent = ui.Color.from_rgb(0x2563eb, 1.0)
+            let bg = ui.Color.from_rgb(0xffffff, 1.0)
+            Palette {
+                chrome: ui.Color.from_rgb(0xf1f1f3, 1.0),
+                sidebar: ui.Color.from_rgb(0xf6f6f7, 1.0),
+                bg,
+                surface: ui.Color.from_rgb(0xfafafa, 1.0),
+                raised: ui.Color.from_rgb(0xededf0, 1.0),
+                hover: ui.Color.from_rgb(0xf3f3f5, 1.0),
+                hairline: ui.Color.from_rgb(0x171717, 0.09),
+                hairline_strong: ui.Color.from_rgb(0x171717, 0.15),
+                text: ui.Color.from_rgb(0x171717, 1.0),
+                text2: ui.Color.from_rgb(0x525252, 1.0),
+                text3: ui.Color.from_rgb(0x737373, 1.0),
+                accent,
+                accent_ink: ui.Color.from_rgb(0x1d4ed8, 1.0),
+                accent_tint: ui.Color.over_srgb(bg, accent, 0.10),
+                positive: ui.Color.from_rgb(0x16a34a, 1.0),
+                negative: ui.Color.from_rgb(0xdc2626, 1.0),
+            }
+        }
+    }
+}
+
+// --- Layer 3: Typography helpers (weights 400 / 500, tabular digits on numeric/meta text) ---
+
+pub fn font_body() -> ui.Font {
+    ui.Font.sized(FONT_BODY_PT, ui.FACE_REGULAR)
+}
+
+pub fn font_body_medium() -> ui.Font {
+    ui.Font.sized(FONT_BODY_PT, ui.FACE_MEDIUM)
+}
+
+pub fn font_meta() -> ui.Font {
+    ui.Font.sized(FONT_META_PT, ui.FACE_REGULAR)
+}
+
+pub fn font_meta_medium() -> ui.Font {
+    ui.Font.sized(FONT_META_PT, ui.FACE_MEDIUM)
+}
+
+pub fn font_meta_tabular_right() -> ui.Font {
+    ui.Font { tabular_digits: true, ..ui.Font.aligned(FONT_META_PT, ui.FACE_MEDIUM, ui.TextAlign.Right) }
+}
+
+pub fn font_caption() -> ui.Font {
+    ui.Font.sized(FONT_CAPTION_PT, ui.FACE_REGULAR)
+}
+
+pub fn font_caption_medium() -> ui.Font {
+    ui.Font.sized(FONT_CAPTION_PT, ui.FACE_MEDIUM)
+}
+
+pub fn font_caption_tabular() -> ui.Font {
+    ui.Font { tabular_digits: true, ..ui.Font.sized(FONT_CAPTION_PT, ui.FACE_REGULAR) }
+}
+
+// --- Layer 3: Reusable flat solid ui.Style builders ---
+
+pub fn style_chrome(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.chrome) }
+}
+
+pub fn style_sidebar(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.sidebar) }
+}
+
+pub fn style_bg(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.bg) }
+}
+
+pub fn style_surface(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.surface) }
+}
+
+pub fn style_hairline(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.hairline) }
+}
+
+pub fn style_accent_bar(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.accent) }
+}
+
+pub fn style_positive_dot(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.positive), radius: STATUS_DOT_SIZE * 0.5 }
+}
+
+pub fn style_control(p: Palette) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_control_bordered(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_control_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.accent),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_input_box(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_tab(p: Palette) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_tab_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.surface),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline_strong),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_tab_close(p: Palette) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(p.raised),
+        pressed_bg: .Some(p.hover),
+        radius: RADIUS_KEYCAP,
+    }
+}
+
+pub fn style_nav_item(p: Palette) -> ui.Style {
+    ui.Style {
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_nav_item_active(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised),
+        hover_bg: .Some(p.raised),
+        pressed_bg: .Some(p.raised),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_drive_track(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.raised), radius: DRIVE_BAR_H * 0.5 }
+}
+
+pub fn style_drive_fill(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.accent), radius: DRIVE_BAR_H * 0.5 }
+}
+
+pub fn style_text(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.text), font }
+}
+
+pub fn style_text2(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.text2), font }
+}
+
+pub fn style_text3(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.text3), font }
+}
+
+pub fn style_accent_text(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.accent_ink), font }
+}

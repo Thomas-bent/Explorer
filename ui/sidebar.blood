@@ -1,0 +1,138 @@
+/// 224 px left sidebar with Quick access, Drives capacity skeletons, and Live watch footer.
+namespace explorer.ui.sidebar
+
+priv fn draw_section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId) {
+    v.row(key, ui.Box { h: ui.Sizing.fixed(24.0), align: .Center, pad: ui.Insets { left: explorer.ui.tokens.SPACE_2, right: explorer.ui.tokens.SPACE_2, top: 0.0, bottom: 0.0 } }) { mut v =>
+        v.text("lbl", label, st)
+    }
+}
+
+priv fn draw_quick_access_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    p: explorer.ui.tokens.Palette,
+    row_st: ui.StyleId,
+    text_st: ui.StyleId,
+    accent_bar_st: ui.StyleId,
+    move msg: Msg,
+) {
+    let icon_color = if active { p.accent_ink } else { p.text2 }
+    v.row(
+        key,
+        ui.Box {
+            h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+            gap: explorer.ui.tokens.SPACE_2,
+            align: .Center,
+            style: row_st,
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+        },
+    ) { mut v =>
+        v.on_click(move msg)
+        if active {
+            v.rect("active_bar", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(14.0), style: accent_bar_st })
+        }
+        explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
+        v.text("name", label, text_st)
+    }
+}
+
+priv fn draw_drive_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    free_label: str,
+    used_ratio: f32,
+    p: explorer.ui.tokens.Palette,
+    name_st: ui.StyleId,
+    meta_st: ui.StyleId,
+    track_st: ui.StyleId,
+    fill_st: ui.StyleId,
+) {
+    let fill_w = (explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.SPACE_4 * 2.0) * used_ratio
+    v.col(
+        key,
+        ui.Box {
+            gap: explorer.ui.tokens.SPACE_1,
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, explorer.ui.tokens.SPACE_1),
+        },
+    ) { mut v =>
+        v.row("top", ui.Box { gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+            explorer.ui.icons.icon(mut v, "ico", .Drive, p.text2)
+            v.text("name", label, name_st)
+            v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+            v.text("free", free_label, meta_st)
+        }
+        v.stack("bar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_BAR_H), style: track_st }) { mut v =>
+            v.rect("used", ui.Box { w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_BAR_H), style: fill_st })
+        }
+    }
+}
+
+/// Renders the fixed 224 px sidebar separated by a 1 px hairline on the right edge.
+pub fn draw_sidebar<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    active_qa: Option<explorer.ui.shell.QuickAccessId>,
+    on_select: |explorer.ui.shell.QuickAccessId| -> Msg,
+) {
+    let sidebar_st = v.style(explorer.ui.tokens.style_sidebar(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let section_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_medium()))
+    let item_st = v.style(explorer.ui.tokens.style_nav_item(p))
+    let item_active_st = v.style(explorer.ui.tokens.style_nav_item_active(p))
+    let text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let text2_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let meta_tab_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
+    let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
+    let track_st = v.style(explorer.ui.tokens.style_drive_track(p))
+    let fill_st = v.style(explorer.ui.tokens.style_drive_fill(p))
+    let dot_st = v.style(explorer.ui.tokens.style_positive_dot(p))
+    let footer_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
+
+    let inner_w = explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.HAIRLINE_W
+
+    v.row("sidebar_wrap", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.SIDEBAR_W), h: .Fill, style: sidebar_st }) { mut v =>
+        v.col(
+            "sidebar_col",
+            ui.Box {
+                w: ui.Sizing.fixed(inner_w),
+                h: .Fill,
+                gap: explorer.ui.tokens.SPACE_2,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, explorer.ui.tokens.SPACE_3),
+            },
+        ) { mut v =>
+            v.col("quick_access", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
+                draw_section_label(mut v, "qa_hdr", explorer.core.strings.QUICK_ACCESS, section_st)
+                let is_proj = active_qa == .Some(.Projects)
+                draw_quick_access_row(mut v, "qa_projects", explorer.core.strings.PLACEHOLDER_PROJECTS, is_proj, p, if is_proj { item_active_st } else { item_st }, if is_proj { text_st } else { text2_st }, accent_bar_st, on_select(.Projects))
+                let is_desk = active_qa == .Some(.Desktop)
+                draw_quick_access_row(mut v, "qa_desktop", explorer.core.strings.PLACEHOLDER_DESKTOP, is_desk, p, if is_desk { item_active_st } else { item_st }, if is_desk { text_st } else { text2_st }, accent_bar_st, on_select(.Desktop))
+                let is_docs = active_qa == .Some(.Documents)
+                draw_quick_access_row(mut v, "qa_documents", explorer.core.strings.PLACEHOLDER_DOCUMENTS, is_docs, p, if is_docs { item_active_st } else { item_st }, if is_docs { text_st } else { text2_st }, accent_bar_st, on_select(.Documents))
+                let is_dl = active_qa == .Some(.Downloads)
+                draw_quick_access_row(mut v, "qa_downloads", explorer.core.strings.PLACEHOLDER_DOWNLOADS, is_dl, p, if is_dl { item_active_st } else { item_st }, if is_dl { text_st } else { text2_st }, accent_bar_st, on_select(.Downloads))
+            }
+
+            v.rect("sb_gap", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.SPACE_2) })
+
+            v.col("drives", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
+                draw_section_label(mut v, "drives_hdr", explorer.core.strings.DRIVES, section_st)
+                draw_drive_row(mut v, "drv_c", "C:\\", "—", 0.58, p, text2_st, meta_tab_st, track_st, fill_st)
+                draw_drive_row(mut v, "drv_d", "D:\\", "—", 0.24, p, text2_st, meta_tab_st, track_st, fill_st)
+            }
+
+            v.rect("sb_spacer", ui.Box { h: .Fill })
+
+            v.col("live_watch_wrap", ui.Box { gap: explorer.ui.tokens.SPACE_2 }) { mut v =>
+                v.rect("lw_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+                v.row("live_watch", ui.Box { h: ui.Sizing.fixed(24.0), gap: explorer.ui.tokens.SPACE_2, align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                    v.rect("lw_dot", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.STATUS_DOT_SIZE), h: ui.Sizing.fixed(explorer.ui.tokens.STATUS_DOT_SIZE), style: dot_st })
+                    v.text("lw_label", explorer.core.strings.LIVE_WATCH, footer_st)
+                }
+            }
+        }
+        v.rect("sidebar_rule", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
+    }
+}

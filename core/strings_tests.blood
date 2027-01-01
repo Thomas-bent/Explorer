@@ -1,0 +1,65 @@
+namespace explorer.core.strings
+
+priv fn is_calm_ascii_copy(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    if s.contains("!") || s.ends_with(".") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b > 126u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_strings() -> Vec<str> {
+    [
+        APP_TITLE,
+        BACK,
+        FORWARD,
+        UP,
+        REFRESH,
+        FILTER_FOLDER,
+        SEARCH_SUBFOLDERS,
+        NEW_FOLDER,
+        SPLIT_VIEW,
+        THEME_DARK,
+        THEME_LIGHT,
+        COMMAND_PALETTE,
+        QUICK_ACCESS,
+        DRIVES,
+        LIVE_WATCH,
+        PLACEHOLDER_PROJECTS,
+        PLACEHOLDER_DESKTOP,
+        PLACEHOLDER_DOCUMENTS,
+        PLACEHOLDER_DOWNLOADS,
+        COL_NAME,
+        COL_MODIFIED,
+        COL_TYPE,
+        COL_SIZE,
+        NEW_TAB,
+        CLOSE_TAB,
+        ACTIVE_PANE,
+        NO_ITEMS,
+        UNIFIED_TITLEBAR,
+        STATUS_ITEMS,
+        STATUS_SELECTED,
+        STATUS_FREE,
+    ]
+}
+
+test "ui copy constants are calm and non-empty" {
+    let entries = all_strings()
+    assert entries.len() == 31
+    for entry in entries {
+        assert is_calm_ascii_copy(entry)
+    }
+}
+
+test "app title matches product name" {
+    assert APP_TITLE == "Blood-Explorer"
+}

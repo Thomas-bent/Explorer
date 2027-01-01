@@ -1,13 +1,33 @@
 namespace explorer
 
-pub fn greet() -> str {
-    "hello from explorer\n"
-}
-
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
-}
-
-test "greets" {
-    assert greet() == "hello from explorer\n"
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        let mode = ui.SurfaceMode.Standard {
+            unified_toolbar: true,
+            min_w_pt: explorer.ui.tokens.WINDOW_MIN_W,
+            min_h_pt: explorer.ui.tokens.WINDOW_MIN_H,
+        }
+        let sh = ui.Window.open(
+            explorer.ui.tokens.WINDOW_DEFAULT_W,
+            explorer.ui.tokens.WINDOW_DEFAULT_H,
+            explorer.core.strings.APP_TITLE,
+            .Dark,
+            mode,
+        )
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let scene = ui.Scene.new<explorer.ui.shell.ShellMsg>(
+            explorer.ui.tokens.WINDOW_DEFAULT_W,
+            explorer.ui.tokens.WINDOW_DEFAULT_H,
+        )
+        let state = explorer.ui.shell.ShellState.initial()
+        sh.run_with(
+            mut scene,
+            mut state,
+            16u64,
+            explorer.ui.shell.draw,
+            explorer.ui.shell.on,
+        )
+        0u8
+    }
 }
