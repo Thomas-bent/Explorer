@@ -1,0 +1,93 @@
+name: Graphify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: graphify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-graph:
+    name: Build Knowledge Graph (AST-only)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install graphifyy[blood]
+        run: |
+          uv venv "$RUNNER_TEMP/graphify-venv" --python 3.12
+          uv pip install --python "$RUNNER_TEMP/graphify-venv/bin/python" "graphifyy[blood]>=0.9.140"
+          "$RUNNER_TEMP/graphify-venv/bin/python" -c "import tree_sitter_blood; print('tree-sitter-blood:', tree_sitter_blood.__file__)"
+          "$RUNNER_TEMP/graphify-venv/bin/graphify" --version
+
+      - name: Generate deterministic AST graph
+        run: |
+          "$RUNNER_TEMP/graphify-venv/bin/graphify" extract . --code-only --out .
+          "$RUNNER_TEMP/graphify-venv/bin/graphify" cluster-only . --no-label
+
+      - name: Validate graph and write job summary
+        run: |
+          "$RUNNER_TEMP/graphify-venv/bin/python" - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          out_dir = Path("graphify-out")
+          graph_path = out_dir / "graph.json"
+          report_path = out_dir / "GRAPH_REPORT.md"
+
+          if not graph_path.is_file():
+              raise SystemExit(f"Missing expected output: {graph_path}")
+
+          data = json.loads(graph_path.read_text(encoding="utf-8"))
+          nodes = data.get("nodes", [])
+          links = data.get("links", data.get("edges", []))
+          blood_nodes = [
+              n for n in nodes
+              if str(n.get("source_file", "")).endswith(".blood")
+          ]
+          summary_lines = [
+              "## Graphify AST Summary",
+              "",
+              f"- **Nodes:** {len(nodes)}",
+              f"- **Edges:** {len(links)}",
+              f"- **Blood nodes:** {len(blood_nodes)}",
+              "",
+          ]
+          print(f"Validated {graph_path}: {len(nodes)} nodes, {len(links)} edges, {len(blood_nodes)} .blood nodes")
+          if not blood_nodes:
+              raise SystemExit("Expected at least 1 AST node extracted from .blood files")
+
+          if report_path.is_file():
+              summary_lines.append("### GRAPH_REPORT.md")
+              summary_lines.append("")
+              summary_lines.append(report_path.read_text(encoding="utf-8"))
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(summary_lines) + "\n")
+          PY
+
+      - name: Upload graphify-out artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphify-out
+          path: graphify-out/
+          retention-days: 30
+          if-no-files-found: error
