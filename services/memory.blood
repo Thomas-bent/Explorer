@@ -1,0 +1,256 @@
+namespace explorer.services
+
+/// Deterministic in-memory directory tree for headless UI and unit tests.
+pub struct MemoryFsData {
+    pub dirs: Map<str, Vec<explorer.core.model.FileEntry>>
+    pub denied_paths: Vec<str>
+}
+
+priv fn memory_fs_new() -> MemoryFsData {
+    MemoryFsData {
+        dirs: Map.new(),
+        denied_paths: [],
+    }
+}
+
+priv fn memory_fs_with_dir(
+    move data: MemoryFsData,
+    path: str,
+    move entries: Vec<explorer.core.model.FileEntry>,
+) -> MemoryFsData {
+    let norm = explorer.core.nav.normalize_path(path)
+    data.dirs.insert(norm, move entries)
+    data
+}
+
+priv fn memory_fs_with_denied(move data: MemoryFsData, path: str) -> MemoryFsData {
+    data.denied_paths.push(explorer.core.nav.normalize_path(path))
+    data
+}
+
+priv fn mem_folder(dir: str, name: str, modified_unix_s: i64) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: explorer.core.nav.join_path(dir, name),
+        kind: .Folder,
+        size_bytes: 0,
+        modified_unix_s,
+        extension: "",
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+priv fn mem_file(
+    dir: str,
+    name: str,
+    size_bytes: u64,
+    modified_unix_s: i64,
+) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: explorer.core.nav.join_path(dir, name),
+        kind: .File,
+        size_bytes,
+        modified_unix_s,
+        extension: explorer.core.nav.file_extension_lower(name, .File),
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+/// Realistic deterministic Windows directory tree for headless tests.
+priv fn sample_memory_fs() -> MemoryFsData {
+    let d = memory_fs_new()
+    let d = memory_fs_with_dir(move d, "C:\\", [
+        mem_folder("C:\\", "Users", 1735689600),
+        mem_folder("C:\\", "Windows", 1735603200),
+        mem_folder("C:\\", "Program Files", 1735516800),
+        mem_folder("C:\\", "Restricted", 1735430400),
+        mem_file("C:\\", "README.txt", 1420, 1735686000),
+    ])
+    let d = memory_fs_with_denied(move d, "C:\\Restricted")
+    let d = memory_fs_with_dir(move d, "C:\\Windows", [
+        mem_folder("C:\\Windows", "System32", 1735603200),
+        mem_file("C:\\Windows", "explorer.exe", 5242880, 1735600000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Program Files", [])
+    let d = memory_fs_with_dir(move d, "C:\\Users", [
+        mem_folder("C:\\Users", "dev", 1735689600),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev", [
+        mem_folder("C:\\Users\\dev", "Desktop", 1735689600),
+        mem_folder("C:\\Users\\dev", "Documents", 1735689600),
+        mem_folder("C:\\Users\\dev", "Downloads", 1735689600),
+        mem_file("C:\\Users\\dev", "notes.md", 2048, 1735682400),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Desktop", [
+        mem_file("C:\\Users\\dev\\Desktop", "shortcuts.txt", 512, 1735680000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents", [
+        mem_folder("C:\\Users\\dev\\Documents", "projects", 1735689600),
+        mem_folder("C:\\Users\\dev\\Documents", "Empty", 1735600000),
+        mem_file("C:\\Users\\dev\\Documents", "budget.csv", 15360, 1735670000),
+        mem_file("C:\\Users\\dev\\Documents", "spec.pdf", 262144, 1735660000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\Empty", [])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Downloads", [
+        mem_file("C:\\Users\\dev\\Downloads", "archive.zip", 10485760, 1735650000),
+        mem_file("C:\\Users\\dev\\Downloads", "installer.exe", 52428800, 1735640000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects", [
+        mem_folder("C:\\Users\\dev\\Documents\\projects", "explorer", 1735689600),
+        mem_folder("C:\\Users\\dev\\Documents\\projects", "notes-app", 1735603200),
+        mem_file("C:\\Users\\dev\\Documents\\projects", "TODO.md", 384, 1735689000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects\\explorer", [
+        mem_folder("C:\\Users\\dev\\Documents\\projects\\explorer", "core", 1735689600),
+        mem_folder("C:\\Users\\dev\\Documents\\projects\\explorer", "services", 1735689600),
+        mem_folder("C:\\Users\\dev\\Documents\\projects\\explorer", "ui", 1735689600),
+        mem_folder("C:\\Users\\dev\\Documents\\projects\\explorer", "win32", 1735689600),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "AGENTS.md", 2300, 1735685000),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "main.blood", 1024, 1735688000),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "package.blood", 480, 1735687000),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects\\explorer\\core", [
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer\\core", "listing.blood", 5120, 1735689500),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer\\core", "model.blood", 2400, 1735689200),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer\\core", "nav.blood", 6144, 1735689400),
+        mem_file("C:\\Users\\dev\\Documents\\projects\\explorer\\core", "strings.blood", 1900, 1735689100),
+    ])
+    let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects\\notes-app", [
+        mem_file("C:\\Users\\dev\\Documents\\projects\\notes-app", "README.md", 890, 1735601000),
+    ])
+    let d = memory_fs_with_dir(move d, "D:\\", [
+        mem_folder("D:\\", "Backups", 1735516800),
+        mem_file("D:\\", "video.mp4", 1610612736, 1735400000),
+    ])
+    memory_fs_with_dir(move d, "D:\\Backups", [])
+}
+
+priv fn is_denied(data: MemoryFsData, norm: str) -> bool {
+    for p in data.denied_paths {
+        if p == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic in-memory `FsService` using a caller-supplied tree.
+pub layer FsService.MemoryWith(move data: MemoryFsData): FsService {
+    fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        if is_denied(data, norm) {
+            fail explorer.core.model.FsError {
+                kind: .AccessDenied,
+                path: norm,
+                code: 5u32,
+            }
+        }
+        match data.dirs.get_view(norm) {
+            .Some(list) => {
+                let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
+                for entry in list {
+                    out.push(entry.clone())
+                }
+                out
+            },
+            .None => fail explorer.core.model.FsError {
+                kind: .NotFound,
+                path: norm,
+                code: 3u32,
+            },
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        let norm = explorer.core.nav.normalize_path(path)
+        data.dirs.contains(norm) || is_denied(data, norm)
+    }
+}
+
+/// Default deterministic in-memory `FsService` populated with the sample tree.
+pub layer FsService.Memory: FsService {
+    let data: MemoryFsData = sample_memory_fs()
+
+    fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        if is_denied(data, norm) {
+            fail explorer.core.model.FsError {
+                kind: .AccessDenied,
+                path: norm,
+                code: 5u32,
+            }
+        }
+        match data.dirs.get_view(norm) {
+            .Some(list) => {
+                let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
+                for entry in list {
+                    out.push(entry.clone())
+                }
+                out
+            },
+            .None => fail explorer.core.model.FsError {
+                kind: .NotFound,
+                path: norm,
+                code: 3u32,
+            },
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        let norm = explorer.core.nav.normalize_path(path)
+        data.dirs.contains(norm) || is_denied(data, norm)
+    }
+}
+
+/// Deterministic in-memory `ShellService` matching the sample tree.
+pub layer ShellService.Memory: ShellService {
+    fn list_drives() -> Vec<explorer.core.model.DriveInfo> {
+        let gb: u64 = 1024 * 1024 * 1024
+        [
+            explorer.core.model.DriveInfo {
+                root_path: "C:\\",
+                label: "Local Disk",
+                free_bytes: 240u64 * gb,
+                total_bytes: 512u64 * gb,
+            },
+            explorer.core.model.DriveInfo {
+                root_path: "D:\\",
+                label: "Data",
+                free_bytes: 780u64 * gb,
+                total_bytes: 1000u64 * gb,
+            },
+        ]
+    }
+
+    fn known_folders() -> Vec<explorer.core.model.KnownFolder> {
+        [
+            explorer.core.model.KnownFolder {
+                label: explorer.core.strings.PLACEHOLDER_PROJECTS,
+                path: "C:\\Users\\dev\\Documents\\projects",
+                icon_key: "folder",
+            },
+            explorer.core.model.KnownFolder {
+                label: explorer.core.strings.PLACEHOLDER_DESKTOP,
+                path: "C:\\Users\\dev\\Desktop",
+                icon_key: "folder",
+            },
+            explorer.core.model.KnownFolder {
+                label: explorer.core.strings.PLACEHOLDER_DOCUMENTS,
+                path: "C:\\Users\\dev\\Documents",
+                icon_key: "folder",
+            },
+            explorer.core.model.KnownFolder {
+                label: explorer.core.strings.PLACEHOLDER_DOWNLOADS,
+                path: "C:\\Users\\dev\\Downloads",
+                icon_key: "folder",
+            },
+        ]
+    }
+
+    fn initial_dir() -> str {
+        "C:\\Users\\dev\\Documents\\projects"
+    }
+}

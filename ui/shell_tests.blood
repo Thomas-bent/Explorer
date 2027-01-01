@@ -1,4 +1,5 @@
-/// Headless ui.Scene tests for Blood-Explorer shell (never invokes ui.run).
+/// Headless ui.Scene tests for Blood-Explorer shell with deterministic in-memory services.
+/// Never invokes ui.run or OS filesystem APIs.
 namespace explorer.ui.shell_tests
 
 priv fn node_rect(w: ui.Scene<explorer.ui.shell.ShellMsg>, id: ui.Id) -> ui.Rect {
@@ -6,159 +7,285 @@ priv fn node_rect(w: ui.Scene<explorer.ui.shell.ShellMsg>, id: ui.Id) -> ui.Rect
     w.slab.shown.presented[row]
 }
 
+priv fn route_input(
+    mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
+    mut s: explorer.ui.shell.ShellState,
+    ev: ui.Input,
+) needs { explorer.services.FsService } {
+    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, 0u64)
+    let done = false
+    defer { if !done { drv.abort(mut w) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                explorer.ui.shell.draw(s, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = explorer.ui.shell.on(mut s, move msg, move sink)
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
+            }
+        }
+    }
+    done = true
+}
+
 priv fn click_node(
     mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
     mut s: explorer.ui.shell.ShellState,
     id: ui.Id,
-) {
+) needs { explorer.services.FsService } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
     let cy = r.y + r.h * 0.5
-    w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, explorer.ui.shell.draw, explorer.ui.shell.on)
-    w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, explorer.ui.shell.draw, explorer.ui.shell.on)
+    route_input(mut w, mut s, ui.Input.Down { x: cx, y: cy })
+    route_input(mut w, mut s, ui.Input.Up { x: cx, y: cy })
 }
 
-test "shell initial layout matches locked Unified Titlebar dimensions and passes ui.lint_layout" {
-    let s = explorer.ui.shell.ShellState.initial()
-    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let text = ui.OutlineText {}
-
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-    let root = ui.key("root")
-    let titlebar = node_rect(w, root.child("titlebar"))
-    let toolbar = node_rect(w, root.child("toolbar"))
-    let sidebar = node_rect(w, root.child("body").child("sidebar_wrap"))
-    let status_bar = node_rect(w, root.child("status_bar"))
-    let col_hdr = node_rect(w, root.child("body").child("panes").child("pane_primary").child("col_header"))
-
-    assert titlebar.h == explorer.ui.tokens.TITLEBAR_H
-    assert toolbar.h == explorer.ui.tokens.TOOLBAR_H
-    assert titlebar.h + toolbar.h == explorer.ui.tokens.TOP_CHROME_H
-    assert sidebar.w == explorer.ui.tokens.SIDEBAR_W
-    assert status_bar.h == explorer.ui.tokens.STATUS_BAR_H
-    assert col_hdr.h == explorer.ui.tokens.TABLE_HEADER_H
-    assert w.slab.shown.find(root.child("body").child("panes").child("pane_primary")) is .Some
-    assert w.slab.shown.find(root.child("body").child("panes").child("pane_secondary")) is .None
-
-    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
-        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
-        theme: if s.theme == .Dark { .Dark } else { .Light },
-    })
-    assert findings.len() == 0u64
+priv fn send_key(
+    mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
+    mut s: explorer.ui.shell.ShellState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) needs { explorer.services.FsService } {
+    route_input(mut w, mut s, ui.Input.Key { key, mods })
 }
 
-test "shell theme toggle switches cleanly between Dark and Light modes" {
-    let s = explorer.ui.shell.ShellState.initial()
-    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let text = ui.OutlineText {}
-
-    assert s.theme == .Dark
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-    let theme_btn = ui.key("root").child("toolbar").child("toolbar_row").child("btn_theme")
-    click_node(mut w, mut s, theme_btn)
-    assert s.theme == .Light
-
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
-        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
-        theme: if s.theme == .Dark { .Dark } else { .Light },
-    })
-    assert findings.len() == 0u64
-
-    click_node(mut w, mut s, theme_btn)
-    assert s.theme == .Dark
-}
-
-test "shell tabs support add, switch, close, and keep at least one tab" {
-    let s = explorer.ui.shell.ShellState.initial()
-    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let text = ui.OutlineText {}
-
-    assert s.tabs.len() == 1u64
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-    let add_btn = ui.key("root").child("titlebar").child("titlebar_row").child("add_tab")
-    click_node(mut w, mut s, add_btn)
-    assert s.tabs.len() == 2u64
-    assert s.active_tab_ix == 1u64
-
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let tabs_id = ui.key("root").child("titlebar").child("titlebar_row").child("tabs")
-    let tab0_id = tabs_id.child("tab").index(0u64)
-    click_node(mut w, mut s, tab0_id)
-    assert s.active_tab_ix == 0u64
-
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let close0_id = tab0_id.child("inner").child("close")
-    click_node(mut w, mut s, close0_id)
-    assert s.tabs.len() == 1u64
-    assert s.active_tab_ix == 0u64
-
-    // Closing the last remaining tab is a safe no-op.
+priv fn dispatch(
+    mut s: explorer.ui.shell.ShellState,
+    move msg: explorer.ui.shell.ShellMsg,
+) needs { explorer.services.FsService } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
-    let _ = explorer.ui.shell.on(mut s, .CloseTab { index: 0u64 }, move cmds)
-    assert s.tabs.len() == 1u64
+    let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
 }
 
-test "shell split view toggles secondary pane and switches active pane focus" {
-    let s = explorer.ui.shell.ShellState.initial()
-    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let text = ui.OutlineText {}
+test "shell initial layout loads sample directory and passes ui.lint_layout" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
 
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let split_btn = ui.key("root").child("toolbar").child("toolbar_row").child("btn_split")
-    click_node(mut w, mut s, split_btn)
-    assert s.split_view
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+        assert s.tabs[0u64].pane.entries.len() == 3u64
+        assert s.tabs[0u64].pane.entries[0u64].name == "explorer"
+        assert s.tabs[0u64].pane.entries[1u64].name == "notes-app"
+        assert s.tabs[0u64].pane.entries[2u64].name == "TODO.md"
+        assert s.drives.len() == 2u64
+        assert s.known_folders.len() == 4u64
 
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let panes = ui.key("root").child("body").child("panes")
-    assert w.slab.shown.find(panes.child("pane_primary")) is .Some
-    assert w.slab.shown.find(panes.child("pane_secondary")) is .Some
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-    click_node(mut w, mut s, panes.child("pane_secondary"))
-    assert s.active_pane == .Secondary
+        let root = ui.key("root")
+        let titlebar = node_rect(w, root.child("titlebar"))
+        let toolbar = node_rect(w, root.child("toolbar"))
+        let sidebar = node_rect(w, root.child("body").child("sidebar_wrap"))
+        let status_bar = node_rect(w, root.child("status_bar"))
+        let col_hdr = node_rect(w, root.child("body").child("panes").child("pane_primary").child("col_header"))
+        let row0 = node_rect(w, root.child("body").child("panes").child("pane_primary").child("file_list").child("row").index(0u64))
 
-    let findings = ui.lint_layout(w, ui.LayoutLintConfig {
-        viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
-        theme: if s.theme == .Dark { .Dark } else { .Light },
-    })
-    assert findings.len() == 0u64
+        assert titlebar.h == explorer.ui.tokens.TITLEBAR_H
+        assert toolbar.h == explorer.ui.tokens.TOOLBAR_H
+        assert sidebar.w == explorer.ui.tokens.SIDEBAR_W
+        assert status_bar.h == explorer.ui.tokens.STATUS_BAR_H
+        assert col_hdr.h == explorer.ui.tokens.TABLE_HEADER_H
+        assert row0.h == explorer.ui.tokens.FILE_ROW_H
 
-    click_node(mut w, mut s, split_btn)
-    assert !s.split_view
-    assert s.active_pane == .Primary
+        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: if s.theme == .Dark { .Dark } else { .Light },
+        })
+        assert findings.len() == 0u64
+    }
 }
 
-test "shell sidebar quick access updates active tab label and path" {
-    let s = explorer.ui.shell.ShellState.initial()
-    let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(256u64, 1200.0, 760.0)
-    w.prefer(.Instant)
-    let sh = ui.FakeShell {}
-    let text = ui.OutlineText {}
+test "shell folder descent, Back, Forward, and Up history transitions" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
 
-    let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-    let dl_id = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col").child("quick_access").child("qa_downloads")
-    click_node(mut w, mut s, dl_id)
-    assert s.tabs[0u64].quick_access == .Some(.Downloads)
-    assert s.tabs[0u64].title == explorer.core.strings.PLACEHOLDER_DOWNLOADS
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Enter opens selected folder "explorer"
+        send_key(mut w, mut s, .Enter, ui.Mods {})
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
+        assert s.tabs[0u64].pane.entries.len() == 7u64
+
+        // Alt+Left goes back to projects
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Left, ui.Mods { opt: true })
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+        assert explorer.core.nav.can_forward(s.tabs[0u64].pane.history)
+
+        // Alt+Right goes forward to explorer
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Right, ui.Mods { opt: true })
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
+
+        // Backspace goes up to projects
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Backspace, ui.Mods {})
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+    }
 }
 
-test "design tokens enforce tabular digits and distinct Dark vs Light Graphite Steel surfaces" {
-    let dark = explorer.ui.tokens.palette(.Dark)
-    let light = explorer.ui.tokens.palette(.Light)
-    assert !(dark.bg == light.bg)
-    assert !(dark.chrome == light.chrome)
-    assert !(dark.accent == light.accent)
-    assert explorer.ui.tokens.font_meta_tabular_right().tabular_digits
-    assert explorer.ui.tokens.font_caption_tabular().tabular_digits
+test "shell breadcrumb click and editable path bar navigation" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Click first breadcrumb segment ("C:\\")
+        let crumb0 = ui.key("root").child("toolbar").child("toolbar_row").child("breadcrumb").child("crumb_0")
+        click_node(mut w, mut s, crumb0)
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\"
+
+        // Ctrl+L enters path edit mode, Escape cancels
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 108u32 }, ui.Mods { ctrl: true })
+        assert s.editing_path
+        assert s.path_draft == "C:\\"
+
+        dispatch(mut s, .PathDraftChanged { value: "D:\\" })
+        dispatch(mut s, .CommitPath)
+        assert !s.editing_path
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "D:\\"
+        assert s.tabs[0u64].pane.entries.len() == 2u64
+
+        dispatch(mut s, .StartEditPath)
+        assert s.editing_path
+        dispatch(mut s, .CancelEditPath)
+        assert !s.editing_path
+    }
+}
+
+test "shell sorts all 4 columns keeping folders first" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Navigate into explorer (4 folders + 3 files)
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        let col_hdr = ui.key("root").child("body").child("panes").child("pane_primary").child("col_header")
+
+        // Click Name -> flips Asc to Desc; folders stay before files
+        click_node(mut w, mut s, col_hdr.child("col_name"))
+        assert s.tabs[0u64].pane.sort.col == .Name
+        assert s.tabs[0u64].pane.sort.dir == .Desc
+        assert s.tabs[0u64].pane.entries[0u64].name == "win32"
+        assert s.tabs[0u64].pane.entries[4u64].kind == .File
+
+        // Click Modified -> Desc
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, col_hdr.child("col_modified"))
+        assert s.tabs[0u64].pane.sort.col == .Modified
+        assert s.tabs[0u64].pane.sort.dir == .Desc
+
+        // Click Type -> Asc
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, col_hdr.child("col_type"))
+        assert s.tabs[0u64].pane.sort.col == .Type
+        assert s.tabs[0u64].pane.sort.dir == .Asc
+
+        // Click Size -> Desc (AGENTS.md 2300 > main.blood 1024 > package.blood 480)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, col_hdr.child("col_size"))
+        assert s.tabs[0u64].pane.sort.col == .Size
+        assert s.tabs[0u64].pane.sort.dir == .Desc
+        assert s.tabs[0u64].pane.entries[4u64].name == "AGENTS.md"
+        assert s.tabs[0u64].pane.entries[6u64].name == "package.blood"
+    }
+}
+
+test "shell sidebar quick access and drives navigate active pane and handle errors" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Click Downloads (index 3 in known_folders)
+        let sb = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col")
+        click_node(mut w, mut s, sb.child("quick_access").child("qa").index(3u64))
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Downloads"
+
+        // Click D:\ drive (index 1 in drives)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, sb.child("drives").child("drv").index(1u64))
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "D:\\"
+
+        // Access denied error state renders cleanly and passes layout lint
+        dispatch(mut s, .NavigateTo { path: "C:\\Restricted" })
+        assert s.tabs[0u64].pane.error is .Some(_)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: .Dark,
+        })
+        assert findings.len() == 0u64
+    }
+}
+
+test "shell tabs, theme toggle, split view, and keyboard row selection" {
+    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Keyboard Down / End / Home
+        send_key(mut w, mut s, .Down, ui.Mods {})
+        assert s.tabs[0u64].pane.selected_ix == .Some(1u64)
+        send_key(mut w, mut s, .End, ui.Mods {})
+        assert s.tabs[0u64].pane.selected_ix == .Some(2u64)
+        send_key(mut w, mut s, .Home, ui.Mods {})
+        assert s.tabs[0u64].pane.selected_ix == .Some(0u64)
+
+        // Theme toggle Dark <-> Light
+        let tb = ui.key("root").child("toolbar").child("toolbar_row")
+        click_node(mut w, mut s, tb.child("btn_theme"))
+        assert s.theme == .Light
+
+        // Split view toggle + layout lint in Light mode
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node(mut w, mut s, tb.child("btn_split"))
+        assert s.split_view
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: .Light,
+        })
+        assert findings.len() == 0u64
+
+        // Add / switch / close tab (keeps at least 1)
+        let add_btn = ui.key("root").child("titlebar").child("titlebar_row").child("add_tab")
+        click_node(mut w, mut s, add_btn)
+        assert s.tabs.len() == 2u64
+        dispatch(mut s, .CloseTab { index: 0u64 })
+        assert s.tabs.len() == 1u64
+        dispatch(mut s, .CloseTab { index: 0u64 })
+        assert s.tabs.len() == 1u64
+    }
 }

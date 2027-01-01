@@ -1,0 +1,160 @@
+namespace explorer.win32
+
+/// Low-level Win32 filesystem shim declared in `package.blood` (`win32/win32_fs.c`).
+pub extern service WinFsSys {
+    fn dir_exists(path: [u8]) -> i32 = "explorer_win_dir_exists"
+    fn list_dir_raw(
+        path: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_count: u32,
+        mut out_err: u32,
+    ) -> i32 = "explorer_win_list_dir"
+    fn list_drives_raw(
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_count: u32,
+    ) -> i32 = "explorer_win_list_drives"
+    fn get_env_raw(
+        name: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "explorer_win_get_env"
+}
+
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le(buf, off).to_u64()
+    let hi = read_u32_le(buf, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn classify_win_err(code: u32) -> explorer.core.model.FsErrorKind {
+    match code {
+        2u32 => .NotFound,
+        3u32 => .NotFound,
+        123u32 => .NotFound,
+        5u32 => .AccessDenied,
+        267u32 => .NotADirectory,
+        _ => .IoError,
+    }
+}
+
+/// Checks whether a directory exists at `path`.
+pub fn exists(path: str) -> bool needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(norm)
+    WinFsSys.dir_exists(bytes.view_of()) != 0
+}
+
+/// Reads a Windows environment variable as UTF-8.
+pub fn get_env(name: str) -> Option<str> needs { WinFsSys } {
+    let name_bytes = std.bytes.of_str(name)
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let out_len: u64 = 0
+    let rc = WinFsSys.get_env_raw(name_bytes.view_of(), mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc == 2 {
+        let big: Vec<u8> = Vec.filled(out_len + 16u64, 0u8)
+        let rc2 = WinFsSys.get_env_raw(name_bytes.view_of(), mut big.items.slice_mut(0, big.len()), mut out_len)
+        if rc2 != 0 {
+            return .None
+        }
+        return try std.text.from_utf8_slice(big.view_of()[0..out_len])
+    }
+    if rc != 0 {
+        return .None
+    }
+    try std.text.from_utf8_slice(buf.view_of()[0..out_len])
+}
+
+/// Lists direct children of `path` using a single-pass `FindFirstFileExW` call.
+pub fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() {
+        fail explorer.core.model.FsError {
+            kind: .NotFound,
+            path: norm,
+            code: 3u32,
+        }
+    }
+    let path_bytes = std.bytes.of_str(norm)
+    let cap: u64 = 65536
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_len: u64 = 0
+    let out_count: u32 = 0
+    let out_err: u32 = 0
+
+    let attempt: u32 = 0
+    let rc: i32 = 2
+    while attempt < 3u32 {
+        let slice_len = buf.len()
+        rc = WinFsSys.list_dir_raw(
+            path_bytes.view_of(),
+            mut buf.items.slice_mut(0, slice_len),
+            mut out_len,
+            mut out_count,
+            mut out_err,
+        )
+        if rc != 2 {
+            break
+        }
+        let next_cap = out_len + 4096u64
+        buf = Vec.filled(next_cap, 0u8)
+        attempt += 1u32
+    }
+
+    if rc != 0 {
+        fail explorer.core.model.FsError {
+            kind: classify_win_err(out_err),
+            path: norm,
+            code: out_err,
+        }
+    }
+
+    let view = buf.view_of()
+    let entries: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(out_count.to_u64())
+    let pos: u64 = 0
+    while pos + 24u64 <= out_len {
+        let name_len = read_u32_le(view, pos).to_u64()
+        let flags = read_u32_le(view, pos + 4)
+        let size_bytes = read_u64_le(view, pos + 8)
+        let mod_raw = read_u64_le(view, pos + 16)
+        let name_start = pos + 24u64
+        let name_end = name_start + name_len
+        if name_end > out_len {
+            break
+        }
+        let name = std.text.from_utf8_slice(view[name_start..name_end]) ?? ""
+        pos = name_end
+        if name.is_empty() {
+            continue
+        }
+        let kind: explorer.core.model.EntryKind = if (flags & 1u32) != 0u32 {
+            .Folder
+        } else {
+            .File
+        }
+        let full_path = explorer.core.nav.join_path(norm, name)
+        let ext = explorer.core.nav.file_extension_lower(name, kind)
+        entries.push(explorer.core.model.FileEntry {
+            name,
+            full_path,
+            kind,
+            size_bytes,
+            modified_unix_s: mod_raw.to_i64(),
+            extension: ext,
+            is_hidden: (flags & 2u32) != 0u32,
+            is_system: (flags & 4u32) != 0u32,
+        })
+    }
+    entries
+}

@@ -1,32 +1,6 @@
 /// Blood-Explorer window shell state, message dispatch, and top-level layout composition.
-/// Composes Unified Titlebar (36 px) + Toolbar (40 px) + Sidebar (224 px) + Table Pane(s) + Status Bar (28 px).
+/// Connects `FsService` and `ShellService` into the Graphite Steel Unified Titlebar shell.
 namespace explorer.ui.shell
-
-@derive(Copy, Eq, Show)
-pub enum QuickAccessId {
-    Projects
-    Desktop
-    Documents
-    Downloads
-}
-
-pub fn QuickAccessId.label(item: QuickAccessId) -> str {
-    match item {
-        .Projects => explorer.core.strings.PLACEHOLDER_PROJECTS
-        .Desktop => explorer.core.strings.PLACEHOLDER_DESKTOP
-        .Documents => explorer.core.strings.PLACEHOLDER_DOCUMENTS
-        .Downloads => explorer.core.strings.PLACEHOLDER_DOWNLOADS
-    }
-}
-
-pub fn QuickAccessId.path(item: QuickAccessId) -> str {
-    match item {
-        .Projects => "C:\\Users\\Projects"
-        .Desktop => "C:\\Users\\Desktop"
-        .Documents => "C:\\Users\\Documents"
-        .Downloads => "C:\\Users\\Downloads"
-    }
-}
 
 @derive(Copy, Eq, Show)
 pub enum PaneSide {
@@ -34,11 +8,19 @@ pub enum PaneSide {
     Secondary
 }
 
+pub struct PaneState {
+    pub history: explorer.core.model.NavHistory
+    pub entries: Vec<explorer.core.model.FileEntry>
+    pub sort: explorer.core.model.SortSpec
+    pub selected_ix: Option<u64>
+    pub error: Option<explorer.core.model.FsError>
+    pub vlist: ui.VList
+}
+
 pub struct TabItem {
     pub id: u64
     pub title: str
-    pub path: str
-    pub quick_access: Option<QuickAccessId>
+    pub pane: PaneState
 }
 
 pub struct ShellState {
@@ -48,15 +30,15 @@ pub struct ShellState {
     pub next_tab_id: u64 = 2u64
     pub split_view: bool = false
     pub active_pane: PaneSide = .Primary
-    pub secondary_title: str
-    pub secondary_path: str
-    pub item_count: u64 = 0u64
-    pub selected_count: u64 = 0u64
-    pub free_space_text: str
+    pub secondary_pane: PaneState
+    pub drives: Vec<explorer.core.model.DriveInfo>
+    pub known_folders: Vec<explorer.core.model.KnownFolder>
+    pub editing_path: bool = false
+    pub path_draft: str = ""
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ShellMsg {
     ToggleTheme
     AddTab
@@ -64,23 +46,74 @@ pub enum ShellMsg {
     CloseTab { index: u64 }
     ToggleSplitView
     FocusPane { pane: PaneSide }
-    SelectQuickAccess { item: QuickAccessId }
+    NavigateTo { path: str }
     NavBack
     NavForward
     NavUp
     NavRefresh
+    SortBy { pane: PaneSide, col: explorer.core.model.SortColumn }
+    SelectRow { pane: PaneSide, index: u64 }
+    OpenRow { pane: PaneSide, index: u64 }
+    OpenSelected
+    KeyMove { delta: i64 }
+    KeyHome
+    KeyEnd
+    ScrollList { pane: PaneSide, dy: f32 }
+    StartEditPath
+    PathDraftChanged { value: str }
+    CommitPath
+    CancelEditPath
     NewFolder
     Noop
 }
 
-pub fn ShellState.initial() -> ShellState {
+priv fn load_dir_into_pane(mut pane: PaneState, path: str) needs { explorer.services.FsService } {
+    let norm = explorer.core.nav.normalize_path(path)
+    match try explorer.services.FsService.list_dir(norm) {
+        .Ok(list) => {
+            explorer.core.listing.sort_entries(mut list, pane.sort)
+            let count = list.len()
+            pane.vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            pane.entries = move list
+            pane.error = .None
+            pane.selected_ix = if count > 0u64 { .Some(0u64) } else { .None }
+        }
+        .Err(err) => {
+            pane.entries = []
+            pane.vlist = explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
+            pane.error = .Some(move err)
+            pane.selected_ix = .None
+        }
+    }
+}
+
+priv fn make_pane_at(path: str) -> PaneState needs { explorer.services.FsService } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let pane = PaneState {
+        history: explorer.core.nav.history_new(norm),
+        entries: [],
+        sort: explorer.core.model.SortSpec.default(),
+        selected_ix: .None,
+        error: .None,
+        vlist: explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT),
+    }
+    load_dir_into_pane(mut pane, norm)
+    move pane
+}
+
+pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, explorer.services.ShellService } {
+    let drives = explorer.services.ShellService.list_drives()
+    let known_folders = explorer.services.ShellService.known_folders()
+    let start_dir = explorer.core.nav.normalize_path(explorer.services.ShellService.initial_dir())
+    let secondary_dir = if drives.len() > 0u64 { drives[0u64].root_path.clone() } else { start_dir.clone() }
+
     let tabs = Vec.new<TabItem>()
     tabs.push(TabItem {
         id: 1u64,
-        title: explorer.core.strings.PLACEHOLDER_PROJECTS.clone(),
-        path: "C:\\Users\\Projects",
-        quick_access: .Some(.Projects),
+        title: explorer.core.nav.folder_name(start_dir),
+        pane: make_pane_at(start_dir),
     })
+
     ShellState {
         theme: .Dark,
         tabs,
@@ -88,11 +121,11 @@ pub fn ShellState.initial() -> ShellState {
         next_tab_id: 2u64,
         split_view: false,
         active_pane: .Primary,
-        secondary_title: explorer.core.strings.PLACEHOLDER_DOWNLOADS.clone(),
-        secondary_path: "C:\\Users\\Downloads",
-        item_count: 0u64,
-        selected_count: 0u64,
-        free_space_text: "—",
+        secondary_pane: make_pane_at(secondary_dir),
+        drives,
+        known_folders,
+        editing_path: false,
+        path_draft: "",
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
 }
@@ -102,103 +135,200 @@ priv fn active_tab_index(s: ShellState) -> u64 {
     if s.active_tab_ix >= s.tabs.len() { s.tabs.len() - 1u64 } else { s.active_tab_ix }
 }
 
-priv fn draw_table_pane(
-    mut v: ui.View<ShellMsg>,
-    key: str,
-    title: str,
-    path: str,
-    show_pane_header: bool,
-    is_active: bool,
-    pane: PaneSide,
-    p: explorer.ui.tokens.Palette,
-    bg_st: ui.StyleId,
-    surface_st: ui.StyleId,
-    hairline_st: ui.StyleId,
-    accent_bar_st: ui.StyleId,
-    hdr_st: ui.StyleId,
-    hdr_right_st: ui.StyleId,
-    active_lbl_st: ui.StyleId,
-    muted_st: ui.StyleId,
-) {
-    v.col(key, ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
-        v.on_click(ShellMsg.FocusPane { pane })
-        if show_pane_header {
-            let accent_rule = if is_active { accent_bar_st } else { hairline_st }
-            v.rect("pane_top_rule", ui.Box { h: ui.Sizing.fixed(if is_active { 2.0 } else { 1.0 }), style: accent_rule })
-            v.row(
-                "pane_hdr",
-                ui.Box {
-                    h: ui.Sizing.fixed(explorer.ui.tokens.PANE_HEADER_H),
-                    gap: explorer.ui.tokens.SPACE_2,
-                    align: .Center,
-                    style: surface_st,
-                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
-                },
-            ) { mut v =>
-                if is_active {
-                    v.text("pane_badge", explorer.core.strings.ACTIVE_PANE, active_lbl_st)
-                } else {
-                    v.text("pane_title", title, muted_st)
-                }
-                v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
-                v.text("pane_path", path, muted_st)
-            }
-            v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
-        }
+priv fn active_path_of(s: ShellState) -> str {
+    if s.split_view && s.active_pane == .Secondary {
+        return explorer.core.nav.current(s.secondary_pane.history)
+    }
+    if s.tabs.len() == 0u64 { return "" }
+    explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history)
+}
 
-        v.row(
-            "col_header",
-            ui.Box {
-                h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
-                gap: explorer.ui.tokens.SPACE_3,
-                align: .Center,
-                style: surface_st,
-                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
-            },
-        ) { mut v =>
-            v.text_box("col_name", explorer.core.strings.COL_NAME, .Fill, .Hug, hdr_st)
-            v.text_box("col_modified", explorer.core.strings.COL_MODIFIED, ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), .Hug, hdr_st)
-            v.text_box("col_type", explorer.core.strings.COL_TYPE, ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), .Hug, hdr_st)
-            v.text_box("col_size", explorer.core.strings.COL_SIZE, ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), .Hug, hdr_right_st)
-        }
-        v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
-
-        v.col(
-            "rows",
-            ui.Box {
-                w: .Fill,
-                h: .Fill,
-                align: .Center,
-                justify: .Center,
-                gap: explorer.ui.tokens.SPACE_2,
-            },
-        ) { mut v =>
-            explorer.ui.icons.icon(mut v, "empty_ico", .Folder, p.text3)
-            v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
+priv fn active_pane_free_space(s: ShellState, path: str) -> str {
+    let .Some(root) = explorer.core.nav.drive_root_of(path) else {
+        return "— ${explorer.core.strings.STATUS_FREE}"
+    }
+    for drv in s.drives {
+        if explorer.core.listing.cmp_ascii_ci(drv.root_path, root) == .Equal {
+            return explorer.core.listing.format_free_gb(drv.free_bytes)
         }
     }
+    "— ${explorer.core.strings.STATUS_FREE}"
+}
+
+priv fn selection_summary(pane: PaneState) -> str {
+    match pane.selected_ix {
+        .Some(ix) => {
+            if ix < pane.entries.len() {
+                let entry = pane.entries[ix]
+                if entry.kind == .File {
+                    let sz = explorer.core.listing.format_bytes(entry)
+                    "1 ${explorer.core.strings.STATUS_SELECTED} (${sz})"
+                } else {
+                    "1 ${explorer.core.strings.STATUS_SELECTED}"
+                }
+            } else {
+                "0 ${explorer.core.strings.STATUS_SELECTED}"
+            }
+        }
+        .None => "0 ${explorer.core.strings.STATUS_SELECTED}"
+    }
+}
+
+priv fn navigate_pane(mut pane: PaneState, raw_path: str) needs { explorer.services.FsService } {
+    let norm = explorer.core.nav.normalize_path(raw_path)
+    explorer.core.nav.push(mut pane.history, norm)
+    load_dir_into_pane(mut pane, norm)
+}
+
+priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService } {
+    let norm = explorer.core.nav.normalize_path(raw_path)
+    if s.split_view && s.active_pane == .Secondary {
+        navigate_pane(mut s.secondary_pane, norm)
+    } else if s.tabs.len() > 0u64 {
+        let ix = active_tab_index(s)
+        navigate_pane(mut s.tabs[ix].pane, norm)
+        s.tabs[ix].title = explorer.core.nav.folder_name(norm)
+    }
+}
+
+priv fn resort_pane(mut pane: PaneState, col: explorer.core.model.SortColumn) {
+    let prev_path: Option<str> = match pane.selected_ix {
+        .Some(i) => if i < pane.entries.len() { .Some(pane.entries[i].full_path.clone()) } else { .None }
+        .None => .None
+    }
+    pane.sort = explorer.core.model.SortSpec.toggled(pane.sort, col)
+    explorer.core.listing.sort_entries(mut pane.entries, pane.sort)
+    if prev_path is .Some(target) {
+        let found: Option<u64> = .None
+        for i in 0..pane.entries.len() {
+            if pane.entries[i].full_path == target {
+                found = .Some(i)
+                break
+            }
+        }
+        pane.selected_ix = found
+    }
+}
+
+priv fn move_selection(mut pane: PaneState, delta: i64) {
+    let n = pane.entries.len()
+    if n == 0u64 {
+        pane.selected_ix = .None
+        return
+    }
+    let cur: i64 = match pane.selected_ix {
+        .Some(i) => i.to_i64()
+        .None => if delta >= 0 { -1 } else { n.to_i64() }
+    }
+    let last = (n - 1u64).to_i64()
+    let raw = cur + delta
+    let clamped = if raw < 0 { 0i64 } else if raw > last { last } else { raw }
+    let next = clamped.to_u64()
+    pane.selected_ix = .Some(next)
+    explorer.ui.file_list.ensure_row_visible(mut pane.vlist, next)
+}
+
+priv fn open_row_in_pane(mut s: ShellState, pane_side: PaneSide, index: u64) needs { explorer.services.FsService } {
+    let target: Option<str> = match pane_side {
+        .Primary => {
+            if s.tabs.len() == 0u64 { return }
+            let tix = active_tab_index(s)
+            if index < s.tabs[tix].pane.entries.len() && s.tabs[tix].pane.entries[index].kind == .Folder {
+                .Some(s.tabs[tix].pane.entries[index].full_path.clone())
+            } else {
+                .None
+            }
+        }
+        .Secondary => {
+            if index < s.secondary_pane.entries.len() && s.secondary_pane.entries[index].kind == .Folder {
+                .Some(s.secondary_pane.entries[index].full_path.clone())
+            } else {
+                .None
+            }
+        }
+    }
+    if target is .Some(folder_path) {
+        s.active_pane = pane_side
+        navigate_active_pane(mut s, folder_path)
+    }
+}
+
+priv fn path_input_id() -> ui.Id {
+    ui.key("root").child("toolbar").child("toolbar_row").child("breadcrumb").child("path_input")
 }
 
 pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
     let p = explorer.ui.tokens.palette(s.theme)
     let bg_st = v.style(explorer.ui.tokens.style_bg(p))
-    let surface_st = v.style(explorer.ui.tokens.style_surface(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
-    let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
-    let hdr_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
-    let hdr_right_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right()))
-    let active_lbl_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
-    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
 
     let ix = active_tab_index(s)
-    let current_path = if s.tabs.len() > 0u64 { s.tabs[ix].path } else { "" }
-    let current_title = if s.tabs.len() > 0u64 { s.tabs[ix].title } else { explorer.core.strings.APP_TITLE }
-    let active_qa = if s.tabs.len() > 0u64 { s.tabs[ix].quick_access } else { Option<QuickAccessId>.None }
+    let current_path = active_path_of(s)
+    let can_back = if s.split_view && s.active_pane == .Secondary {
+        explorer.core.nav.can_back(s.secondary_pane.history)
+    } else if s.tabs.len() > 0u64 {
+        explorer.core.nav.can_back(s.tabs[ix].pane.history)
+    } else {
+        false
+    }
+    let can_forward = if s.split_view && s.active_pane == .Secondary {
+        explorer.core.nav.can_forward(s.secondary_pane.history)
+    } else if s.tabs.len() > 0u64 {
+        explorer.core.nav.can_forward(s.tabs[ix].pane.history)
+    } else {
+        false
+    }
+    let can_up = explorer.core.nav.parent_path(current_path) is .Some
+
+    let primary_path = if s.tabs.len() > 0u64 { explorer.core.nav.current(s.tabs[ix].pane.history) } else { "" }
+    let primary_title = if s.tabs.len() > 0u64 { s.tabs[ix].title } else { explorer.core.strings.APP_TITLE }
+    let secondary_path = explorer.core.nav.current(s.secondary_pane.history)
+    let secondary_title = explorer.core.nav.folder_name(secondary_path)
+
+    let item_count = if s.split_view && s.active_pane == .Secondary {
+        s.secondary_pane.entries.len()
+    } else if s.tabs.len() > 0u64 {
+        s.tabs[ix].pane.entries.len()
+    } else {
+        0u64
+    }
+    let sel_summary = if s.split_view && s.active_pane == .Secondary {
+        selection_summary(s.secondary_pane)
+    } else if s.tabs.len() > 0u64 {
+        selection_summary(s.tabs[ix].pane)
+    } else {
+        "0 ${explorer.core.strings.STATUS_SELECTED}"
+    }
+    let free_text = active_pane_free_space(s, current_path)
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .AddTab)
         v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab { index: ix })
         v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .ToggleSplitView)
+        v.key(.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .StartEditPath)
+        v.key(.F { n: 4u8 }, ui.Mods {}, .StartEditPath)
+        v.key(.F { n: 5u8 }, ui.Mods {}, .NavRefresh)
+        v.key(.Left, ui.Mods { opt: true }, .NavBack)
+        v.key(.Right, ui.Mods { opt: true }, .NavForward)
+        v.key(.Up, ui.Mods { opt: true }, .NavUp)
+
+        if !s.editing_path {
+            v.key(.Up, ui.Mods {}, .KeyMove { delta: -1 })
+            v.key(.Down, ui.Mods {}, .KeyMove { delta: 1 })
+            v.key(.Home, ui.Mods {}, .KeyHome)
+            v.key(.End, ui.Mods {}, .KeyEnd)
+            let page = if s.split_view && s.active_pane == .Secondary {
+                explorer.ui.file_list.page_rows(s.secondary_pane.vlist).to_i64()
+            } else if s.tabs.len() > 0u64 {
+                explorer.ui.file_list.page_rows(s.tabs[ix].pane.vlist).to_i64()
+            } else {
+                10i64
+            }
+            v.key(.PageUp, ui.Mods {}, .KeyMove { delta: 0 - page })
+            v.key(.PageDown, ui.Mods {}, .KeyMove { delta: page })
+            v.key(.Enter, ui.Mods {}, .OpenSelected)
+            v.key(.Backspace, ui.Mods {}, .NavUp)
+        }
 
         explorer.ui.chrome.draw_titlebar(
             mut v,
@@ -216,11 +346,23 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
             p,
             s.theme,
             current_path,
-            s.split_view,
+            explorer.ui.chrome.ToolbarFlags {
+                can_back,
+                can_forward,
+                can_up,
+                editing_path: s.editing_path,
+                split_view: s.split_view,
+            },
+            s.path_draft,
             .NavBack,
             .NavForward,
             .NavUp,
             .NavRefresh,
+            |path| ShellMsg.NavigateTo { path: path.clone() },
+            .StartEditPath,
+            |move value| ShellMsg.PathDraftChanged { value },
+            .CommitPath,
+            .CancelEditPath,
             .NewFolder,
             .ToggleSplitView,
             .ToggleTheme,
@@ -230,49 +372,59 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
             explorer.ui.sidebar.draw_sidebar(
                 mut v,
                 p,
-                active_qa,
-                |item| ShellMsg.SelectQuickAccess { item },
+                current_path,
+                s.known_folders.view_of(),
+                s.drives.view_of(),
+                |path| ShellMsg.NavigateTo { path: path.clone() },
             )
 
             v.row("panes", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
-                draw_table_pane(
-                    mut v,
-                    "pane_primary",
-                    current_title,
-                    current_path,
-                    s.split_view,
-                    !s.split_view || s.active_pane == .Primary,
-                    .Primary,
-                    p,
-                    bg_st,
-                    surface_st,
-                    hairline_st,
-                    accent_bar_st,
-                    hdr_st,
-                    hdr_right_st,
-                    active_lbl_st,
-                    muted_st,
-                )
+                if s.tabs.len() > 0u64 {
+                    explorer.ui.file_list.draw_pane(
+                        mut v,
+                        "pane_primary",
+                        primary_title,
+                        primary_path,
+                        explorer.ui.file_list.PaneDisplay {
+                            show_header: s.split_view,
+                            is_active: !s.split_view || s.active_pane == .Primary,
+                        },
+                        s.tabs[ix].pane.sort,
+                        s.tabs[ix].pane.entries.view_of(),
+                        s.tabs[ix].pane.selected_ix,
+                        s.tabs[ix].pane.error,
+                        s.tabs[ix].pane.vlist,
+                        p,
+                        .FocusPane { pane: .Primary },
+                        |col| ShellMsg.SortBy { pane: .Primary, col },
+                        |row_ix| ShellMsg.SelectRow { pane: .Primary, index: row_ix },
+                        |row_ix| ShellMsg.OpenRow { pane: .Primary, index: row_ix },
+                        |dy| ShellMsg.ScrollList { pane: .Primary, dy },
+                    )
+                }
 
                 if s.split_view {
                     v.rect("pane_divider", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
-                    draw_table_pane(
+                    explorer.ui.file_list.draw_pane(
                         mut v,
                         "pane_secondary",
-                        s.secondary_title,
-                        s.secondary_path,
-                        true,
-                        s.active_pane == .Secondary,
-                        .Secondary,
+                        secondary_title,
+                        secondary_path,
+                        explorer.ui.file_list.PaneDisplay {
+                            show_header: true,
+                            is_active: s.active_pane == .Secondary,
+                        },
+                        s.secondary_pane.sort,
+                        s.secondary_pane.entries.view_of(),
+                        s.secondary_pane.selected_ix,
+                        s.secondary_pane.error,
+                        s.secondary_pane.vlist,
                         p,
-                        bg_st,
-                        surface_st,
-                        hairline_st,
-                        accent_bar_st,
-                        hdr_st,
-                        hdr_right_st,
-                        active_lbl_st,
-                        muted_st,
+                        .FocusPane { pane: .Secondary },
+                        |col| ShellMsg.SortBy { pane: .Secondary, col },
+                        |row_ix| ShellMsg.SelectRow { pane: .Secondary, index: row_ix },
+                        |row_ix| ShellMsg.OpenRow { pane: .Secondary, index: row_ix },
+                        |dy| ShellMsg.ScrollList { pane: .Secondary, dy },
                     )
                 }
             }
@@ -282,33 +434,40 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
             mut v,
             p,
             s.theme,
-            s.item_count,
-            s.selected_count,
-            s.free_space_text,
+            item_count,
+            sel_summary,
+            free_text,
         )
     }
 }
 
-pub fn on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
-    match msg {
+pub fn on(
+    mut s: ShellState,
+    move msg: ShellMsg,
+    move cmds: ui.Cmds<ShellMsg>,
+) -> ui.Cmds<ShellMsg> needs { explorer.services.FsService } {
+    match move msg {
         .ToggleTheme => {
             s.theme = s.theme.toggle()
         }
         .AddTab => {
             let id = s.next_tab_id
             s.next_tab_id = id + 1u64
-            let new_title = "${explorer.core.strings.PLACEHOLDER_DOCUMENTS}"
+            let target = active_path_of(s)
             s.tabs.push(TabItem {
                 id,
-                title: new_title,
-                path: QuickAccessId.Documents.path().clone(),
-                quick_access: .Some(.Documents),
+                title: explorer.core.nav.folder_name(target),
+                pane: make_pane_at(target),
             })
             s.active_tab_ix = s.tabs.len() - 1u64
+            s.active_pane = .Primary
+            s.editing_path = false
         }
         .SelectTab { index } => {
             if index < s.tabs.len() {
                 s.active_tab_ix = index
+                s.active_pane = .Primary
+                s.editing_path = false
             }
         }
         .CloseTab { index } => {
@@ -319,6 +478,7 @@ pub fn on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -
                 } else if index < s.active_tab_ix {
                     s.active_tab_ix = s.active_tab_ix - 1u64
                 }
+                s.editing_path = false
             }
         }
         .ToggleSplitView => {
@@ -330,15 +490,167 @@ pub fn on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -
         .FocusPane { pane } => {
             s.active_pane = pane
         }
-        .SelectQuickAccess { item } => {
-            let ix = active_tab_index(s)
-            if s.tabs.len() > 0u64 {
-                s.tabs[ix].title = item.label().clone()
-                s.tabs[ix].path = item.path().clone()
-                s.tabs[ix].quick_access = .Some(item)
+        .NavigateTo { path } => {
+            navigate_active_pane(mut s, path)
+            s.editing_path = false
+        }
+        .NavBack => {
+            if s.split_view && s.active_pane == .Secondary {
+                if explorer.core.nav.go_back(mut s.secondary_pane.history) is .Some(prev) {
+                    load_dir_into_pane(mut s.secondary_pane, prev)
+                }
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                if explorer.core.nav.go_back(mut s.tabs[ix].pane.history) is .Some(prev) {
+                    load_dir_into_pane(mut s.tabs[ix].pane, prev)
+                    s.tabs[ix].title = explorer.core.nav.folder_name(prev)
+                }
+            }
+            s.editing_path = false
+        }
+        .NavForward => {
+            if s.split_view && s.active_pane == .Secondary {
+                if explorer.core.nav.go_forward(mut s.secondary_pane.history) is .Some(next) {
+                    load_dir_into_pane(mut s.secondary_pane, next)
+                }
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                if explorer.core.nav.go_forward(mut s.tabs[ix].pane.history) is .Some(next) {
+                    load_dir_into_pane(mut s.tabs[ix].pane, next)
+                    s.tabs[ix].title = explorer.core.nav.folder_name(next)
+                }
+            }
+            s.editing_path = false
+        }
+        .NavUp => {
+            let cur = active_path_of(s)
+            if explorer.core.nav.parent_path(cur) is .Some(parent) {
+                navigate_active_pane(mut s, parent)
+            }
+            s.editing_path = false
+        }
+        .NavRefresh => {
+            if s.split_view && s.active_pane == .Secondary {
+                let cur = explorer.core.nav.current(s.secondary_pane.history)
+                load_dir_into_pane(mut s.secondary_pane, cur)
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                let cur = explorer.core.nav.current(s.tabs[ix].pane.history)
+                load_dir_into_pane(mut s.tabs[ix].pane, cur)
             }
         }
-        .NavBack | .NavForward | .NavUp | .NavRefresh | .NewFolder | .Noop => ()
+        .SortBy { pane, col } => {
+            match pane {
+                .Primary => {
+                    if s.tabs.len() > 0u64 {
+                        let ix = active_tab_index(s)
+                        resort_pane(mut s.tabs[ix].pane, col)
+                    }
+                }
+                .Secondary => resort_pane(mut s.secondary_pane, col)
+            }
+        }
+        .SelectRow { pane, index } => {
+            s.active_pane = pane
+            match pane {
+                .Primary => {
+                    if s.tabs.len() > 0u64 {
+                        let ix = active_tab_index(s)
+                        if index < s.tabs[ix].pane.entries.len() {
+                            s.tabs[ix].pane.selected_ix = .Some(index)
+                        }
+                    }
+                }
+                .Secondary => {
+                    if index < s.secondary_pane.entries.len() {
+                        s.secondary_pane.selected_ix = .Some(index)
+                    }
+                }
+            }
+        }
+        .OpenRow { pane, index } => {
+            open_row_in_pane(mut s, pane, index)
+        }
+        .OpenSelected => {
+            let pane_side: PaneSide = if s.split_view { s.active_pane } else { .Primary }
+            let sel: Option<u64> = match pane_side {
+                .Primary => if s.tabs.len() > 0u64 { s.tabs[active_tab_index(s)].pane.selected_ix } else { .None }
+                .Secondary => s.secondary_pane.selected_ix
+            }
+            if sel is .Some(index) {
+                open_row_in_pane(mut s, pane_side, index)
+            }
+        }
+        .KeyMove { delta } => {
+            if s.split_view && s.active_pane == .Secondary {
+                move_selection(mut s.secondary_pane, delta)
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                move_selection(mut s.tabs[ix].pane, delta)
+            }
+        }
+        .KeyHome => {
+            if s.split_view && s.active_pane == .Secondary {
+                if s.secondary_pane.entries.len() > 0u64 {
+                    s.secondary_pane.selected_ix = .Some(0u64)
+                    explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, 0u64)
+                }
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                if s.tabs[ix].pane.entries.len() > 0u64 {
+                    s.tabs[ix].pane.selected_ix = .Some(0u64)
+                    explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, 0u64)
+                }
+            }
+        }
+        .KeyEnd => {
+            if s.split_view && s.active_pane == .Secondary {
+                let n = s.secondary_pane.entries.len()
+                if n > 0u64 {
+                    s.secondary_pane.selected_ix = .Some(n - 1u64)
+                    explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, n - 1u64)
+                }
+            } else if s.tabs.len() > 0u64 {
+                let ix = active_tab_index(s)
+                let n = s.tabs[ix].pane.entries.len()
+                if n > 0u64 {
+                    s.tabs[ix].pane.selected_ix = .Some(n - 1u64)
+                    explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, n - 1u64)
+                }
+            }
+        }
+        .ScrollList { pane, dy } => {
+            match pane {
+                .Primary => {
+                    if s.tabs.len() > 0u64 {
+                        let ix = active_tab_index(s)
+                        let _ = s.tabs[ix].pane.vlist.scroll_by(dy)
+                    }
+                }
+                .Secondary => {
+                    let _ = s.secondary_pane.vlist.scroll_by(dy)
+                }
+            }
+        }
+        .StartEditPath => {
+            s.editing_path = true
+            s.path_draft = active_path_of(s)
+            cmds.focus(path_input_id())
+        }
+        .PathDraftChanged { value } => {
+            s.path_draft = move value
+        }
+        .CommitPath => {
+            let trimmed = s.path_draft.trim()
+            if !trimmed.is_empty() {
+                navigate_active_pane(mut s, trimmed)
+            }
+            s.editing_path = false
+        }
+        .CancelEditPath => {
+            s.editing_path = false
+        }
+        .NewFolder | .Noop => ()
     }
     move cmds
 }

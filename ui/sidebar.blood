@@ -1,5 +1,11 @@
-/// 224 px left sidebar with Quick access, Drives capacity skeletons, and Live watch footer.
+/// 224 px left sidebar with live Quick access KnownFolders, Drives with capacity bars, and Live watch footer.
 namespace explorer.ui.sidebar
+
+priv fn paths_match(a: str, b: str) -> bool {
+    let na = explorer.core.nav.normalize_path(a)
+    let nb = explorer.core.nav.normalize_path(b)
+    explorer.core.listing.cmp_ascii_ci(na, nb) == .Equal
+}
 
 priv fn draw_section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: ui.StyleId) {
     v.row(key, ui.Box { h: ui.Sizing.fixed(24.0), align: .Center, pad: ui.Insets { left: explorer.ui.tokens.SPACE_2, right: explorer.ui.tokens.SPACE_2, top: 0.0, bottom: 0.0 } }) { mut v =>
@@ -7,10 +13,10 @@ priv fn draw_section_label<Msg>(mut v: ui.View<Msg>, key: str, label: str, st: u
     }
 }
 
-priv fn draw_quick_access_row<Msg>(
+priv fn draw_known_folder_row<Msg>(
     mut v: ui.View<Msg>,
-    key: str,
-    label: str,
+    index: u64,
+    folder: explorer.core.model.KnownFolder,
     active: bool,
     p: explorer.ui.tokens.Palette,
     row_st: ui.StyleId,
@@ -19,8 +25,10 @@ priv fn draw_quick_access_row<Msg>(
     move msg: Msg,
 ) {
     let icon_color = if active { p.accent_ink } else { p.text2 }
-    v.row(
-        key,
+    let ico: explorer.ui.icons.Icon = if folder.icon_key == "home" { .Home } else { .Folder }
+    v.row_at(
+        "qa",
+        index,
         ui.Box {
             h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
             gap: explorer.ui.tokens.SPACE_2,
@@ -33,40 +41,51 @@ priv fn draw_quick_access_row<Msg>(
         if active {
             v.rect("active_bar", ui.Box { w: ui.Sizing.fixed(2.0), h: ui.Sizing.fixed(14.0), style: accent_bar_st })
         }
-        explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
-        v.text("name", label, text_st)
+        explorer.ui.icons.icon(mut v, "ico", ico, icon_color)
+        v.text_box("name", folder.label, .Fill, .Hug, text_st)
     }
 }
 
 priv fn draw_drive_row<Msg>(
     mut v: ui.View<Msg>,
-    key: str,
-    label: str,
-    free_label: str,
-    used_ratio: f32,
+    index: u64,
+    drive: explorer.core.model.DriveInfo,
+    active: bool,
     p: explorer.ui.tokens.Palette,
+    row_st: ui.StyleId,
     name_st: ui.StyleId,
     meta_st: ui.StyleId,
     track_st: ui.StyleId,
     fill_st: ui.StyleId,
+    move msg: Msg,
 ) {
-    let fill_w = (explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.SPACE_4 * 2.0) * used_ratio
-    v.col(
-        key,
+    let used_ratio = explorer.core.listing.drive_used_ratio(drive)
+    let free_label = explorer.core.listing.format_free_gb(drive.free_bytes)
+    let track_w = explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.SPACE_2 * 4.0 - explorer.ui.tokens.HAIRLINE_W
+    let fill_w = track_w * used_ratio
+    let ico_color = if active { p.accent_ink } else { p.text2 }
+    let title = if drive.label.is_empty() { drive.root_path } else { "${drive.root_path} ${drive.label}" }
+
+    v.col_at(
+        "drv",
+        index,
         ui.Box {
             gap: explorer.ui.tokens.SPACE_1,
+            style: row_st,
             pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, explorer.ui.tokens.SPACE_1),
         },
     ) { mut v =>
+        v.on_click(move msg)
         v.row("top", ui.Box { gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
-            explorer.ui.icons.icon(mut v, "ico", .Drive, p.text2)
-            v.text("name", label, name_st)
-            v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
-            v.text("free", free_label, meta_st)
+            explorer.ui.icons.icon(mut v, "ico", .Drive, ico_color)
+            v.text_box("name", title, .Fill, .Hug, name_st)
         }
         v.stack("bar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_BAR_H), style: track_st }) { mut v =>
-            v.rect("used", ui.Box { w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_BAR_H), style: fill_st })
+            if fill_w > 0.0 {
+                v.rect("used", ui.Box { w: ui.Sizing.fixed(fill_w), h: ui.Sizing.fixed(explorer.ui.tokens.DRIVE_BAR_H), style: fill_st })
+            }
         }
+        v.text("free", free_label, meta_st)
     }
 }
 
@@ -74,8 +93,10 @@ priv fn draw_drive_row<Msg>(
 pub fn draw_sidebar<Msg>(
     mut v: ui.View<Msg>,
     p: explorer.ui.tokens.Palette,
-    active_qa: Option<explorer.ui.shell.QuickAccessId>,
-    on_select: |explorer.ui.shell.QuickAccessId| -> Msg,
+    active_path: str,
+    known_folders: [explorer.core.model.KnownFolder],
+    drives: [explorer.core.model.DriveInfo],
+    on_navigate: |str| -> Msg,
 ) {
     let sidebar_st = v.style(explorer.ui.tokens.style_sidebar(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
@@ -105,22 +126,44 @@ pub fn draw_sidebar<Msg>(
         ) { mut v =>
             v.col("quick_access", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
                 draw_section_label(mut v, "qa_hdr", explorer.core.strings.QUICK_ACCESS, section_st)
-                let is_proj = active_qa == .Some(.Projects)
-                draw_quick_access_row(mut v, "qa_projects", explorer.core.strings.PLACEHOLDER_PROJECTS, is_proj, p, if is_proj { item_active_st } else { item_st }, if is_proj { text_st } else { text2_st }, accent_bar_st, on_select(.Projects))
-                let is_desk = active_qa == .Some(.Desktop)
-                draw_quick_access_row(mut v, "qa_desktop", explorer.core.strings.PLACEHOLDER_DESKTOP, is_desk, p, if is_desk { item_active_st } else { item_st }, if is_desk { text_st } else { text2_st }, accent_bar_st, on_select(.Desktop))
-                let is_docs = active_qa == .Some(.Documents)
-                draw_quick_access_row(mut v, "qa_documents", explorer.core.strings.PLACEHOLDER_DOCUMENTS, is_docs, p, if is_docs { item_active_st } else { item_st }, if is_docs { text_st } else { text2_st }, accent_bar_st, on_select(.Documents))
-                let is_dl = active_qa == .Some(.Downloads)
-                draw_quick_access_row(mut v, "qa_downloads", explorer.core.strings.PLACEHOLDER_DOWNLOADS, is_dl, p, if is_dl { item_active_st } else { item_st }, if is_dl { text_st } else { text2_st }, accent_bar_st, on_select(.Downloads))
+                for i in 0..known_folders.len() {
+                    let kf = known_folders[i]
+                    let is_act = paths_match(active_path, kf.path)
+                    draw_known_folder_row(
+                        mut v,
+                        i,
+                        kf,
+                        is_act,
+                        p,
+                        if is_act { item_active_st } else { item_st },
+                        if is_act { text_st } else { text2_st },
+                        accent_bar_st,
+                        on_navigate(kf.path),
+                    )
+                }
             }
 
             v.rect("sb_gap", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.SPACE_2) })
 
             v.col("drives", ui.Box { gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
                 draw_section_label(mut v, "drives_hdr", explorer.core.strings.DRIVES, section_st)
-                draw_drive_row(mut v, "drv_c", "C:\\", "—", 0.58, p, text2_st, meta_tab_st, track_st, fill_st)
-                draw_drive_row(mut v, "drv_d", "D:\\", "—", 0.24, p, text2_st, meta_tab_st, track_st, fill_st)
+                for i in 0..drives.len() {
+                    let drv = drives[i]
+                    let is_act = paths_match(active_path, drv.root_path)
+                    draw_drive_row(
+                        mut v,
+                        i,
+                        drv,
+                        is_act,
+                        p,
+                        if is_act { item_active_st } else { item_st },
+                        if is_act { text_st } else { text2_st },
+                        meta_tab_st,
+                        track_st,
+                        fill_st,
+                        on_navigate(drv.root_path),
+                    )
+                }
             }
 
             v.rect("sb_spacer", ui.Box { h: .Fill })

@@ -51,6 +51,9 @@ pub const TOOLBAR_H: f32 = 40.0
 pub const TOP_CHROME_H: f32 = 76.0
 pub const SIDEBAR_W: f32 = 224.0
 pub const TABLE_HEADER_H: f32 = 32.0
+pub const FILE_ROW_H: f32 = 32.0
+pub const LIST_OVERSCAN_PT: f32 = 128.0
+pub const LIST_DEFAULT_VIEW_PT: f32 = 580.0
 pub const PANE_HEADER_H: f32 = 28.0
 pub const STATUS_BAR_H: f32 = 28.0
 pub const HAIRLINE_W: f32 = 1.0
@@ -168,8 +171,16 @@ pub fn font_meta_medium() -> ui.Font {
     ui.Font.sized(FONT_META_PT, ui.FACE_MEDIUM)
 }
 
+pub fn font_meta_tabular() -> ui.Font {
+    ui.Font { tabular_digits: true, ..ui.Font.sized(FONT_META_PT, ui.FACE_REGULAR) }
+}
+
 pub fn font_meta_tabular_right() -> ui.Font {
     ui.Font { tabular_digits: true, ..ui.Font.aligned(FONT_META_PT, ui.FACE_MEDIUM, ui.TextAlign.Right) }
+}
+
+pub fn font_meta_tabular_right_regular() -> ui.Font {
+    ui.Font { tabular_digits: true, ..ui.Font.aligned(FONT_META_PT, ui.FACE_REGULAR, ui.TextAlign.Right) }
 }
 
 pub fn font_caption() -> ui.Font {
@@ -253,6 +264,48 @@ pub fn style_input_box(p: Palette) -> ui.Style {
     }
 }
 
+pub fn style_input_focused(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        border_w: HAIRLINE_W,
+        border: .Some(p.accent),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_control_disabled(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.chrome),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_col_header(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+    }
+}
+
+pub fn style_row(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+    }
+}
+
+pub fn style_row_selected(p: Palette, focused: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+        border_w: if focused { HAIRLINE_W } else { 0.0 },
+        border: if focused { .Some(p.accent) } else { .None },
+    }
+}
+
 pub fn style_tab(p: Palette) -> ui.Style {
     ui.Style {
         hover_bg: .Some(p.hover),
@@ -319,4 +372,8 @@ pub fn style_text3(p: Palette, font: ui.Font) -> ui.Style {
 
 pub fn style_accent_text(p: Palette, font: ui.Font) -> ui.Style {
     ui.Style { color: .Some(p.accent_ink), font }
+}
+
+pub fn style_negative_text(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.negative), font }
 }

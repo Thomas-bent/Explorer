@@ -7,6 +7,7 @@ priv fn draw_icon_button<Msg>(
     icon: explorer.ui.icons.Icon,
     color: ui.Color,
     st: ui.StyleId,
+    enabled: bool,
     move msg: Msg,
 ) {
     let sz = explorer.ui.tokens.CONTROL_H
@@ -20,7 +21,9 @@ priv fn draw_icon_button<Msg>(
             style: st,
         },
     ) { mut v =>
-        v.on_click(move msg)
+        if enabled {
+            v.on_click(move msg)
+        }
         explorer.ui.icons.icon(mut v, "ico", icon, color)
     }
 }
@@ -150,7 +153,7 @@ pub fn draw_titlebar<Msg>(
                 }
             }
 
-            draw_icon_button(mut v, "add_tab", .Plus, p.text2, ctrl_st, move on_add)
+            draw_icon_button(mut v, "add_tab", .Plus, p.text2, ctrl_st, true, move on_add)
 
             v.rect("titlebar_drag_spacer", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H) })
 
@@ -162,17 +165,33 @@ pub fn draw_titlebar<Msg>(
     }
 }
 
+/// Navigation and mode flags for the 40 px toolbar.
+@derive(Copy, Eq)
+pub struct ToolbarFlags {
+    pub can_back: bool
+    pub can_forward: bool
+    pub can_up: bool
+    pub editing_path: bool
+    pub split_view: bool
+}
+
 /// Renders the 40 px Navigation Toolbar below the Unified Titlebar.
 pub fn draw_toolbar<Msg>(
     mut v: ui.View<Msg>,
     p: explorer.ui.tokens.Palette,
     theme: explorer.ui.tokens.ThemeMode,
     current_path: str,
-    split_view: bool,
+    flags: ToolbarFlags,
+    path_draft: str,
     move on_back: Msg,
     move on_forward: Msg,
     move on_up: Msg,
     move on_refresh: Msg,
+    on_navigate: |str| -> Msg,
+    move on_start_edit_path: Msg,
+    on_path_draft: |move str| -> Msg,
+    move on_commit_path: Msg,
+    move on_cancel_path: Msg,
     move on_new_folder: Msg,
     move on_toggle_split: Msg,
     move on_toggle_theme: Msg,
@@ -180,20 +199,31 @@ pub fn draw_toolbar<Msg>(
     let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
     let ctrl_st = v.style(explorer.ui.tokens.style_control(p))
+    let ctrl_disabled_st = v.style(explorer.ui.tokens.style_control_disabled(p))
     let ctrl_border_st = v.style(explorer.ui.tokens.style_control_bordered(p))
     let ctrl_active_st = v.style(explorer.ui.tokens.style_control_active(p))
     let input_st = v.style(explorer.ui.tokens.style_input_box(p))
+    let input_focus_st = v.style(explorer.ui.tokens.style_input_focused(p))
+    let crumb_st = v.style(explorer.ui.tokens.style_control(p))
     let path_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let path_field_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
     let placeholder_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
     let btn_text_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
 
-    let split_st = if split_view { ctrl_active_st } else { ctrl_border_st }
-    let split_ink = if split_view { p.accent_ink } else { p.text2 }
+    let split_st = if flags.split_view { ctrl_active_st } else { ctrl_border_st }
+    let split_ink = if flags.split_view { p.accent_ink } else { p.text2 }
     let next_theme_label = theme.toggle().label()
     let theme_icon: explorer.ui.icons.Icon = match theme {
         .Dark => .Sun
         .Light => .Moon
     }
+
+    let back_st = if flags.can_back { ctrl_st } else { ctrl_disabled_st }
+    let back_ink = if flags.can_back { p.text2 } else { p.text3 }
+    let fwd_st = if flags.can_forward { ctrl_st } else { ctrl_disabled_st }
+    let fwd_ink = if flags.can_forward { p.text2 } else { p.text3 }
+    let up_st = if flags.can_up { ctrl_st } else { ctrl_disabled_st }
+    let up_ink = if flags.can_up { p.text2 } else { p.text3 }
 
     v.col("toolbar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.TOOLBAR_H), style: chrome_st }) { mut v =>
         v.row(
@@ -206,26 +236,72 @@ pub fn draw_toolbar<Msg>(
             },
         ) { mut v =>
             v.row("nav_btns", ui.Box { w: .Hug, h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H), gap: explorer.ui.tokens.SPACE_1, align: .Center }) { mut v =>
-                draw_icon_button(mut v, "btn_back", .Back, p.text2, ctrl_st, move on_back)
-                draw_icon_button(mut v, "btn_forward", .Forward, p.text2, ctrl_st, move on_forward)
-                draw_icon_button(mut v, "btn_up", .Up, p.text2, ctrl_st, move on_up)
-                draw_icon_button(mut v, "btn_refresh", .Refresh, p.text2, ctrl_st, move on_refresh)
+                draw_icon_button(mut v, "btn_back", .Back, back_ink, back_st, flags.can_back, move on_back)
+                draw_icon_button(mut v, "btn_forward", .Forward, fwd_ink, fwd_st, flags.can_forward, move on_forward)
+                draw_icon_button(mut v, "btn_up", .Up, up_ink, up_st, flags.can_up, move on_up)
+                draw_icon_button(mut v, "btn_refresh", .Refresh, p.text2, ctrl_st, true, move on_refresh)
             }
 
-            v.row(
-                "breadcrumb",
-                ui.Box {
-                    w: .Fill,
-                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
-                    gap: explorer.ui.tokens.SPACE_1,
-                    align: .Center,
-                    style: input_st,
-                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
-                },
-            ) { mut v =>
-                explorer.ui.icons.icon(mut v, "bc_ico", .Folder, p.text3)
-                explorer.ui.icons.icon(mut v, "bc_chev", .ChevronRight, p.text3)
-                v.text_box("bc_path", current_path, .Fill, .Hug, path_st)
+            if flags.editing_path {
+                v.row(
+                    "breadcrumb",
+                    ui.Box {
+                        w: .Fill,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        gap: explorer.ui.tokens.SPACE_1,
+                        align: .Center,
+                        style: input_focus_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                    },
+                ) { mut v =>
+                    explorer.ui.icons.icon(mut v, "bc_ico", .Folder, p.accent_ink)
+                    let spec = ui.FieldSpec {
+                        w: .Fill,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 4.0),
+                        style: path_field_st,
+                    }
+                    v.field("path_input", explorer.core.strings.EDIT_PATH, path_draft, spec, on_path_draft)
+                    v.on_key(.Enter, ui.Mods {}, move on_commit_path)
+                    v.on_key(.Escape, ui.Mods {}, move on_cancel_path)
+                }
+            } else {
+                let crumbs = explorer.core.nav.breadcrumbs(current_path)
+                v.row(
+                    "breadcrumb",
+                    ui.Box {
+                        w: .Fill,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        gap: explorer.ui.tokens.SPACE_1,
+                        align: .Center,
+                        style: input_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                    },
+                ) { mut v =>
+                    explorer.ui.icons.icon(mut v, "bc_ico", .Folder, p.text3)
+                    for i in 0..crumbs.len() {
+                        if i > 0u64 {
+                            v.row("sep_${i}", ui.Box { w: .Hug, h: ui.Sizing.fixed(16.0), align: .Center }) { mut v =>
+                                explorer.ui.icons.icon(mut v, "chev", .ChevronRight, p.text3)
+                            }
+                        }
+                        let crumb = crumbs[i]
+                        v.row(
+                            "crumb_${i}",
+                            ui.Box {
+                                w: .Hug,
+                                h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 6.0),
+                                align: .Center,
+                                style: crumb_st,
+                                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_1, 0.0),
+                            },
+                        ) { mut v =>
+                            v.on_click(on_navigate(crumb.path))
+                            v.text("lbl", crumb.label, path_st)
+                        }
+                    }
+                    v.rect("bc_edit_area", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 4.0) })
+                    v.on_click(move on_start_edit_path)
+                }
             }
 
             v.row(
@@ -243,7 +319,7 @@ pub fn draw_toolbar<Msg>(
                 v.text("flt_hint", explorer.core.strings.FILTER_FOLDER, placeholder_st)
             }
 
-            draw_icon_button(mut v, "btn_new_folder", .FolderPlus, p.text2, ctrl_border_st, move on_new_folder)
+            draw_icon_button(mut v, "btn_new_folder", .FolderPlus, p.text2, ctrl_border_st, true, move on_new_folder)
 
             v.row(
                 "btn_split",

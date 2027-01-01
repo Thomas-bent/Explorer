@@ -1,0 +1,23 @@
+namespace explorer.services
+
+/// Service boundary for drives, known folders, and initial startup directory.
+pub service ShellService {
+    fn list_drives() -> Vec<explorer.core.model.DriveInfo>
+    fn known_folders() -> Vec<explorer.core.model.KnownFolder>
+    fn initial_dir() -> str
+}
+
+/// Live Windows shell layer backed by `explorer.win32`.
+pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
+    fn list_drives() -> Vec<explorer.core.model.DriveInfo> {
+        explorer.win32.list_drives()
+    }
+
+    fn known_folders() -> Vec<explorer.core.model.KnownFolder> {
+        explorer.win32.known_folders()
+    }
+
+    fn initial_dir() -> str {
+        explorer.win32.initial_dir()
+    }
+}

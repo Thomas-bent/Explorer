@@ -1,0 +1,18 @@
+namespace explorer.services
+
+/// Service boundary for directory listing and existence checks.
+pub service FsService {
+    fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError }
+    fn exists(path: str) -> bool
+}
+
+/// Live Windows filesystem layer backed by `explorer.win32`.
+pub layer FsService.Live: FsService needs { explorer.win32.WinFsSys } {
+    fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        explorer.win32.list_dir(path)?
+    }
+
+    fn exists(path: str) -> bool {
+        explorer.win32.exists(path)
+    }
+}

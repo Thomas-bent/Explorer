@@ -1,0 +1,175 @@
+namespace explorer.core.nav_listing_tests
+
+priv fn mk_entry(
+    name: str,
+    kind: explorer.core.model.EntryKind,
+    size_bytes: u64,
+    modified_unix_s: i64,
+) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: explorer.core.nav.join_path("C:\\work", name),
+        kind,
+        size_bytes,
+        modified_unix_s,
+        extension: explorer.core.nav.file_extension_lower(name, kind),
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+test "normalize_path handles slashes, roots, and unc paths" {
+    assert explorer.core.nav.normalize_path("  C:/Users//dev/docs/  ") == "C:\\Users\\dev\\docs"
+    assert explorer.core.nav.normalize_path("C:") == "C:\\"
+    assert explorer.core.nav.normalize_path("C:///") == "C:\\"
+    assert explorer.core.nav.normalize_path("\\\\server//share\\dir\\") == "\\\\server\\share\\dir"
+    assert explorer.core.nav.normalize_path("C:/Users/café/Übung/") == "C:\\Users\\café\\Übung"
+    assert explorer.core.nav.normalize_path("   ") == ""
+}
+
+test "parent_path, folder_name, and drive_root_of" {
+    assert explorer.core.nav.is_drive_root("C:\\")
+    assert !explorer.core.nav.is_drive_root("C:\\Users")
+    assert explorer.core.nav.drive_root_of("d:/data/logs") == .Some("D:\\")
+    assert explorer.core.nav.parent_path("C:\\Users\\dev") == .Some("C:\\Users")
+    assert explorer.core.nav.parent_path("C:\\Users") == .Some("C:\\")
+    assert explorer.core.nav.parent_path("C:\\") == .None
+    assert explorer.core.nav.folder_name("C:\\Users\\dev\\docs\\") == "docs"
+    assert explorer.core.nav.folder_name("C:\\") == "C:\\"
+    assert explorer.core.nav.join_path("C:\\", "Users") == "C:\\Users"
+    assert explorer.core.nav.join_path("C:\\Users", "dev") == "C:\\Users\\dev"
+}
+
+test "breadcrumbs splits Windows path cleanly" {
+    let crumbs = explorer.core.nav.breadcrumbs("C:\\Users\\dev\\Documents")
+    assert crumbs.len() == 4
+    assert crumbs[0].label == "C:"
+    assert crumbs[0].path == "C:\\"
+    assert crumbs[1].label == "Users"
+    assert crumbs[1].path == "C:\\Users"
+    assert crumbs[2].label == "dev"
+    assert crumbs[2].path == "C:\\Users\\dev"
+    assert crumbs[3].label == "Documents"
+    assert crumbs[3].path == "C:\\Users\\dev\\Documents"
+
+    let root_crumbs = explorer.core.nav.breadcrumbs("C:\\")
+    assert root_crumbs.len() == 1
+    assert root_crumbs[0].path == "C:\\"
+}
+
+test "nav history push, back, forward, and truncate" {
+    let h = explorer.core.nav.history_new("C:\\")
+    assert !explorer.core.nav.can_back(h)
+    assert !explorer.core.nav.can_forward(h)
+    assert explorer.core.nav.current(h) == "C:\\"
+
+    explorer.core.nav.push(mut h, "C:\\Users")
+    explorer.core.nav.push(mut h, "C:\\Users")
+    assert h.entries.len() == 2
+
+    explorer.core.nav.push(mut h, "C:\\Users\\dev")
+    assert explorer.core.nav.can_back(h)
+    assert !explorer.core.nav.can_forward(h)
+
+    assert explorer.core.nav.go_back(mut h) == .Some("C:\\Users")
+    assert explorer.core.nav.can_back(h)
+    assert explorer.core.nav.can_forward(h)
+
+    // Pushing from middle truncates forward history.
+    explorer.core.nav.push(mut h, "C:\\Windows")
+    assert !explorer.core.nav.can_forward(h)
+    assert explorer.core.nav.current(h) == "C:\\Windows"
+    assert explorer.core.nav.go_back(mut h) == .Some("C:\\Users")
+    assert explorer.core.nav.go_forward(mut h) == .Some("C:\\Windows")
+    assert explorer.core.nav.go_forward(mut h) == .None
+}
+
+test "sort_entries covers all columns, directions, and folders_first" {
+    let sample: Vec<explorer.core.model.FileEntry> = [
+        mk_entry("zebra.txt", .File, 100, 300),
+        mk_entry("Alpha", .Folder, 0, 200),
+        mk_entry("beta.blood", .File, 500, 100),
+        mk_entry("docs", .Folder, 0, 400),
+        mk_entry("Cargo.toml", .File, 250, 250),
+    ]
+
+    let by_name = sample.clone()
+    explorer.core.listing.sort_entries(mut by_name, explorer.core.model.SortSpec.default())
+    assert by_name[0].name == "Alpha"
+    assert by_name[1].name == "docs"
+    assert by_name[2].name == "beta.blood"
+    assert by_name[3].name == "Cargo.toml"
+    assert by_name[4].name == "zebra.txt"
+
+    let by_size_desc = sample.clone()
+    explorer.core.listing.sort_entries(mut by_size_desc, explorer.core.model.SortSpec {
+        col: .Size,
+        dir: .Desc,
+        folders_first: true,
+    })
+    assert by_size_desc[0].kind == .Folder
+    assert by_size_desc[1].kind == .Folder
+    assert by_size_desc[2].name == "beta.blood"
+    assert by_size_desc[3].name == "Cargo.toml"
+    assert by_size_desc[4].name == "zebra.txt"
+
+    let by_mod_desc = sample.clone()
+    explorer.core.listing.sort_entries(mut by_mod_desc, explorer.core.model.SortSpec {
+        col: .Modified,
+        dir: .Desc,
+        folders_first: false,
+    })
+    assert by_mod_desc[0].name == "docs"
+    assert by_mod_desc[1].name == "zebra.txt"
+    assert by_mod_desc[4].name == "beta.blood"
+
+    let by_type_asc = sample.clone()
+    explorer.core.listing.sort_entries(mut by_type_asc, explorer.core.model.SortSpec {
+        col: .Type,
+        dir: .Asc,
+        folders_first: true,
+    })
+    assert by_type_asc[2].name == "beta.blood"
+    assert by_type_asc[3].name == "Cargo.toml"
+    assert by_type_asc[4].name == "zebra.txt"
+
+    let toggled = explorer.core.model.SortSpec.default().toggled(.Size)
+    assert toggled.col == .Size
+    assert toggled.dir == .Desc
+    let toggled_again = toggled.toggled(.Size)
+    assert toggled_again.dir == .Asc
+}
+
+test "formatting helpers produce deterministic tabular output" {
+    let dir = mk_entry("src", .Folder, 0, 0)
+    assert explorer.core.listing.format_bytes(dir) == "—"
+    assert explorer.core.listing.entry_type_label(dir) == "Folder"
+
+    let file = mk_entry("main.blood", .File, 512, 0)
+    assert explorer.core.listing.format_bytes(file) == "512 B"
+    assert explorer.core.listing.entry_type_label(file) == "BLOOD file"
+
+    let no_ext = mk_entry("Makefile", .File, 2048, 0)
+    assert explorer.core.listing.format_bytes(no_ext) == "2.0 KB"
+    assert explorer.core.listing.entry_type_label(no_ext) == "File"
+
+    assert explorer.core.listing.format_size_bytes(1048576u64) == "1.0 MB"
+    assert explorer.core.listing.format_size_bytes(2147483648u64) == "2.0 GB"
+    assert explorer.core.listing.format_free_gb(240u64 * 1024u64 * 1024u64 * 1024u64) == "240 GB free"
+
+    // 1970-01-01 00:00 UTC
+    assert explorer.core.listing.format_timestamp(0) == "1970-01-01 00:00"
+    // 2024-02-29 12:34 UTC (leap day)
+    assert explorer.core.listing.format_timestamp(1709210040) == "2024-02-29 12:34"
+    // 2025-01-01 00:00 UTC
+    assert explorer.core.listing.format_timestamp(1735689600) == "2025-01-01 00:00"
+
+    let drive = explorer.core.model.DriveInfo {
+        root_path: "C:\\",
+        label: "OS",
+        free_bytes: 250,
+        total_bytes: 1000,
+    }
+    let ratio = explorer.core.listing.drive_used_ratio(drive)
+    assert ratio > 0.74 && ratio < 0.76
+}
