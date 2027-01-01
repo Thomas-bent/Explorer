@@ -1,0 +1,13 @@
+namespace explorer.services
+
+/// Service boundary for native window chrome hit-testing (Unified Titlebar cutouts).
+pub service WindowChromeService {
+    fn set_titlebar_hit_rects(host: u64, height_pt: f32, rects_xywh: [f32]) -> bool
+}
+
+/// Live Windows titlebar chrome layer backed by `explorer.win32.WinChromeSys`.
+pub layer WindowChromeService.Live: WindowChromeService needs { explorer.win32.WinChromeSys } {
+    fn set_titlebar_hit_rects(host: u64, height_pt: f32, rects_xywh: [f32]) -> bool {
+        explorer.win32.set_titlebar_hit_rects(host, height_pt, rects_xywh)
+    }
+}

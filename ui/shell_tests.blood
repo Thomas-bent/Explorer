@@ -17,6 +17,7 @@ priv fn route_input_meta(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
     let done = false
@@ -49,6 +50,7 @@ priv fn click_node_mods(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -67,6 +69,7 @@ priv fn click_node(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     click_node_mods(mut w, mut s, id, ui.Mods {})
 }
@@ -80,6 +83,7 @@ priv fn right_click_node(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -100,6 +104,7 @@ priv fn send_key(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     route_input_meta(
         mut w,
@@ -117,6 +122,7 @@ priv fn dispatch(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
     let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
@@ -130,11 +136,13 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
     let fs_c = backend.fs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
     provide {
         explorer.services.FsService.MemoryShared(move fs_a),
         explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -144,8 +152,8 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
 
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-        // Ctrl+F focuses instant dir filter
-        send_key(mut w, mut s, .Char { ch: 102u32 }, ui.Mods { ctrl: true })
+        // Ctrl+F focuses instant dir filter (VK_CONTROL arrives as `cmd: true` on Windows)
+        send_key(mut w, mut s, .Char { ch: 102u32 }, ui.Mods { cmd: true })
         assert s.search_focused
         assert s.search_mode == .DirFilter
 
@@ -161,7 +169,7 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
 
         // Ctrl+Shift+F switches to RecursiveTree search and finds nested file "listing.blood"
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 102u32 }, ui.Mods { ctrl: true, shift: true })
+        send_key(mut w, mut s, .Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true })
         assert s.search_mode == .RecursiveTree
         dispatch(mut s, .SearchQueryChanged { value: "listing.blood" })
         assert s.search_results.len() == 1u64
@@ -207,11 +215,13 @@ test "shell live watch auto-refreshes pane while preserving selection" {
     let fs_c = backend.fs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
     provide {
         explorer.services.FsService.MemoryShared(move fs_a),
         explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         assert s.watch_active
@@ -243,11 +253,13 @@ test "shell command palette opens via Ctrl+K, filters, navigates, toggles split/
     let fs_c = backend.fs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
     provide {
         explorer.services.FsService.MemoryShared(move fs_a),
         explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -257,8 +269,8 @@ test "shell command palette opens via Ctrl+K, filters, navigates, toggles split/
 
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-        // Ctrl+K opens palette
-        send_key(mut w, mut s, .Char { ch: 107u32 }, ui.Mods { ctrl: true })
+        // Ctrl+K opens palette (VK_CONTROL arrives as `cmd: true` on Windows)
+        send_key(mut w, mut s, .Char { ch: 107u32 }, ui.Mods { cmd: true })
         assert s.palette is .Some(_)
 
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
@@ -294,11 +306,13 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
     let log_check = backend.log_handle()
     defer std.sync.Shared.release_mutex(move log_check)
     let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
     provide {
         explorer.services.FsService.MemoryShared(move fs_a),
         explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
         explorer.services.SearchService.MemoryShared(move fs_c),
         explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -309,18 +323,18 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
         dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-        // Click, Ctrl+Click, Shift+Click, Ctrl+A
+        // Click, Ctrl+Click, Shift+Click, Ctrl+A (VK_CONTROL arrives as `cmd: true` on Windows)
         let list = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list")
         click_node(mut w, mut s, list.child("row").index(4u64))
         assert s.tabs[0u64].pane.selection.is_selected(4u64)
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node_mods(mut w, mut s, list.child("row").index(6u64), ui.Mods { ctrl: true })
+        click_node_mods(mut w, mut s, list.child("row").index(6u64), ui.Mods { cmd: true })
         assert s.tabs[0u64].pane.selection.count() == 2u64
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         click_node_mods(mut w, mut s, list.child("row").index(4u64), ui.Mods { shift: true })
         assert s.tabs[0u64].pane.selection.selected_total_bytes(s.tabs[0u64].pane.entries.view_of()) == 3804u64
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 97u32 }, ui.Mods { ctrl: true })
+        send_key(mut w, mut s, .Char { ch: 97u32 }, ui.Mods { cmd: true })
         assert s.tabs[0u64].pane.selection.count() == 7u64
 
         // Right-click menu open, lint, copy, dismiss
@@ -349,5 +363,92 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
         let short_h = explorer.core.tabs.content_list_height_pt(480.0, 76.0, 28.0, 33.0, 31.0, false)
         let tall_h = explorer.core.tabs.content_list_height_pt(1200.0, 76.0, 28.0, 33.0, 31.0, false)
         assert (explorer.ui.file_list.shown_for_height(vl, tall_h).end - explorer.ui.file_list.shown_for_height(vl, tall_h).first) > (explorer.ui.file_list.shown_for_height(vl, short_h).end - explorer.ui.file_list.shown_for_height(vl, short_h).first)
+    }
+}
+
+test "shell titlebar tabs sync HTCLIENT hit rects, respect caption zone, and lint cleanly with 1, 3, and 8 tabs" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let chrome_check = backend.chrome_handle()
+    defer std.sync.Shared.release_mutex(move chrome_check)
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        s.host_handle = 42u64
+        explorer.ui.shell.sync_titlebar_rects(s)
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // 1 tab layout lint + initial rect check
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Click `+` button to add tab 2
+        let tb = ui.key("win_stack").child("root").child("titlebar").child("titlebar_row")
+        click_node(mut w, mut s, tb.child("add_tab"))
+        assert s.tabs.len() == 2u64
+        assert s.active_tab_ix == 1u64
+
+        // Ctrl+T (cmd: true on Windows) adds tab 3
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { cmd: true })
+        assert s.tabs.len() == 3u64
+        assert s.active_tab_ix == 2u64
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Switch to tab 0 via click
+        click_node(mut w, mut s, tb.child("tabs").child("tab").index(0u64))
+        assert s.active_tab_ix == 0u64
+
+        // Close tab 1 via Ctrl+W after jumping to it (cmd: true)
+        send_key(mut w, mut s, .Char { ch: 50u32 }, ui.Mods { cmd: true })
+        assert s.active_tab_ix == 1u64
+        send_key(mut w, mut s, .Char { ch: 119u32 }, ui.Mods { cmd: true })
+        assert s.tabs.len() == 2u64
+
+        // Expand to 8 tabs and verify lint == 0 and `+` stays clear of the 138 pt caption zone
+        while s.tabs.len() < 8u64 {
+            dispatch(mut s, .AddTab)
+        }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        let add_rect = node_rect(w, tb.child("add_tab"))
+        assert (add_rect.x + add_rect.w) <= (1200.0 - 138.0)
+
+        // Check recorded WindowChromeService calls never overlap Windows caption buttons
+        let ok = std.sync.Shared.with_mutex(chrome_check) { mut log =>
+            if log.calls.is_empty() {
+                false
+            } else {
+                let all_safe = true
+                for c in log.calls {
+                    if c.host != 42u64 || c.height_pt != 36.0 || c.rects_xywh.len() != 4u64 {
+                        all_safe = false
+                    } else {
+                        let right = c.rects_xywh[0u64] + c.rects_xywh[2u64]
+                        if right > (1200.0 - 138.0) {
+                            all_safe = false
+                        }
+                    }
+                }
+                all_safe && log.calls.len() >= 10u64
+            }
+        }
+        assert ok
     }
 }

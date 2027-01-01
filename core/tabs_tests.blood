@@ -63,3 +63,27 @@ test "content list height adapts to single, split, tall, and tiny viewports" {
     // Tiny window clamps to safe minimum 64.0
     assert content_list_height_pt(120.0, 76.0, 28.0, 32.0, 28.0, true) == 64.0
 }
+
+test "titlebar_client_rects covers tabs and add button clamped before caption buttons" {
+    // 1 tab: 1 * (160 + 4) + 28 = 192
+    let r1 = titlebar_client_rects(1, 36.0, 148.0, 160.0, 4.0, 28.0, 1062.0)
+    assert r1.len() == 4
+    assert r1[0] == 148.0
+    assert r1[1] == 0.0
+    assert r1[2] == 192.0
+    assert r1[3] == 36.0
+
+    // 3 tabs: 3 * (160 + 4) + 28 = 520
+    let r3 = titlebar_client_rects(3, 36.0, 148.0, 160.0, 4.0, 28.0, 1062.0)
+    assert r3.len() == 4
+    assert r3[2] == 520.0
+
+    // Narrow window clamps right edge to max_x (never overlaps native min/max/close).
+    let clamped = titlebar_client_rects(6, 36.0, 148.0, 160.0, 4.0, 28.0, 662.0)
+    assert clamped.len() == 4
+    assert clamped[2] == 514.0
+    assert clamped[0] + clamped[2] == 662.0
+
+    // Zero width available returns empty rect list.
+    assert titlebar_client_rects(2, 36.0, 200.0, 160.0, 4.0, 28.0, 180.0).is_empty()
+}

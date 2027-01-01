@@ -220,3 +220,17 @@ test "live win32 watch detects file creation and cleans up handle" {
         assert hits[0].rel_dir == "\\sub"
     }
 }
+
+test "memory chrome service records titlebar hit rect calls" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let c_a = backend.chrome_handle()
+    provide { WindowChromeService.MemoryShared(move c_a) } {
+        let rects = explorer.core.tabs.titlebar_client_rects(2, 36.0, 148.0, 160.0, 4.0, 28.0, 1062.0)
+        assert WindowChromeService.set_titlebar_hit_rects(42u64, 36.0, rects)
+    }
+    let count = std.sync.Shared.with_mutex(backend.chrome) { mut l =>
+        l.calls.len()
+    }
+    assert count == 1
+}

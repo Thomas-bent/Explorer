@@ -1,11 +1,12 @@
 namespace explorer.services
 
-/// Test-only helper bundle owning shared in-memory FS, shell action log, and watch state.
+/// Test-only helper bundle owning shared in-memory FS, shell action log, watch state, and chrome log.
 /// Kept in `*_tests.blood` so it stays out of production builds and lint export checks.
 pub linear struct MemoryBackend {
     pub fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>
     pub log: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>
     pub watch: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>
+    pub chrome: std.sync.Shared<std.sync.Mutex<MemoryChromeLog>>
 }
 
 pub fn MemoryBackend.sample() -> MemoryBackend {
@@ -13,6 +14,7 @@ pub fn MemoryBackend.sample() -> MemoryBackend {
         fs: std.sync.Shared.new_mutex(sample_memory_fs()),
         log: std.sync.Shared.new_mutex(empty_shell_log()),
         watch: std.sync.Shared.new_mutex(empty_watch_state()),
+        chrome: std.sync.Shared.new_mutex(empty_chrome_log()),
     }
 }
 
@@ -28,6 +30,10 @@ pub fn MemoryBackend.watch_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.
     std.sync.Shared.share(b.watch)
 }
 
+pub fn MemoryBackend.chrome_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryChromeLog>> {
+    std.sync.Shared.share(b.chrome)
+}
+
 pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
     std.sync.Shared.with_mutex(b.watch) { mut w =>
         w.dirty.insert(slot, true)
@@ -35,8 +41,9 @@ pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
 }
 
 pub fn MemoryBackend.close(move b: MemoryBackend) {
-    let MemoryBackend { fs, log, watch } = move b
+    let MemoryBackend { fs, log, watch, chrome } = move b
     release_mem_fs(move fs)
     release_mem_log(move log)
     release_mem_watch(move watch)
+    release_mem_chrome(move chrome)
 }

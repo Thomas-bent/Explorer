@@ -1,0 +1,43 @@
+namespace explorer.win32
+
+/// Opaque native Win32 HWND handle returned by `ui`'s Windows shell.
+@derive(Copy)
+@repr(transparent)
+pub struct WinPtr {
+    priv raw: u64
+}
+
+/// Thin FFI binding to `ui`'s native Windows titlebar hit-test API.
+pub extern service WinChromeSys {
+    fn hwnd_for_host(host: u64) -> Option<WinPtr> = "blood_win_hwnd_for_host"
+    fn set_titlebar(
+        hwnd: Option<WinPtr>,
+        height_pt: f32,
+        flags: u32,
+        @ptr client_rects_xywh: Option<[f32]>,
+        rect_count: u32,
+    ) -> u32 = "blood_win_set_titlebar"
+}
+
+/// Registers Unified Titlebar `HTCLIENT` cutout rectangles `[x, y, w, h, ...]`
+/// for the native Windows shell backing `host`. Safe no-op when `host == 0`.
+pub fn set_titlebar_hit_rects(
+    host: u64,
+    height_pt: f32,
+    rects_xywh: [f32],
+) -> bool needs { WinChromeSys } {
+    if host == 0u64 {
+        return false
+    }
+    let hwnd = WinChromeSys.hwnd_for_host(host)
+    if hwnd is .None {
+        return false
+    }
+    let rect_count = (rects_xywh.len() / 4).to_u32()
+    let ptr: Option<[f32]> = if rect_count > 0u32 {
+        .Some(rects_xywh)
+    } else {
+        .None
+    }
+    WinChromeSys.set_titlebar(hwnd, height_pt, 0u32, ptr, rect_count) != 0u32
+}

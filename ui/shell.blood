@@ -60,6 +60,8 @@ pub struct ShellState {
     pub watch_refresh_count: u64 = 0u64
     pub status_message: str = ""
     pub status_is_error: bool = false
+    pub host_handle: u64 = 0u64
+    pub win_width_pt: f32 = explorer.ui.tokens.WINDOW_DEFAULT_W
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
@@ -299,8 +301,36 @@ pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, e
         watch_refresh_count: 0u64,
         status_message: "",
         status_is_error: false,
+        host_handle: 0u64,
+        win_width_pt: explorer.ui.tokens.WINDOW_DEFAULT_W,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
+}
+
+/// Registers Unified Titlebar `HTCLIENT` cutout rects for tabs and the `+` button
+/// so clicking them works instead of dragging the window as `HTCAPTION`.
+pub fn sync_titlebar_rects(s: ShellState) needs { explorer.services.WindowChromeService } {
+    if s.host_handle == 0u64 {
+        return
+    }
+    let tab_count = s.tabs.len()
+    let max_x = s.win_width_pt - s.caption_inset_right
+    let tab_w = explorer.ui.tokens.tab_width_for_viewport(tab_count, s.win_width_pt, s.caption_inset_right)
+    let add_span = explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_2 - explorer.ui.tokens.SPACE_1
+    let rects = explorer.core.tabs.titlebar_client_rects(
+        tab_count,
+        explorer.ui.tokens.TITLEBAR_H,
+        explorer.ui.tokens.TITLEBAR_TAB_START_X,
+        tab_w,
+        explorer.ui.tokens.SPACE_1,
+        add_span,
+        max_x,
+    )
+    let _ = explorer.services.WindowChromeService.set_titlebar_hit_rects(
+        s.host_handle,
+        explorer.ui.tokens.TITLEBAR_H,
+        rects.view_of(),
+    )
 }
 
 priv fn active_tab_index(s: ShellState) -> u64 {
@@ -728,7 +758,12 @@ priv fn execute_palette_action(
     mut s: ShellState,
     move action: explorer.core.search.PaletteAction,
     mut cmds: ui.Cmds<ShellMsg>,
-) needs { explorer.services.FsService, explorer.services.SearchService, explorer.services.WatchService } {
+) needs {
+    explorer.services.FsService,
+    explorer.services.SearchService,
+    explorer.services.WatchService,
+    explorer.services.WindowChromeService,
+} {
     match move action {
         .JumpToPath { path } => navigate_active_pane(mut s, path)
         .ToggleSplitView => {
@@ -763,6 +798,7 @@ priv fn execute_palette_action(
             s.active_pane = .Primary
             reset_search_state(mut s)
             sync_watches(mut s)
+            sync_titlebar_rects(s)
         }
         .NewFolder => create_new_item(mut s, true, mut cmds)
         .Refresh => refresh_visible_panes(mut s)
@@ -885,22 +921,23 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
             if !modal_open(s) {
-                v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .AddTab)
-                v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab { index: ix })
-                v.key(.Tab, ui.Mods { ctrl: true }, .NextTab)
-                v.key(.Tab, ui.Mods { ctrl: true, shift: true }, .PrevTab)
+                // On Windows, physical Ctrl (VK_CONTROL) arrives as `cmd: true` (`UI_MOD_CMD`).
+                v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .AddTab)
+                v.key(.Char { ch: 119u32 }, ui.Mods { cmd: true }, .CloseTab { index: ix })
+                v.key(.Tab, ui.Mods { cmd: true }, .NextTab)
+                v.key(.Tab, ui.Mods { cmd: true, shift: true }, .PrevTab)
                 for digit in 1u64..=9u64 {
-                    v.key(.Char { ch: (48u64 + digit).to_u32() }, ui.Mods { ctrl: true }, .JumpTab { one_based: digit })
+                    v.key(.Char { ch: (48u64 + digit).to_u32() }, ui.Mods { cmd: true }, .JumpTab { one_based: digit })
                 }
-                v.key(.Char { ch: 92u32 }, ui.Mods { ctrl: true }, .ToggleSplitView)
-                v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .ToggleSplitView)
+                v.key(.Char { ch: 92u32 }, ui.Mods { cmd: true }, .ToggleSplitView)
+                v.key(.Char { ch: 115u32 }, ui.Mods { cmd: true, shift: true }, .ToggleSplitView)
                 v.key(.F { n: 6u8 }, ui.Mods {}, .SwitchPane)
-                v.key(.Char { ch: 108u32 }, ui.Mods { ctrl: true }, .StartEditPath)
+                v.key(.Char { ch: 108u32 }, ui.Mods { cmd: true }, .StartEditPath)
                 v.key(.F { n: 4u8 }, ui.Mods {}, .StartEditPath)
                 v.key(.F { n: 5u8 }, ui.Mods {}, .NavRefresh)
-                v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true }, .FocusSearch { tree_mode: false })
-                v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true, shift: true }, .FocusSearch { tree_mode: true })
-                v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenPalette)
+                v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, .FocusSearch { tree_mode: false })
+                v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FocusSearch { tree_mode: true })
+                v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
                 v.key(.Left, ui.Mods { opt: true }, .NavBack)
                 v.key(.Right, ui.Mods { opt: true }, .NavForward)
                 v.key(.Up, ui.Mods { opt: true }, .NavUp)
@@ -914,12 +951,12 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Enter, ui.Mods {}, .OpenSelected)
                 v.key(.Backspace, ui.Mods {}, .NavUp)
                 v.key(.F { n: 2u8 }, ui.Mods {}, .StartRename)
-                v.key(.Char { ch: 97u32 }, ui.Mods { ctrl: true }, .SelectAll)
-                v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopySelected)
-                v.key(.Char { ch: 99u32 }, ui.Mods { ctrl: true, shift: true }, .CopyPath)
-                v.key(.Char { ch: 120u32 }, ui.Mods { ctrl: true }, .CutSelected)
-                v.key(.Char { ch: 118u32 }, ui.Mods { ctrl: true }, .Paste)
-                v.key(.Char { ch: 110u32 }, ui.Mods { ctrl: true, shift: true }, .NewFolder)
+                v.key(.Char { ch: 97u32 }, ui.Mods { cmd: true }, .SelectAll)
+                v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, .CopySelected)
+                v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, .CopyPath)
+                v.key(.Char { ch: 120u32 }, ui.Mods { cmd: true }, .CutSelected)
+                v.key(.Char { ch: 118u32 }, ui.Mods { cmd: true }, .Paste)
+                v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .NewFolder)
                 v.key(.Delete, ui.Mods {}, .RecycleSelected)
                 v.key(.Delete, ui.Mods { shift: true }, .RequestDeletePermanent)
             }
@@ -929,6 +966,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 p,
                 s.tabs.view_of(),
                 ix,
+                vp.w,
                 s.caption_inset_right,
                 |i| ShellMsg.SelectTab { index: i },
                 |i| ShellMsg.CloseTab { index: i },
@@ -1122,6 +1160,7 @@ pub fn on(
     explorer.services.ShellService,
     explorer.services.SearchService,
     explorer.services.WatchService,
+    explorer.services.WindowChromeService,
 } {
     match move msg {
         .ToggleTheme => {
@@ -1143,6 +1182,7 @@ pub fn on(
             s.context_menu = .None
             reset_search_state(mut s)
             sync_watches(mut s)
+            sync_titlebar_rects(s)
         }
         .SelectTab { index } => {
             if index < s.tabs.len() {
@@ -1153,6 +1193,7 @@ pub fn on(
                 s.context_menu = .None
                 reset_search_state(mut s)
                 sync_watches(mut s)
+                sync_titlebar_rects(s)
             }
         }
         .CloseTab { index } => {
@@ -1167,6 +1208,7 @@ pub fn on(
                 s.context_menu = .None
                 reset_search_state(mut s)
                 sync_watches(mut s)
+                sync_titlebar_rects(s)
             }
         }
         .NextTab => {
@@ -1177,6 +1219,7 @@ pub fn on(
             s.context_menu = .None
             reset_search_state(mut s)
             sync_watches(mut s)
+            sync_titlebar_rects(s)
         }
         .PrevTab => {
             s.active_tab_ix = explorer.core.tabs.prev_tab_index(s.active_tab_ix, s.tabs.len())
@@ -1186,6 +1229,7 @@ pub fn on(
             s.context_menu = .None
             reset_search_state(mut s)
             sync_watches(mut s)
+            sync_titlebar_rects(s)
         }
         .JumpTab { one_based } => {
             if explorer.core.tabs.jump_tab_index(one_based, s.tabs.len()) is .Some(target_ix) {
@@ -1196,6 +1240,7 @@ pub fn on(
                 s.context_menu = .None
                 reset_search_state(mut s)
                 sync_watches(mut s)
+                sync_titlebar_rects(s)
             }
         }
         .ToggleSplitView => {
@@ -1301,7 +1346,7 @@ pub fn on(
                     .Primary => {
                         if s.tabs.len() > 0u64 {
                             let ix = active_tab_index(s)
-                            if mods.ctrl {
+                            if mods.cmd {
                                 s.tabs[ix].pane.selection.toggle(index)
                             } else if mods.shift {
                                 s.tabs[ix].pane.selection.range_to(index)
@@ -1311,7 +1356,7 @@ pub fn on(
                         }
                     }
                     .Secondary => {
-                        if mods.ctrl {
+                        if mods.cmd {
                             s.secondary_pane.selection.toggle(index)
                         } else if mods.shift {
                             s.secondary_pane.selection.range_to(index)
