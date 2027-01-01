@@ -492,3 +492,51 @@ test "live win32 zip archive browse, preview read, and zip-slip-safe extract" {
         assert !FsService.exists(explorer.core.nav.join_path(tmp.path(), "tar-escape.txt"))
     }
 }
+
+test "memory dev service reports git status and computes recursive folder sizes" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    provide { DevService.MemoryShared(move fs_a) } {
+        let st = DevService.git_status_for_dir("C:\\Users\\dev\\Documents\\projects\\explorer")
+        assert st.in_repo
+        assert st.branch == "main"
+        assert st.dirty_count == 2
+        assert st.badge_for("main.blood") == .Modified
+        assert st.badge_for("core") == .Added
+        assert st.badge_for("AGENTS.md") == .Clean
+
+        let outside = DevService.git_status_for_dir("C:\\Windows")
+        assert !outside.in_repo
+
+        let arch_st = DevService.git_status_for_dir("C:\\Users\\dev\\Downloads\\bundle.zip::")
+        assert !arch_st.in_repo
+
+        let sz = DevService.folder_size("C:\\Users\\dev\\Documents\\projects\\explorer", 1000u64)
+        // explorer files: 2300 + 1024 + 480 + 128 + core(5120 + 2400 + 6144 + 1900) = 19496
+        assert sz.bytes == 19496u64
+        assert sz.files == 8u64
+        assert !sz.truncated
+
+        let capped = DevService.folder_size("C:\\Users\\dev\\Documents\\projects\\explorer", 2u64)
+        assert capped.truncated
+    }
+}
+
+test "live win32 folder_size sums nested files in isolated temp dir" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, FsService.Live, DevService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-sz-")?
+        defer tmp.close()?
+        let sub = explorer.core.nav.join_path(tmp.path(), "sub")
+        FsService.create_dir(sub)?
+        let f1 = explorer.core.nav.join_path(tmp.path(), "a.txt")
+        let f2 = explorer.core.nav.join_path(sub, "b.txt")
+        explorer.win32.write_file_bytes(f1, std.bytes.of_str("12345").view_of())?
+        explorer.win32.write_file_bytes(f2, std.bytes.of_str("6789012").view_of())?
+
+        let sz = DevService.folder_size(tmp.path(), 1000u64)
+        assert sz.bytes == 12u64
+        assert sz.files == 2u64
+        assert !sz.truncated
+    }
+}

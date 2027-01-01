@@ -1482,3 +1482,161 @@ int32_t explorer_win_write_file_bytes(
     if (!ok && out_err) *out_err = err;
     return ok ? 0 : 1;
 }
+
+// Runs `git -C "<repo_root>" status --porcelain=v1 -uall --no-optional-locks`
+// with CREATE_NO_WINDOW (never flashes a console), bounded stdout capture, and
+// a 1500 ms timeout. Returns 0 on success (exit code 0), 1 on error/timeout.
+int32_t explorer_win_run_git_status(
+    const uint8_t *repo_utf8,
+    size_t repo_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!repo_utf8 || repo_len == 0 || !out_buf || out_cap == 0) {
+        return 1;
+    }
+    wchar_t *wdir = utf8_to_wide_alloc(repo_utf8, repo_len, 2);
+    if (!wdir) {
+        return 1;
+    }
+    size_t wlen = wcslen(wdir);
+    int is_root = (wlen == 3 && wdir[1] == L':' && wdir[2] == L'\\');
+    if (!is_root && wlen > 0 && (wdir[wlen - 1] == L'\\' || wdir[wlen - 1] == L'/')) {
+        wdir[--wlen] = L'\0';
+    }
+
+    // Build mutable command line: git -C "<dir>" status --porcelain=v1 -uall --no-optional-locks
+    const wchar_t *prefix = L"git -C \"";
+    const wchar_t *suffix = L"\" status --porcelain=v1 -uall --no-optional-locks";
+    size_t extra = is_root ? 1u : 0u;
+    size_t cmd_len = wcslen(prefix) + wlen + extra + wcslen(suffix) + 1u;
+    wchar_t *cmd = (wchar_t *)malloc(cmd_len * sizeof(wchar_t));
+    if (!cmd) {
+        free(wdir);
+        return 1;
+    }
+    size_t pos = 0;
+    size_t plen = wcslen(prefix);
+    size_t slen = wcslen(suffix);
+    memcpy(cmd + pos, prefix, plen * sizeof(wchar_t)); pos += plen;
+    memcpy(cmd + pos, wdir, wlen * sizeof(wchar_t)); pos += wlen;
+    if (is_root) { cmd[pos++] = L'\\'; }
+    memcpy(cmd + pos, suffix, slen * sizeof(wchar_t)); pos += slen;
+    cmd[pos] = L'\0';
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = NULL;
+    HANDLE write_pipe = NULL;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        free(cmd);
+        free(wdir);
+        return 1;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe;
+    si.hStdError = (nul_err != INVALID_HANDLE_VALUE) ? nul_err : write_pipe;
+    si.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : NULL;
+
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    BOOL created = CreateProcessW(
+        NULL,
+        cmd,
+        NULL,
+        NULL,
+        TRUE,
+        CREATE_NO_WINDOW,
+        NULL,
+        wdir,
+        &si,
+        &pi
+    );
+
+    CloseHandle(write_pipe);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
+    free(cmd);
+    free(wdir);
+
+    if (!created) {
+        CloseHandle(read_pipe);
+        return 1;
+    }
+
+    ULONGLONG deadline = GetTickCount64() + 1500ULL;
+    size_t total = 0;
+    int timed_out = 0;
+
+    while (1) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            if (total < out_cap) {
+                DWORD want = (DWORD)((out_cap - total < (size_t)avail) ? (out_cap - total) : (size_t)avail);
+                DWORD got = 0;
+                if (ReadFile(read_pipe, out_buf + total, want, &got, NULL) && got > 0) {
+                    total += (size_t)got;
+                }
+            } else {
+                // Drain overflow so child doesn't block on a full pipe.
+                uint8_t sink[1024];
+                DWORD got = 0;
+                if (!ReadFile(read_pipe, sink, sizeof(sink), &got, NULL) || got == 0) {
+                    break;
+                }
+            }
+            continue;
+        }
+        DWORD wait_rc = WaitForSingleObject(pi.hProcess, 10);
+        if (wait_rc == WAIT_OBJECT_0) {
+            // Drain any remaining bytes flushed right as process exited.
+            while (total < out_cap) {
+                DWORD avail2 = 0;
+                if (!PeekNamedPipe(read_pipe, NULL, 0, NULL, &avail2, NULL) || avail2 == 0) {
+                    break;
+                }
+                DWORD want = (DWORD)((out_cap - total < (size_t)avail2) ? (out_cap - total) : (size_t)avail2);
+                DWORD got = 0;
+                if (!ReadFile(read_pipe, out_buf + total, want, &got, NULL) || got == 0) {
+                    break;
+                }
+                total += (size_t)got;
+            }
+            break;
+        }
+        if (GetTickCount64() >= deadline) {
+            timed_out = 1;
+            TerminateProcess(pi.hProcess, 1u);
+            WaitForSingleObject(pi.hProcess, 200);
+            break;
+        }
+    }
+
+    DWORD exit_code = 1;
+    if (!timed_out) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    }
+    CloseHandle(read_pipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    if (timed_out || exit_code != 0) {
+        return 1;
+    }
+    if (out_len) *out_len = (uint64_t)total;
+    return 0;
+}

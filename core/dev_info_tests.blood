@@ -1,0 +1,61 @@
+namespace explorer.core.dev_info
+
+test "git badge codes and priorities order cleanly" {
+    assert GitBadge.Clean.code() == ""
+    assert GitBadge.Untracked.code() == "?"
+    assert GitBadge.Added.code() == "A"
+    assert GitBadge.Renamed.code() == "R"
+    assert GitBadge.Modified.code() == "M"
+    assert GitBadge.Deleted.code() == "D"
+    assert GitBadge.Conflicted.code() == "!"
+
+    assert GitBadge.Clean.priority() < GitBadge.Untracked.priority()
+    assert GitBadge.Untracked.priority() < GitBadge.Added.priority()
+    assert GitBadge.Added.priority() < GitBadge.Renamed.priority()
+    assert GitBadge.Renamed.priority() < GitBadge.Modified.priority()
+    assert GitBadge.Modified.priority() < GitBadge.Deleted.priority()
+    assert GitBadge.Deleted.priority() < GitBadge.Conflicted.priority()
+}
+
+test "parse_git_head_branch handles refs, detached SHAs, and empty HEAD" {
+    assert parse_git_head_branch("ref: refs/heads/feat/foo\n") == "feat/foo"
+    assert parse_git_head_branch("ref: refs/heads/main\r\n") == "main"
+    assert parse_git_head_branch("0123456789abcdef0123456789abcdef01234567\n") == "0123456"
+    assert parse_git_head_branch("   ") == "HEAD"
+}
+
+test "parse_git_porcelain_for_dir aggregates subfolders and handles renames and quotes" {
+    let out = " M src/main.blood\nA  src/new/file.blood\nUU src/new/conflict.blood\nR  old.txt -> \"renamed file.txt\"\n?? scratch.tmp\nD  gone.txt\n"
+    let (root_badges, root_dirty) = parse_git_porcelain_for_dir(out, "C:\\repo", "C:\\repo")
+    assert root_dirty == 6
+    let root_st = GitDirStatus {
+        in_repo: true,
+        repo_root: "C:\\repo",
+        branch: "main",
+        badges: root_badges,
+        dirty_count: root_dirty,
+    }
+    // Nested subfolder src aggregates highest priority: Conflicted > Modified > Added.
+    assert root_st.badge_for("SRC") == .Conflicted
+    assert root_st.badge_for("renamed file.txt") == .Renamed
+    assert root_st.badge_for("scratch.tmp") == .Untracked
+    assert root_st.badge_for("gone.txt") == .Deleted
+    assert root_st.badge_for("clean.txt") == .Clean
+
+    let (src_badges, _) = parse_git_porcelain_for_dir(out, "C:\\repo", "C:\\repo\\src")
+    let src_st = GitDirStatus {
+        in_repo: true,
+        repo_root: "C:\\repo",
+        branch: "main",
+        badges: src_badges,
+        dirty_count: 6,
+    }
+    assert src_st.badge_for("main.blood") == .Modified
+    assert src_st.badge_for("new") == .Conflicted
+    assert src_st.badge_for("scratch.tmp") == .Clean
+}
+
+test "format_folder_size prefixes > when truncated" {
+    assert format_folder_size(FolderSizeResult { bytes: 2048, files: 2, truncated: false }) == "2.0 KB"
+    assert format_folder_size(FolderSizeResult { bytes: 1048576, files: 500, truncated: true }) == ">1.0 MB"
+}

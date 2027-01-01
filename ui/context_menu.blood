@@ -37,6 +37,7 @@ pub struct MenuCallbacks<Msg> {
     pub on_open_terminal: Msg
     pub on_reveal: Msg
     pub on_properties: Msg
+    pub on_calc_folder_sizes: Msg
     pub on_new_folder: Msg
     pub on_new_file: Msg
     pub on_recycle: Msg
@@ -119,10 +120,10 @@ pub fn draw_context_menu<Msg>(
 
     let is_row = menu.target is .Row { .. }
     let est_h: f32 = if is_row {
-        let base_h: f32 = if menu.pin_visible { 500.0 } else { 468.0 }
+        let base_h: f32 = if menu.pin_visible { 532.0 } else { 500.0 }
         if menu.archive_visible { base_h + 104.0 } else { base_h }
     } else {
-        let base_h: f32 = if menu.pin_visible { 260.0 } else { 228.0 }
+        let base_h: f32 = if menu.pin_visible { 292.0 } else { 260.0 }
         if menu.in_archive { base_h + 72.0 } else { base_h }
     }
     let max_x = vp.w - explorer.ui.tokens.CONTEXT_MENU_W - explorer.ui.tokens.SPACE_2
@@ -187,6 +188,7 @@ pub fn draw_context_menu<Msg>(
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_props", label: explorer.core.strings.SHOW_PROPERTIES, shortcut: "Alt+Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_properties)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_calc_sizes", label: explorer.core.strings.CALC_FOLDER_SIZES, shortcut: "Ctrl+Shift+U", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_calc_folder_sizes)
                 draw_menu_divider(mut v, "div_3", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_recycle", label: explorer.core.strings.MOVE_TO_RECYCLE_BIN, shortcut: "Del", enabled: rw, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_recycle)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: rw, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
@@ -208,6 +210,7 @@ pub fn draw_context_menu<Msg>(
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_terminal", label: explorer.core.strings.OPEN_IN_TERMINAL, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_terminal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_reveal", label: explorer.core.strings.REVEAL_IN_EXPLORER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_reveal)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_props", label: explorer.core.strings.SHOW_PROPERTIES, shortcut: "Alt+Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_properties)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_calc_sizes", label: explorer.core.strings.CALC_FOLDER_SIZES, shortcut: "Ctrl+Shift+U", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_calc_folder_sizes)
             }
         }
     }

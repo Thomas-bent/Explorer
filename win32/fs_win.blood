@@ -47,6 +47,7 @@ pub extern service WinFsSys {
     fn reveal_in_explorer_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_reveal_in_explorer"
     fn read_file_head_raw(path: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_read_file_head"
     fn write_file_bytes_raw(path: [u8], data: [u8], mut out_err: u32) -> i32 = "explorer_win_write_file_bytes"
+    fn run_git_status_raw(repo: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_run_git_status"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

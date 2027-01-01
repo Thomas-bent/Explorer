@@ -145,3 +145,9 @@ pub const EXTRACT_TO_FOLDER: str = "Extract to folder"
 pub const EXTRACTED_STATUS: str = "Extracted"
 pub const ARCHIVE_READ_ONLY: str = "Archives are read-only"
 pub const ARCHIVE_BAD: str = "Unable to read archive"
+
+// Git status badges and folder size calculation
+pub const CALC_FOLDER_SIZES: str = "Calculate folder sizes"
+pub const FOLDER_SIZES_DONE: str = "Folder sizes calculated"
+pub const GIT_PREFIX: str = "git:"
+pub const GIT_CHANGED: str = "changed"

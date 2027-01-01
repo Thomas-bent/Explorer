@@ -1208,3 +1208,94 @@ pub layer ArchiveService.MemoryShared(
         std.sync.Shared.with_mutex(fs) { mut d => mem_extract_archive_into(mut d, dest_dir) }
     }
 }
+
+priv fn mem_git_status(dir_path: str) -> explorer.core.dev_info.GitDirStatus {
+    if explorer.core.archive.is_archive_path(dir_path) {
+        return explorer.core.dev_info.GitDirStatus.none()
+    }
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    let repo_root = "C:\\Users\\dev\\Documents\\projects\\explorer"
+    if !path_has_prefix_dir(norm, repo_root) {
+        return explorer.core.dev_info.GitDirStatus.none()
+    }
+    let sample_porcelain = " M main.blood\nA  core/listing.blood\n"
+    let (badges, dirty_count) = explorer.core.dev_info.parse_git_porcelain_for_dir(
+        sample_porcelain,
+        repo_root,
+        norm,
+    )
+    explorer.core.dev_info.GitDirStatus {
+        in_repo: true,
+        repo_root,
+        branch: "main",
+        badges,
+        dirty_count,
+    }
+}
+
+priv fn mem_folder_size(
+    data: MemoryFsData,
+    dir_path: str,
+    max_entries: u64,
+) -> explorer.core.dev_info.FolderSizeResult {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return explorer.core.dev_info.FolderSizeResult { bytes: 0, files: 0, truncated: false }
+    }
+    let limit = if max_entries == 0 { 25000u64 } else { max_entries }
+    let queue: Vec<str> = [norm]
+    let q_idx: u64 = 0
+    let seen: u64 = 0
+    let bytes: u64 = 0
+    let files: u64 = 0
+
+    while q_idx < queue.len() {
+        let cur = queue[q_idx].clone()
+        q_idx += 1
+        let listed = try mem_list_dir(data, cur)
+        let .Ok(entries) = listed else {
+            continue
+        }
+        for e in entries {
+            seen += 1
+            if seen > limit {
+                return explorer.core.dev_info.FolderSizeResult { bytes, files, truncated: true }
+            }
+            if e.kind == .Folder {
+                queue.push(e.full_path.clone())
+            } else {
+                files += 1
+                bytes += e.size_bytes
+            }
+        }
+    }
+    explorer.core.dev_info.FolderSizeResult { bytes, files, truncated: false }
+}
+
+/// Default deterministic in-memory `DevService`.
+pub layer DevService.Memory: DevService {
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
+
+    fn git_status_for_dir(dir_path: str) -> explorer.core.dev_info.GitDirStatus {
+        mem_git_status(dir_path)
+    }
+
+    fn folder_size(dir_path: str, max_entries: u64) -> explorer.core.dev_info.FolderSizeResult {
+        state.with { mut d => mem_folder_size(d, dir_path, max_entries) }
+    }
+}
+
+/// Shared stateful in-memory `DevService` synced with `MemoryBackend`.
+pub layer DevService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+): DevService {
+    defer release_mem_fs(move fs)
+
+    fn git_status_for_dir(dir_path: str) -> explorer.core.dev_info.GitDirStatus {
+        mem_git_status(dir_path)
+    }
+
+    fn folder_size(dir_path: str, max_entries: u64) -> explorer.core.dev_info.FolderSizeResult {
+        std.sync.Shared.with_mutex(fs) { mut d => mem_folder_size(d, dir_path, max_entries) }
+    }
+}

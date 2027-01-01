@@ -8,6 +8,8 @@ pub struct PaneState {
     pub entries: Vec<explorer.core.model.FileEntry>
     pub sort: explorer.core.model.SortSpec
     pub selection: explorer.core.selection.SelectionState
+    pub git_status: explorer.core.dev_info.GitDirStatus
+    pub folder_sizes: Map<str, explorer.core.dev_info.FolderSizeResult>
     pub error: Option<explorer.core.model.FsError>
     pub vlist: ui.VList
 }
@@ -165,6 +167,7 @@ pub enum ShellMsg {
     ShowPropertiesFocused
     ColResizeEvent { kind: u8, col: u8, x: f32 }
     ResetColumns
+    CalcFolderSizes
     DismissMenu
     FocusSearch { tree_mode: bool }
     SearchQueryChanged { value: str }
@@ -242,8 +245,15 @@ priv fn path_exists_for_restore(path: str) -> bool needs { explorer.services.FsS
 priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let norm = explorer.core.nav.normalize_path(path)
+    pane.folder_sizes = Map.new()
+    pane.git_status = if explorer.core.archive.is_archive_path(norm) {
+        explorer.core.dev_info.GitDirStatus.none()
+    } else {
+        explorer.services.DevService.git_status_for_dir(norm)
+    }
     match try list_path_entries(norm, show_hidden) {
         .Ok(list) => {
             explorer.core.listing.sort_entries(mut list, pane.sort)
@@ -266,16 +276,34 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) ne
     }
 }
 
+priv fn compute_folder_sizes_for_pane(mut pane: PaneState) needs { explorer.services.DevService } {
+    let next: Map<str, explorer.core.dev_info.FolderSizeResult> = Map.new()
+    for e in pane.entries {
+        if e.kind == .Folder && !explorer.core.archive.is_archive_path(e.full_path) {
+            let res = explorer.services.DevService.folder_size(e.full_path, 25000u64)
+            next.insert(explorer.ui.file_list.lower_key(e.full_path), res)
+        }
+    }
+    pane.folder_sizes = move next
+}
+
 /// Reloads a pane while preserving selected entry path and `ui.VList` scroll offset.
 priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let cur = explorer.core.nav.current(pane.history)
+    let had_sizes = !pane.folder_sizes.is_empty()
     let prev_anchor = pane.vlist.anchor
     let prev_path: Option<str> = match focused_or_first(pane.selection) {
         .Some(i) => if i < pane.entries.len() { .Some(pane.entries[i].full_path.clone()) } else { .None }
         .None => .None
+    }
+    pane.git_status = if explorer.core.archive.is_archive_path(cur) {
+        explorer.core.dev_info.GitDirStatus.none()
+    } else {
+        explorer.services.DevService.git_status_for_dir(cur)
     }
     match try list_path_entries(cur, show_hidden) {
         .Ok(list) => {
@@ -293,6 +321,9 @@ priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs
             pane.vlist = move next_vlist
             pane.entries = move list
             pane.error = .None
+            if had_sizes && !explorer.core.archive.is_archive_path(cur) {
+                compute_folder_sizes_for_pane(mut pane)
+            }
             if prev_path is .Some(target) {
                 if find_entry_index(pane.entries.view_of(), target) is .Some(ni) {
                     pane.selection = explorer.core.selection.SelectionState.single(ni)
@@ -334,6 +365,7 @@ priv fn existing_entry_names(entries: [explorer.core.model.FileEntry]) -> Vec<st
 priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden: bool) -> PaneState needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let norm = explorer.core.nav.normalize_path(path)
     let pane = PaneState {
@@ -341,6 +373,8 @@ priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden:
         entries: [],
         sort,
         selection: explorer.core.selection.SelectionState.empty(),
+        git_status: explorer.core.dev_info.GitDirStatus.none(),
+        folder_sizes: Map.new(),
         error: .None,
         vlist: explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT),
     }
@@ -397,6 +431,7 @@ pub fn ShellState.initial() -> ShellState needs {
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
@@ -688,6 +723,7 @@ priv fn selection_summary(pane: PaneState, entries: [explorer.core.model.FileEnt
 priv fn navigate_pane(mut pane: PaneState, raw_path: str, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     explorer.core.nav.push(mut pane.history, norm)
@@ -699,6 +735,7 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
     explorer.services.WatchService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     if s.split_view && s.active_pane == .Secondary {
@@ -716,6 +753,7 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
 priv fn refresh_visible_panes(mut s: ShellState) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
@@ -795,6 +833,7 @@ priv fn open_row_in_pane(
     explorer.services.WatchService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
         .Primary => {
@@ -891,6 +930,7 @@ priv fn begin_rename_on_active(mut s: ShellState, mut cmds: ui.Cmds<ShellMsg>) {
 priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<ShellMsg>) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let dir = active_path_of(s)
     if explorer.core.archive.is_archive_path(dir) {
@@ -957,6 +997,7 @@ priv fn paste_into_active(mut s: ShellState) needs {
     explorer.services.FsService,
     explorer.services.ShellService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let dest_dir = active_path_of(s)
     if explorer.core.archive.is_archive_path(dest_dir) {
@@ -1177,6 +1218,7 @@ priv fn execute_drop(
 ) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     if explorer.core.archive.is_archive_path(target_dir) {
         set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
@@ -1479,6 +1521,7 @@ priv fn run_extract(
 ) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     let dest_dir = if to_subfolder {
         explorer.core.archive.default_extract_folder(arch_file)
@@ -1525,6 +1568,7 @@ priv fn execute_palette_action(
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     match move action {
         .ToggleHidden => {
@@ -1565,6 +1609,20 @@ priv fn execute_palette_action(
             s.col_widths = explorer.core.config.ColumnWidths.default()
             s.col_resize = .None
             persist_config(s)
+        }
+        .CalcFolderSizes => {
+            s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+            } else {
+                if s.split_view && s.active_pane == .Secondary {
+                    compute_folder_sizes_for_pane(mut s.secondary_pane)
+                } else if s.tabs.len() > 0u64 {
+                    let ix = active_tab_index(s)
+                    compute_folder_sizes_for_pane(mut s.tabs[ix].pane)
+                }
+                set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
+            }
         }
         .ExtractHere => {
             if archive_file_for_extract(s) is .Some(af) {
@@ -1810,6 +1868,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Char { ch: 120u32 }, ui.Mods { cmd: true }, .CutSelected)
                 v.key(.Char { ch: 118u32 }, ui.Mods { cmd: true }, .Paste)
                 v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .NewFolder)
+                v.key(.Char { ch: 117u32 }, ui.Mods { cmd: true, shift: true }, .CalcFolderSizes)
                 v.key(.Delete, ui.Mods {}, .RecycleSelected)
                 v.key(.Delete, ui.Mods { shift: true }, .RequestDeletePermanent)
             }
@@ -1904,6 +1963,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             },
                             s.tabs[ix].pane.selection,
                             s.clipboard,
+                            s.tabs[ix].pane.git_status,
+                            s.tabs[ix].pane.folder_sizes,
                             primary_err,
                             if side == .Primary && search_active(s) { s.search_vlist } else { s.tabs[ix].pane.vlist },
                             p,
@@ -1948,6 +2009,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             },
                             s.secondary_pane.selection,
                             s.clipboard,
+                            s.secondary_pane.git_status,
+                            s.secondary_pane.folder_sizes,
                             secondary_err,
                             if side == .Secondary && search_active(s) { s.search_vlist } else { s.secondary_pane.vlist },
                             p,
@@ -1977,6 +2040,29 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 }
             }
 
+            let git_text: str = {
+                let gs_in = if s.split_view && s.active_pane == .Secondary {
+                    s.secondary_pane.git_status.in_repo
+                } else if s.tabs.len() > 0u64 {
+                    s.tabs[ix].pane.git_status.in_repo
+                } else {
+                    false
+                }
+                if !gs_in {
+                    ""
+                } else if s.split_view && s.active_pane == .Secondary {
+                    if s.secondary_pane.git_status.dirty_count > 0u64 {
+                        "${explorer.core.strings.GIT_PREFIX}${s.secondary_pane.git_status.branch} · ${s.secondary_pane.git_status.dirty_count} ${explorer.core.strings.GIT_CHANGED}"
+                    } else {
+                        "${explorer.core.strings.GIT_PREFIX}${s.secondary_pane.git_status.branch}"
+                    }
+                } else if s.tabs[ix].pane.git_status.dirty_count > 0u64 {
+                    "${explorer.core.strings.GIT_PREFIX}${s.tabs[ix].pane.git_status.branch} · ${s.tabs[ix].pane.git_status.dirty_count} ${explorer.core.strings.GIT_CHANGED}"
+                } else {
+                    "${explorer.core.strings.GIT_PREFIX}${s.tabs[ix].pane.git_status.branch}"
+                }
+            }
+
             explorer.ui.status_bar.draw_status_bar(
                 mut v,
                 p,
@@ -1985,6 +2071,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 sel_summary,
                 status_fb,
                 s.status_is_error,
+                git_text,
                 free_text,
             )
         }
@@ -2009,6 +2096,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     on_open_terminal: .OpenInTerminalMenu,
                     on_reveal: .RevealInExplorerMenu,
                     on_properties: .ShowPropertiesMenu,
+                    on_calc_folder_sizes: .CalcFolderSizes,
                     on_new_folder: .NewFolder,
                     on_new_file: .NewFile,
                     on_recycle: .RecycleSelected,
@@ -2058,6 +2146,7 @@ pub fn on(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
+    explorer.services.DevService,
 } {
     match move msg {
         .ToggleTheme => {
@@ -2899,6 +2988,20 @@ pub fn on(
             s.col_widths = explorer.core.config.ColumnWidths.default()
             s.col_resize = .None
             persist_config(s)
+        }
+        .CalcFolderSizes => {
+            s.context_menu = .None
+            if explorer.core.archive.is_archive_path(active_path_of(s)) {
+                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+            } else {
+                if s.split_view && s.active_pane == .Secondary {
+                    compute_folder_sizes_for_pane(mut s.secondary_pane)
+                } else if s.tabs.len() > 0u64 {
+                    let ix = active_tab_index(s)
+                    compute_folder_sizes_for_pane(mut s.tabs[ix].pane)
+                }
+                set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
+            }
         }
         .FocusSearch { tree_mode } => {
             s.search_mode = if tree_mode { .RecursiveTree } else { .DirFilter }
