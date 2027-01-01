@@ -1,0 +1,114 @@
+namespace explorer.core.selection
+
+priv fn mk_entry(name: str, kind: explorer.core.model.EntryKind, size_bytes: u64) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: "C:\\work\\$name",
+        kind,
+        size_bytes,
+        modified_unix_s: 1735689600,
+        extension: explorer.core.nav.file_extension_lower(name, kind),
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+test "selection state supports single, toggle, range, select_all, clear, and clamp" {
+    let s = SelectionState.empty()
+    assert s.count() == 0
+    assert s.first_selected() == .None
+
+    let s = SelectionState.single(1)
+    assert s.is_selected(1)
+    assert !s.is_selected(0)
+    assert s.count() == 1
+
+    // Ctrl+Click adds 3 keeping sorted order, then toggles 1 off.
+    s.toggle(3)
+    assert s.indices == [1, 3]
+    s.toggle(1)
+    assert s.indices == [3]
+
+    // Shift+Click selects inclusive range [1, 3] from anchor (1) to 3.
+    s.range_to(3)
+    assert s.indices == [1, 2, 3]
+    assert s.focused == .Some(3)
+
+    // Select all covers 0..5.
+    s.select_all(5)
+    assert s.count() == 5
+    assert s.is_selected(0)
+    assert s.is_selected(4)
+
+    // Clamp drops out-of-range indices.
+    s.clamp_to(3)
+    assert s.indices == [0, 1, 2]
+    assert s.focused == .Some(2)
+
+    // Totals and paths skip folder sizes.
+    let entries = [
+        mk_entry("docs", .Folder, 9999),
+        mk_entry("a.txt", .File, 120),
+        mk_entry("b.txt", .File, 380),
+    ]
+    assert s.selected_total_bytes(entries) == 500
+    let paths = s.selected_paths(entries)
+    assert paths.len() == 3
+    assert paths[0] == "C:\\work\\docs"
+    assert paths[2] == "C:\\work\\b.txt"
+
+    s.clear()
+    assert s.count() == 0
+    assert s.focused == .None
+}
+
+test "file clipboard tracks cut paths case-insensitively" {
+    let empty = FileClipboard.empty()
+    assert empty.is_empty()
+    assert !empty.contains_cut_path("C:\\a.txt")
+
+    let copied = FileClipboard.set(.Copy, ["C:\\a.txt"])
+    assert !copied.is_empty()
+    assert !copied.contains_cut_path("C:\\a.txt")
+
+    let cut = FileClipboard.set(.Cut, ["C:/work/Foo.txt"])
+    assert cut.contains_cut_path("C:\\WORK\\foo.txt")
+    assert !cut.contains_cut_path("C:\\work\\bar.txt")
+}
+
+test "validate_entry_name rejects illegal Windows names" {
+    assert validate_entry_name("notes.md")
+    assert validate_entry_name(".gitignore")
+    assert validate_entry_name("New folder (2)")
+    assert validate_entry_name("café.txt")
+
+    assert !validate_entry_name("")
+    assert !validate_entry_name(".")
+    assert !validate_entry_name("..")
+    assert !validate_entry_name("bad<name")
+    assert !validate_entry_name("bad>name")
+    assert !validate_entry_name("bad:name")
+    assert !validate_entry_name("bad\"name")
+    assert !validate_entry_name("bad/name")
+    assert !validate_entry_name("bad\\name")
+    assert !validate_entry_name("bad|name")
+    assert !validate_entry_name("bad?name")
+    assert !validate_entry_name("bad*name")
+    assert !validate_entry_name("trailing.")
+    assert !validate_entry_name("trailing ")
+}
+
+test "conflict-safe copy and new naming helpers" {
+    let existing = ["foo.txt", "foo - Copy.txt", "New folder", "New file.txt"]
+    assert next_copy_name("bar.txt", existing) == "bar.txt"
+    assert next_copy_name("foo.txt", existing) == "foo - Copy (2).txt"
+    assert next_copy_name("FOO.TXT", existing) == "FOO - Copy (2).TXT"
+
+    let no_copy = ["foo.txt"]
+    assert next_copy_name("foo.txt", no_copy) == "foo - Copy.txt"
+    assert next_copy_name(".gitignore", [".gitignore"]) == ".gitignore - Copy"
+
+    assert next_new_name("New folder", "", existing) == "New folder (2)"
+    assert next_new_name("New file", "txt", existing) == "New file (2).txt"
+    assert next_new_name("Other", ".md", existing) == "Other.md"
+}

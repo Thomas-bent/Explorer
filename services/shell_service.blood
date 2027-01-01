@@ -1,10 +1,13 @@
 namespace explorer.services
 
-/// Service boundary for drives, known folders, and initial startup directory.
+/// Service boundary for drives, known folders, startup path, and shell actions.
 pub service ShellService {
     fn list_drives() -> Vec<explorer.core.model.DriveInfo>
     fn known_folders() -> Vec<explorer.core.model.KnownFolder>
     fn initial_dir() -> str
+    fn open_default(path: str) fails { explorer.core.model.FsError }
+    fn recycle_entries(paths: [str]) fails { explorer.core.model.FsError }
+    fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError }
 }
 
 /// Live Windows shell layer backed by `explorer.win32`.
@@ -19,5 +22,17 @@ pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
 
     fn initial_dir() -> str {
         explorer.win32.initial_dir()
+    }
+
+    fn open_default(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.open_default(path)?
+    }
+
+    fn recycle_entries(paths: [str]) fails { explorer.core.model.FsError } {
+        explorer.win32.recycle_entries(paths)?
+    }
+
+    fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError } {
+        explorer.win32.copy_text_to_clipboard(text)?
     }
 }

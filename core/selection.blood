@@ -1,0 +1,328 @@
+namespace explorer.core.selection
+
+/// Tracks multi-row selection, shift-range anchor, and keyboard focus index.
+/// `indices` is kept sorted ascending and deduplicated.
+@derive(Eq, Show)
+pub struct SelectionState {
+    pub indices: Vec<u64>
+    pub anchor: Option<u64>
+    pub focused: Option<u64>
+}
+
+pub fn SelectionState.empty() -> SelectionState {
+    SelectionState {
+        indices: [],
+        anchor: .None,
+        focused: .None,
+    }
+}
+
+pub fn SelectionState.single(idx: u64) -> SelectionState {
+    SelectionState {
+        indices: [idx],
+        anchor: .Some(idx),
+        focused: .Some(idx),
+    }
+}
+
+pub fn SelectionState.is_selected(s: SelectionState, idx: u64) -> bool {
+    for item in s.indices {
+        if item == idx {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SelectionState.count(s: SelectionState) -> u64 {
+    s.indices.len()
+}
+
+pub fn SelectionState.first_selected(s: SelectionState) -> Option<u64> {
+    if s.indices.is_empty() {
+        .None
+    } else {
+        .Some(s.indices[0])
+    }
+}
+
+/// Inserts `idx` keeping `s.indices` sorted and deduplicated.
+priv fn insert_sorted(mut indices: Vec<u64>, idx: u64) {
+    let out: Vec<u64> = Vec.with_capacity(indices.len() + 1)
+    let inserted = false
+    for existing in indices {
+        if existing == idx {
+            return
+        }
+        if !inserted && idx < existing {
+            out.push(idx)
+            inserted = true
+        }
+        out.push(existing)
+    }
+    if !inserted {
+        out.push(idx)
+    }
+    indices = out
+}
+
+/// Toggles selection membership for `idx` (`Ctrl+Click`).
+pub fn SelectionState.toggle(mut s: SelectionState, idx: u64) {
+    let found = false
+    let next: Vec<u64> = Vec.with_capacity(s.indices.len())
+    for existing in s.indices {
+        if existing == idx {
+            found = true
+        } else {
+            next.push(existing)
+        }
+    }
+    if found {
+        s.indices = next
+    } else {
+        insert_sorted(mut s.indices, idx)
+    }
+    s.anchor = .Some(idx)
+    s.focused = .Some(idx)
+}
+
+/// Replaces selection with the inclusive range between `anchor` and `idx` (`Shift+Click`).
+pub fn SelectionState.range_to(mut s: SelectionState, idx: u64) {
+    let anchor = s.anchor ?? idx
+    let lo = if anchor <= idx { anchor } else { idx }
+    let hi = if anchor <= idx { idx } else { anchor }
+    let out: Vec<u64> = Vec.with_capacity(hi - lo + 1)
+    let i = lo
+    while i <= hi {
+        out.push(i)
+        i += 1
+    }
+    s.indices = out
+    s.anchor = .Some(anchor)
+    s.focused = .Some(idx)
+}
+
+/// Selects every row in `0..count` (`Ctrl+A`).
+pub fn SelectionState.select_all(mut s: SelectionState, count: u64) {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(i)
+    }
+    s.indices = out
+    if count == 0 {
+        s.anchor = .None
+        s.focused = .None
+    } else {
+        if s.focused is .Some(f) && f < count {
+            s.focused = .Some(f)
+        } else {
+            s.focused = .Some(0)
+        }
+        if s.anchor is .Some(a) && a < count {
+            s.anchor = .Some(a)
+        } else {
+            s.anchor = .Some(0)
+        }
+    }
+}
+
+/// Clears all selected indices, anchor, and focus.
+pub fn SelectionState.clear(mut s: SelectionState) {
+    s.indices.clear()
+    s.anchor = .None
+    s.focused = .None
+}
+
+/// Drops out-of-bounds indices after reload/filter/delete operations.
+pub fn SelectionState.clamp_to(mut s: SelectionState, count: u64) {
+    if count == 0 {
+        s.clear()
+        return
+    }
+    let out: Vec<u64> = Vec.with_capacity(s.indices.len())
+    for idx in s.indices {
+        if idx < count {
+            out.push(idx)
+        }
+    }
+    s.indices = out
+    if s.anchor is .Some(a) && a >= count {
+        s.anchor = .Some(count - 1)
+    }
+    if s.focused is .Some(f) && f >= count {
+        s.focused = .Some(count - 1)
+    }
+}
+
+/// Sums `size_bytes` for all selected regular files (folders contribute `0`).
+pub fn SelectionState.selected_total_bytes(
+    s: SelectionState,
+    entries: [explorer.core.model.FileEntry],
+) -> u64 {
+    let total: u64 = 0
+    for idx in s.indices {
+        if idx < entries.len() {
+            if entries[idx].kind == .File {
+                total += entries[idx].size_bytes
+            }
+        }
+    }
+    total
+}
+
+/// Returns owned full paths for every selected entry in sorted row order.
+pub fn SelectionState.selected_paths(
+    s: SelectionState,
+    entries: [explorer.core.model.FileEntry],
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.indices.len())
+    for idx in s.indices {
+        if idx < entries.len() {
+            out.push(entries[idx].full_path.clone())
+        }
+    }
+    out
+}
+
+/// Whether clipboard entries are staged for copy or move (cut).
+@derive(Copy, Eq, Show)
+pub enum ClipboardMode {
+    Copy
+    Cut
+}
+
+/// In-app file clipboard shared across tabs and split-view panes.
+@derive(Eq, Show)
+pub struct FileClipboard {
+    pub mode: ClipboardMode
+    pub paths: Vec<str>
+}
+
+pub fn FileClipboard.empty() -> FileClipboard {
+    FileClipboard {
+        mode: .Copy,
+        paths: [],
+    }
+}
+
+pub fn FileClipboard.set(mode: ClipboardMode, move paths: Vec<str>) -> FileClipboard {
+    FileClipboard { mode, paths }
+}
+
+pub fn FileClipboard.is_empty(c: FileClipboard) -> bool {
+    c.paths.is_empty()
+}
+
+/// Returns true when `path` is currently staged in `c` with `ClipboardMode.Cut`.
+pub fn FileClipboard.contains_cut_path(c: FileClipboard, path: str) -> bool {
+    if c.mode != .Cut || c.paths.is_empty() {
+        return false
+    }
+    let norm = explorer.core.nav.normalize_path(path)
+    for item in c.paths {
+        if explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(item), norm) == .Equal {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single Windows file or folder name.
+/// Rejects empty, `.`, `..`, `< > : " / \ | ? *`, control chars `< 32`,
+/// and names ending in a period or space.
+pub fn validate_entry_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    let last = name.byte(name.len() - 1)
+    if last == '.' || last == ' ' {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 {
+            return false
+        }
+        match b {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+priv fn name_exists_ci(candidate: str, existing_names: [str]) -> bool {
+    for name in existing_names {
+        if explorer.core.listing.cmp_ascii_ci(candidate, name) == .Equal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_stem_ext(name: str) -> (str, str) {
+    let last_dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .None => (name.clone(), ""),
+        .Some(dot) => {
+            if dot == 0 {
+                (name.clone(), "")
+            } else {
+                (name[0..dot].clone(), name[dot..name.len()].clone())
+            }
+        },
+    }
+}
+
+/// Produces a conflict-free name when copying `base_name` into a directory.
+/// `"foo.txt"` -> `"foo - Copy.txt"` -> `"foo - Copy (2).txt"`.
+pub fn next_copy_name(base_name: str, existing_names: [str]) -> str {
+    if !name_exists_ci(base_name, existing_names) {
+        return base_name.clone()
+    }
+    let (stem, dot_ext) = split_stem_ext(base_name)
+    let first = "$stem - Copy$dot_ext"
+    if !name_exists_ci(first, existing_names) {
+        return first
+    }
+    let n: u64 = 2
+    while n < 100000 {
+        let cand = "$stem - Copy ($n)$dot_ext"
+        if !name_exists_ci(cand, existing_names) {
+            return cand
+        }
+        n += 1
+    }
+    first
+}
+
+/// Produces a conflict-free name for newly created folders or files.
+/// `("New folder", "", ...)` -> `"New folder"`, `"New folder (2)"`.
+/// `("New file", "txt", ...)` -> `"New file.txt"`, `"New file (2).txt"`.
+pub fn next_new_name(base: str, ext: str, existing_names: [str]) -> str {
+    let dot_ext = if ext.is_empty() {
+        ""
+    } else if ext.byte(0) == '.' {
+        ext.clone()
+    } else {
+        ".$ext"
+    }
+    let first = "$base$dot_ext"
+    if !name_exists_ci(first, existing_names) {
+        return first
+    }
+    let n: u64 = 2
+    while n < 100000 {
+        let cand = "$base ($n)$dot_ext"
+        if !name_exists_ci(cand, existing_names) {
+            return cand
+        }
+        n += 1
+    }
+    first
+}

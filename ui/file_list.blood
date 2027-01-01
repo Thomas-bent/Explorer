@@ -1,6 +1,6 @@
 /// Virtualized Details table backed by `ui.VList` (`32 px` fixed rows).
-/// Supports clickable sortable columns, selection, keyboard focus ring, double-click open,
-/// wheel scrolling, and calm empty/error states.
+/// Supports multi-selection (`Click`, `Ctrl+Click`, `Shift+Click`), cut dimming, inline rename,
+/// clickable sortable columns, double-click open, right-click context menu, and wheel scroll.
 namespace explorer.ui.file_list
 
 /// Constructs a fixed-height `ui.VList` sized for `count` rows at `FILE_ROW_H`.
@@ -66,7 +66,15 @@ priv fn error_label(err: explorer.core.model.FsError) -> str {
     match err.kind {
         .AccessDenied => explorer.core.strings.ACCESS_DENIED
         .NotFound => explorer.core.strings.FOLDER_NOT_FOUND
-        .NotADirectory | .IoError => explorer.core.strings.READ_ERROR
+        .NotADirectory | .IoError => {
+            if err.code == 183u32 || err.code == 80u32 {
+                explorer.core.strings.ALREADY_EXISTS
+            } else if err.code == 123u32 {
+                explorer.core.strings.INVALID_NAME
+            } else {
+                explorer.core.strings.READ_ERROR
+            }
+        }
     }
 }
 
@@ -116,25 +124,37 @@ pub struct PaneDisplay {
     pub is_active: bool
 }
 
+/// Active pane metadata passed into `draw_pane` (borrows live selection/clipboard separately).
+pub struct PaneViewData {
+    pub pane_label: str
+    pub pane_path: str
+    pub display: PaneDisplay
+    pub sort: explorer.core.model.SortSpec
+    pub entries: [explorer.core.model.FileEntry]
+    pub rename_index: Option<u64>
+    pub rename_draft: str
+    pub list_view_h: f32
+}
+
 /// Renders one Details pane (optional split header, sortable column header, and virtualized rows).
 pub fn draw_pane<Msg>(
     mut v: ui.View<Msg>,
     key: str,
-    pane_label: str,
-    pane_path: str,
-    display: PaneDisplay,
-    sort: explorer.core.model.SortSpec,
-    entries: [explorer.core.model.FileEntry],
-    selected_ix: Option<u64>,
+    data: PaneViewData,
+    selection: explorer.core.selection.SelectionState,
+    clipboard: explorer.core.selection.FileClipboard,
     error: Option<explorer.core.model.FsError>,
     vlist: ui.VList,
-    list_view_h: f32,
     p: explorer.ui.tokens.Palette,
     move on_focus: Msg,
     on_sort: |explorer.core.model.SortColumn| -> Msg,
-    on_select: |u64| -> Msg,
+    on_select: |u64, ui.Mods| -> Msg,
     on_open: |u64| -> Msg,
+    on_row_menu: |u64, f32, f32| -> Msg,
+    on_bg_menu: |f32, f32| -> Msg,
     on_scroll: |f32| -> Msg,
+    on_rename_draft: |move str| -> Msg,
+    on_rename_done: |bool| -> Msg,
 ) {
     let bg_st = v.style(explorer.ui.tokens.style_bg(p))
     let surface_st = v.style(explorer.ui.tokens.style_surface(p))
@@ -148,9 +168,12 @@ pub fn draw_pane<Msg>(
     let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta_medium()))
 
     let row_st = v.style(explorer.ui.tokens.style_row(p))
-    let row_sel_st = v.style(explorer.ui.tokens.style_row_selected(p, display.is_active))
+    let row_sel_st = v.style(explorer.ui.tokens.style_row_selected(p, data.display.is_active))
+    let row_cut_st = v.style(explorer.ui.tokens.style_cut_row(p))
+    let row_cut_sel_st = v.style(explorer.ui.tokens.style_cut_row_selected(p, data.display.is_active))
     let name_folder_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
     let name_file_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let rename_field_st = v.style(explorer.ui.tokens.style_input_focused(p))
     let mod_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular()))
     let type_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
     let size_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right_regular()))
@@ -160,10 +183,11 @@ pub fn draw_pane<Msg>(
 
     v.col(key, ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.on_click(move on_focus)
+        v.on_right_click(on_bg_menu(260.0, 140.0))
 
-        if display.show_header {
-            let top_rule_st = if display.is_active { accent_bar_st } else { hairline_st }
-            let top_rule_h = if display.is_active { 2.0 } else { explorer.ui.tokens.HAIRLINE_W }
+        if data.display.show_header {
+            let top_rule_st = if data.display.is_active { accent_bar_st } else { hairline_st }
+            let top_rule_h = if data.display.is_active { 2.0 } else { explorer.ui.tokens.HAIRLINE_W }
             v.rect("pane_top_rule", ui.Box { h: ui.Sizing.fixed(top_rule_h), style: top_rule_st })
             v.row(
                 "pane_hdr",
@@ -175,14 +199,14 @@ pub fn draw_pane<Msg>(
                     pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
                 },
             ) { mut v =>
-                if display.is_active {
+                if data.display.is_active {
                     v.text("pane_badge", explorer.core.strings.ACTIVE_PANE, active_lbl_st)
-                    v.text("pane_label", pane_label, muted_st)
+                    v.text("pane_label", data.pane_label, muted_st)
                 } else {
-                    v.text("pane_title", pane_label, muted_st)
+                    v.text("pane_title", data.pane_label, muted_st)
                 }
                 v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
-                v.text("pane_path", pane_path, muted_st)
+                v.text("pane_path", data.pane_path, muted_st)
             }
             v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
         }
@@ -197,10 +221,10 @@ pub fn draw_pane<Msg>(
                 pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
             },
         ) { mut v =>
-            draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
-            draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
-            draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
-            draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
+            draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, data.sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
+            draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, data.sort, ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
+            draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, data.sort, ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+            draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, data.sort, ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
         }
         v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
 
@@ -219,7 +243,7 @@ pub fn draw_pane<Msg>(
                 v.text("err_title", error_label(err), err_st)
                 v.text("err_path", err.path, muted_st)
             }
-        } else if entries.len() == 0u64 {
+        } else if data.entries.len() == 0u64 {
             v.col(
                 "rows_empty",
                 ui.Box {
@@ -234,21 +258,23 @@ pub fn draw_pane<Msg>(
                 v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
             }
         } else {
-            let at = shown_for_height(vlist, list_view_h)
-            let end_ix = if at.end < entries.len() { at.end } else { entries.len() }
+            let at = shown_for_height(vlist, data.list_view_h)
+            let end_ix = if at.end < data.entries.len() { at.end } else { data.entries.len() }
             let first_ix = if at.first < end_ix { at.first } else { end_ix }
             v.list("file_list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
-                v.on_input_masked(wheel_mask) { move ev =>
-                    match ev.kind {
-                        .Wheel { dy, .. } => ui.Reply.Send(on_scroll(dy)),
-                        _ => ui.Reply.Pass,
-                    }
-                }
                 for i in first_ix..end_ix {
-                    let entry = entries[i]
-                    let is_sel = selected_ix == .Some(i)
+                    let entry = data.entries[i]
+                    let is_sel = selection.is_selected(i)
+                    let is_cut = clipboard.contains_cut_path(entry.full_path)
+                    let is_renaming = data.rename_index == .Some(i)
                     let is_folder = entry.kind == .Folder
-                    let r_st = if is_sel { row_sel_st } else { row_st }
+                    let r_st = if is_cut {
+                        if is_sel { row_cut_sel_st } else { row_cut_st }
+                    } else if is_sel {
+                        row_sel_st
+                    } else {
+                        row_st
+                    }
                     let n_st = if is_folder { name_folder_st } else { name_file_st }
                     let ico: explorer.ui.icons.Icon = if is_folder { .Folder } else { .File }
                     let ico_color = if is_folder { p.accent_ink } else { p.text3 }
@@ -268,21 +294,21 @@ pub fn draw_pane<Msg>(
                             pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
                         },
                     ) { mut v =>
-                        v.on_input_masked(click_mask) { move ev =>
-                            match ev.kind {
-                                .Down { button: .Left, clicks } => {
-                                    if clicks >= 2u32 {
-                                        ui.Reply.Send(on_open(i))
-                                    } else {
-                                        ui.Reply.Send(on_select(i))
-                                    }
-                                }
-                                _ => ui.Reply.Pass,
-                            }
-                        }
                         v.row("cell_name", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), gap: explorer.ui.tokens.SPACE_2, align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
                             explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
-                            v.text_box("name", entry.name, .Fill, .Hug, n_st)
+                            if is_renaming {
+                                let spec = ui.FieldSpec {
+                                    w: .Fill,
+                                    h: ui.Sizing.fixed(24.0),
+                                    style: rename_field_st,
+                                    font: .Some(explorer.ui.tokens.font_meta()),
+                                }
+                                v.field("rename_input", explorer.core.strings.RENAME, data.rename_draft, spec, on_rename_draft)
+                                v.on_key(.Enter, ui.Mods {}, on_rename_done(true))
+                                v.on_key(.Escape, ui.Mods {}, on_rename_done(false))
+                            } else {
+                                v.text_box("name", entry.name, .Fill, .Hug, n_st)
+                            }
                         }
                         v.row("cell_mod", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
                             v.text_box("mod", mod_str, .Fill, .Hug, mod_st)
@@ -294,6 +320,29 @@ pub fn draw_pane<Msg>(
                             v.text_box("size", size_str, .Fill, .Hug, size_st)
                         }
                     }
+                    if !is_renaming {
+                        v.on_input_masked(click_mask) { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, clicks } => {
+                                    if clicks >= 2u32 {
+                                        ui.Reply.Send(on_open(i))
+                                    } else {
+                                        ui.Reply.Send(on_select(i, ev.mods))
+                                    }
+                                }
+                                .Down { button: .Right, .. } => {
+                                    ui.Reply.Send(on_row_menu(i, ev.rect.x + ev.x, ev.rect.y + ev.y))
+                                }
+                                _ => ui.Reply.Pass,
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input_masked(wheel_mask) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => ui.Reply.Send(on_scroll(dy)),
+                    _ => ui.Reply.Pass,
                 }
             }
         }

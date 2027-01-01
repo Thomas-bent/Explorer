@@ -20,6 +20,15 @@ pub extern service WinFsSys {
         mut out_buf: [u8],
         mut out_len: u64,
     ) -> i32 = "explorer_win_get_env"
+    fn create_dir_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_create_dir"
+    fn create_file_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_create_file"
+    fn rename_raw(from: [u8], to: [u8], mut out_err: u32) -> i32 = "explorer_win_rename"
+    fn copy_entry_raw(from: [u8], to: [u8], mut out_err: u32) -> i32 = "explorer_win_copy_entry"
+    fn move_entry_raw(from: [u8], to: [u8], mut out_err: u32) -> i32 = "explorer_win_move_entry"
+    fn delete_permanent_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_delete_permanent"
+    fn shell_open_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_shell_open"
+    fn recycle_raw(packed: [u8], mut out_err: u32) -> i32 = "explorer_win_recycle"
+    fn set_clipboard_text_raw(text: [u8], mut out_err: u32) -> i32 = "explorer_win_set_clipboard_text"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
@@ -39,10 +48,17 @@ priv fn classify_win_err(code: u32) -> explorer.core.model.FsErrorKind {
     match code {
         2u32 => .NotFound,
         3u32 => .NotFound,
-        123u32 => .NotFound,
         5u32 => .AccessDenied,
         267u32 => .NotADirectory,
         _ => .IoError,
+    }
+}
+
+pub fn make_win_error(code: u32, path: str) -> explorer.core.model.FsError {
+    explorer.core.model.FsError {
+        kind: classify_win_err(code),
+        path: path.clone(),
+        code,
     }
 }
 

@@ -1,0 +1,29 @@
+namespace explorer.services
+
+/// Test-only helper bundle owning shared in-memory FS and shell action log.
+/// Kept in `*_tests.blood` so it stays out of production builds and lint export checks.
+pub linear struct MemoryBackend {
+    pub fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>
+    pub log: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>
+}
+
+pub fn MemoryBackend.sample() -> MemoryBackend {
+    MemoryBackend {
+        fs: std.sync.Shared.new_mutex(sample_memory_fs()),
+        log: std.sync.Shared.new_mutex(empty_shell_log()),
+    }
+}
+
+pub fn MemoryBackend.fs_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryFsData>> {
+    std.sync.Shared.share(b.fs)
+}
+
+pub fn MemoryBackend.log_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryShellLog>> {
+    std.sync.Shared.share(b.log)
+}
+
+pub fn MemoryBackend.close(move b: MemoryBackend) {
+    let MemoryBackend { fs, log } = move b
+    release_mem_fs(move fs)
+    release_mem_log(move log)
+}

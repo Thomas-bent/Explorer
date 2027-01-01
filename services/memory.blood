@@ -6,6 +6,21 @@ pub struct MemoryFsData {
     pub denied_paths: Vec<str>
 }
 
+/// Action log captured by `ShellService.MemoryShared` during headless tests.
+pub struct MemoryShellLog {
+    pub opened_paths: Vec<str>
+    pub recycled_paths: Vec<str>
+    pub clipboard_texts: Vec<str>
+}
+
+priv fn empty_shell_log() -> MemoryShellLog {
+    MemoryShellLog {
+        opened_paths: [],
+        recycled_paths: [],
+        clipboard_texts: [],
+    }
+}
+
 priv fn memory_fs_new() -> MemoryFsData {
     MemoryFsData {
         dirs: Map.new(),
@@ -137,120 +152,461 @@ priv fn is_denied(data: MemoryFsData, norm: str) -> bool {
     false
 }
 
+priv fn mem_err(kind: explorer.core.model.FsErrorKind, path: str, code: u32) -> explorer.core.model.FsError {
+    explorer.core.model.FsError {
+        kind,
+        path: path.clone(),
+        code,
+    }
+}
+
+priv fn find_entry_idx(list: [explorer.core.model.FileEntry], name: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if explorer.core.listing.cmp_ascii_ci(list[i].name, name) == .Equal {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn path_has_prefix_dir(path: str, dir: str) -> bool {
+    let p = explorer.core.nav.normalize_path(path)
+    let d = explorer.core.nav.normalize_path(dir)
+    if p.len() < d.len() {
+        return false
+    }
+    if explorer.core.listing.cmp_ascii_ci(p[0..d.len()], d) != .Equal {
+        return false
+    }
+    p.len() == d.len() || p.byte(d.len()) == '\\'
+}
+
+priv fn rebase_path(path: str, old_prefix: str, new_prefix: str) -> str {
+    let norm = explorer.core.nav.normalize_path(path)
+    let old_norm = explorer.core.nav.normalize_path(old_prefix)
+    let suffix = norm[old_norm.len()..norm.len()].clone()
+    let out = explorer.core.nav.normalize_path(new_prefix)
+    out.push(suffix)
+    explorer.core.nav.normalize_path(out)
+}
+
+priv fn mem_list_dir(data: MemoryFsData, path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if is_denied(data, norm) {
+        fail mem_err(.AccessDenied, norm, 5u32)
+    }
+    match data.dirs.get_view(norm) {
+        .Some(list) => {
+            let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
+            for entry in list {
+                out.push(entry.clone())
+            }
+            out
+        },
+        .None => fail mem_err(.NotFound, norm, 3u32),
+    }
+}
+
+priv fn mem_exists(data: MemoryFsData, path: str) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    data.dirs.contains(norm) || is_denied(data, norm)
+}
+
+priv fn mem_create_entry(
+    mut data: MemoryFsData,
+    path: str,
+    kind: explorer.core.model.EntryKind,
+) fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let name = explorer.core.nav.folder_name(norm)
+    if !explorer.core.selection.validate_entry_name(name) {
+        fail mem_err(.IoError, norm, 123u32)
+    }
+    let .Some(parent) = explorer.core.nav.parent_path(norm) else {
+        fail mem_err(.NotFound, norm, 3u32)
+    }
+    if is_denied(data, parent) {
+        fail mem_err(.AccessDenied, parent, 5u32)
+    }
+    let list = data.dirs.get_cloned(parent) ?? fail mem_err(.NotFound, parent, 3u32)
+    if find_entry_idx(list.view_of(), name).is_some() {
+        fail mem_err(.IoError, norm, 183u32)
+    }
+    let entry = if kind == .Folder {
+        mem_folder(parent, name, 1735690000)
+    } else {
+        mem_file(parent, name, 0, 1735690000)
+    }
+    list.push(entry)
+    data.dirs.insert(parent, move list)
+    if kind == .Folder {
+        data.dirs.insert(norm, [])
+    }
+}
+
+priv fn collect_subtree_dirs(data: MemoryFsData, root: str) -> Vec<str> {
+    let keys = data.dirs.keys_view()
+    let out: Vec<str> = []
+    for k in keys {
+        if path_has_prefix_dir(k, root) {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn mem_delete_permanent(mut data: MemoryFsData, path: str) fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if is_denied(data, norm) {
+        fail mem_err(.AccessDenied, norm, 5u32)
+    }
+    let .Some(parent) = explorer.core.nav.parent_path(norm) else {
+        fail mem_err(.AccessDenied, norm, 5u32)
+    }
+    let name = explorer.core.nav.folder_name(norm)
+    let list = data.dirs.get_cloned(parent) ?? fail mem_err(.NotFound, norm, 3u32)
+    let .Some(idx) = find_entry_idx(list.view_of(), name) else {
+        fail mem_err(.NotFound, norm, 3u32)
+    }
+    let is_dir = list[idx].kind == .Folder
+    let next: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if i != idx {
+            next.push(list[i].clone())
+        }
+    }
+    data.dirs.insert(parent, move next)
+    if is_dir {
+        let to_remove = collect_subtree_dirs(data, norm)
+        for d in to_remove {
+            let _ = data.dirs.remove(d)
+        }
+    }
+}
+
+priv fn mem_copy_entry(
+    mut data: MemoryFsData,
+    from_path: str,
+    to_path: str,
+) fails { explorer.core.model.FsError } {
+    let src = explorer.core.nav.normalize_path(from_path)
+    let dst = explorer.core.nav.normalize_path(to_path)
+    let dst_name = explorer.core.nav.folder_name(dst)
+    if !explorer.core.selection.validate_entry_name(dst_name) {
+        fail mem_err(.IoError, dst, 123u32)
+    }
+    let .Some(src_parent) = explorer.core.nav.parent_path(src) else {
+        fail mem_err(.NotFound, src, 3u32)
+    }
+    let .Some(dst_parent) = explorer.core.nav.parent_path(dst) else {
+        fail mem_err(.NotFound, dst, 3u32)
+    }
+    if is_denied(data, src) || is_denied(data, dst_parent) {
+        fail mem_err(.AccessDenied, dst, 5u32)
+    }
+    let src_list = data.dirs.get_cloned(src_parent) ?? fail mem_err(.NotFound, src, 3u32)
+    let src_name = explorer.core.nav.folder_name(src)
+    let .Some(src_idx) = find_entry_idx(src_list.view_of(), src_name) else {
+        fail mem_err(.NotFound, src, 3u32)
+    }
+    let src_entry = src_list[src_idx].clone()
+    if src_entry.kind == .Folder && path_has_prefix_dir(dst, src) {
+        fail mem_err(.IoError, dst, 87u32)
+    }
+    let dst_list = data.dirs.get_cloned(dst_parent) ?? fail mem_err(.NotFound, dst_parent, 3u32)
+    if find_entry_idx(dst_list.view_of(), dst_name).is_some() {
+        fail mem_err(.IoError, dst, 183u32)
+    }
+    let copied = explorer.core.model.FileEntry {
+        name: dst_name.clone(),
+        full_path: dst.clone(),
+        kind: src_entry.kind,
+        size_bytes: src_entry.size_bytes,
+        modified_unix_s: src_entry.modified_unix_s,
+        extension: explorer.core.nav.file_extension_lower(dst_name, src_entry.kind),
+        is_hidden: src_entry.is_hidden,
+        is_system: src_entry.is_system,
+    }
+    dst_list.push(copied)
+    data.dirs.insert(dst_parent, move dst_list)
+    if src_entry.kind == .Folder {
+        let sub_dirs = collect_subtree_dirs(data, src)
+        for d in sub_dirs {
+            let new_dir = rebase_path(d, src, dst)
+            let old_children = data.dirs.get_cloned(d) ?? []
+            let new_children: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(old_children.len())
+            for ch in old_children {
+                let new_ch_path = explorer.core.nav.join_path(new_dir, ch.name)
+                new_children.push(explorer.core.model.FileEntry {
+                    name: ch.name.clone(),
+                    full_path: new_ch_path,
+                    kind: ch.kind,
+                    size_bytes: ch.size_bytes,
+                    modified_unix_s: ch.modified_unix_s,
+                    extension: ch.extension.clone(),
+                    is_hidden: ch.is_hidden,
+                    is_system: ch.is_system,
+                })
+            }
+            data.dirs.insert(new_dir, move new_children)
+        }
+    }
+}
+
+priv fn mem_move_entry(
+    mut data: MemoryFsData,
+    from_path: str,
+    to_path: str,
+) fails { explorer.core.model.FsError } {
+    let src = explorer.core.nav.normalize_path(from_path)
+    let dst = explorer.core.nav.normalize_path(to_path)
+    if explorer.core.listing.cmp_ascii_ci(src, dst) == .Equal {
+        return
+    }
+    mem_copy_entry(mut data, src, dst)?
+    mem_delete_permanent(mut data, src)?
+}
+
+priv fn release_mem_fs(move h: std.sync.Shared<std.sync.Mutex<MemoryFsData>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn release_mem_log(move h: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
 /// Deterministic in-memory `FsService` using a caller-supplied tree.
 pub layer FsService.MemoryWith(move data: MemoryFsData): FsService {
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(move data)
+
     fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
-        let norm = explorer.core.nav.normalize_path(path)
-        if is_denied(data, norm) {
-            fail explorer.core.model.FsError {
-                kind: .AccessDenied,
-                path: norm,
-                code: 5u32,
-            }
-        }
-        match data.dirs.get_view(norm) {
-            .Some(list) => {
-                let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
-                for entry in list {
-                    out.push(entry.clone())
-                }
-                out
-            },
-            .None => fail explorer.core.model.FsError {
-                kind: .NotFound,
-                path: norm,
-                code: 3u32,
-            },
-        }
+        state.with { mut d => try mem_list_dir(d, path) }?
     }
 
     fn exists(path: str) -> bool {
-        let norm = explorer.core.nav.normalize_path(path)
-        data.dirs.contains(norm) || is_denied(data, norm)
+        state.with { mut d => mem_exists(d, path) }
+    }
+
+    fn create_dir(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_create_entry(mut d, path, .Folder) }?
+    }
+
+    fn create_file(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_create_entry(mut d, path, .File) }?
+    }
+
+    fn rename_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn copy_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_copy_entry(mut d, from_path, to_path) }?
+    }
+
+    fn move_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn delete_permanent(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_delete_permanent(mut d, path) }?
+    }
+}
+
+/// Shared stateful in-memory `FsService` allowing tests to inspect mutations
+/// and share the directory tree with `ShellService.MemoryShared`.
+pub layer FsService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+): FsService {
+    defer release_mem_fs(move fs)
+
+    fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_list_dir(d, path) }?
+    }
+
+    fn exists(path: str) -> bool {
+        std.sync.Shared.with_mutex(fs) { mut d => mem_exists(d, path) }
+    }
+
+    fn create_dir(path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_create_entry(mut d, path, .Folder) }?
+    }
+
+    fn create_file(path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_create_entry(mut d, path, .File) }?
+    }
+
+    fn rename_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn copy_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_copy_entry(mut d, from_path, to_path) }?
+    }
+
+    fn move_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn delete_permanent(path: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d => try mem_delete_permanent(mut d, path) }?
     }
 }
 
 /// Default deterministic in-memory `FsService` populated with the sample tree.
 pub layer FsService.Memory: FsService {
-    let data: MemoryFsData = sample_memory_fs()
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
 
     fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError } {
-        let norm = explorer.core.nav.normalize_path(path)
-        if is_denied(data, norm) {
-            fail explorer.core.model.FsError {
-                kind: .AccessDenied,
-                path: norm,
-                code: 5u32,
-            }
-        }
-        match data.dirs.get_view(norm) {
-            .Some(list) => {
-                let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(list.len())
-                for entry in list {
-                    out.push(entry.clone())
-                }
-                out
-            },
-            .None => fail explorer.core.model.FsError {
-                kind: .NotFound,
-                path: norm,
-                code: 3u32,
-            },
-        }
+        state.with { mut d => try mem_list_dir(d, path) }?
     }
 
     fn exists(path: str) -> bool {
-        let norm = explorer.core.nav.normalize_path(path)
-        data.dirs.contains(norm) || is_denied(data, norm)
+        state.with { mut d => mem_exists(d, path) }
+    }
+
+    fn create_dir(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_create_entry(mut d, path, .Folder) }?
+    }
+
+    fn create_file(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_create_entry(mut d, path, .File) }?
+    }
+
+    fn rename_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn copy_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_copy_entry(mut d, from_path, to_path) }?
+    }
+
+    fn move_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_move_entry(mut d, from_path, to_path) }?
+    }
+
+    fn delete_permanent(path: str) fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_delete_permanent(mut d, path) }?
     }
 }
 
-/// Deterministic in-memory `ShellService` matching the sample tree.
-pub layer ShellService.Memory: ShellService {
+priv fn memory_drives() -> Vec<explorer.core.model.DriveInfo> {
+    let gb: u64 = 1024 * 1024 * 1024
+    [
+        explorer.core.model.DriveInfo {
+            root_path: "C:\\",
+            label: "Local Disk",
+            free_bytes: 240u64 * gb,
+            total_bytes: 512u64 * gb,
+        },
+        explorer.core.model.DriveInfo {
+            root_path: "D:\\",
+            label: "Data",
+            free_bytes: 780u64 * gb,
+            total_bytes: 1000u64 * gb,
+        },
+    ]
+}
+
+priv fn memory_known_folders() -> Vec<explorer.core.model.KnownFolder> {
+    [
+        explorer.core.model.KnownFolder {
+            label: explorer.core.strings.PLACEHOLDER_PROJECTS,
+            path: "C:\\Users\\dev\\Documents\\projects",
+            icon_key: "folder",
+        },
+        explorer.core.model.KnownFolder {
+            label: explorer.core.strings.PLACEHOLDER_DESKTOP,
+            path: "C:\\Users\\dev\\Desktop",
+            icon_key: "folder",
+        },
+        explorer.core.model.KnownFolder {
+            label: explorer.core.strings.PLACEHOLDER_DOCUMENTS,
+            path: "C:\\Users\\dev\\Documents",
+            icon_key: "folder",
+        },
+        explorer.core.model.KnownFolder {
+            label: explorer.core.strings.PLACEHOLDER_DOWNLOADS,
+            path: "C:\\Users\\dev\\Downloads",
+            icon_key: "folder",
+        },
+    ]
+}
+
+/// Shared stateful in-memory `ShellService` synced with `FsService.MemoryShared`.
+pub layer ShellService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+    move log: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>,
+): ShellService {
+    defer release_mem_fs(move fs)
+    defer release_mem_log(move log)
+
     fn list_drives() -> Vec<explorer.core.model.DriveInfo> {
-        let gb: u64 = 1024 * 1024 * 1024
-        [
-            explorer.core.model.DriveInfo {
-                root_path: "C:\\",
-                label: "Local Disk",
-                free_bytes: 240u64 * gb,
-                total_bytes: 512u64 * gb,
-            },
-            explorer.core.model.DriveInfo {
-                root_path: "D:\\",
-                label: "Data",
-                free_bytes: 780u64 * gb,
-                total_bytes: 1000u64 * gb,
-            },
-        ]
+        memory_drives()
     }
 
     fn known_folders() -> Vec<explorer.core.model.KnownFolder> {
-        [
-            explorer.core.model.KnownFolder {
-                label: explorer.core.strings.PLACEHOLDER_PROJECTS,
-                path: "C:\\Users\\dev\\Documents\\projects",
-                icon_key: "folder",
-            },
-            explorer.core.model.KnownFolder {
-                label: explorer.core.strings.PLACEHOLDER_DESKTOP,
-                path: "C:\\Users\\dev\\Desktop",
-                icon_key: "folder",
-            },
-            explorer.core.model.KnownFolder {
-                label: explorer.core.strings.PLACEHOLDER_DOCUMENTS,
-                path: "C:\\Users\\dev\\Documents",
-                icon_key: "folder",
-            },
-            explorer.core.model.KnownFolder {
-                label: explorer.core.strings.PLACEHOLDER_DOWNLOADS,
-                path: "C:\\Users\\dev\\Downloads",
-                icon_key: "folder",
-            },
-        ]
+        memory_known_folders()
     }
 
     fn initial_dir() -> str {
         "C:\\Users\\dev\\Documents\\projects"
+    }
+
+    fn open_default(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.opened_paths.push(norm)
+        }
+    }
+
+    fn recycle_entries(paths: [str]) fails { explorer.core.model.FsError } {
+        for p in paths {
+            let norm = explorer.core.nav.normalize_path(p)
+            std.sync.Shared.with_mutex(fs) { mut d =>
+                try mem_delete_permanent(mut d, norm)
+            }?
+            std.sync.Shared.with_mutex(log) { mut l =>
+                l.recycled_paths.push(norm)
+            }
+        }
+    }
+
+    fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.clipboard_texts.push(text.clone())
+        }
+    }
+}
+
+/// Default deterministic in-memory `ShellService` matching the sample tree.
+pub layer ShellService.Memory: ShellService {
+    let log: std.sync.Mutex<MemoryShellLog> = std.sync.Mutex.new(empty_shell_log())
+
+    fn list_drives() -> Vec<explorer.core.model.DriveInfo> {
+        memory_drives()
+    }
+
+    fn known_folders() -> Vec<explorer.core.model.KnownFolder> {
+        memory_known_folders()
+    }
+
+    fn initial_dir() -> str {
+        "C:\\Users\\dev\\Documents\\projects"
+    }
+
+    fn open_default(path: str) fails { explorer.core.model.FsError } {
+        let norm = explorer.core.nav.normalize_path(path)
+        log.with { mut l => l.opened_paths.push(norm) }
+    }
+
+    fn recycle_entries(paths: [str]) fails { explorer.core.model.FsError } {
+        for p in paths {
+            let norm = explorer.core.nav.normalize_path(p)
+            log.with { mut l => l.recycled_paths.push(norm) }
+        }
+    }
+
+    fn copy_text_to_clipboard(text: str) fails { explorer.core.model.FsError } {
+        log.with { mut l => l.clipboard_texts.push(text.clone()) }
     }
 }
