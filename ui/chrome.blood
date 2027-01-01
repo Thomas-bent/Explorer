@@ -1,0 +1,282 @@
+/// Unified Titlebar (36 px) with integrated tabs and Navigation Toolbar (40 px) = 76 px top chrome.
+namespace explorer.ui.chrome
+
+priv fn draw_icon_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: explorer.ui.icons.Icon,
+    color: ui.Color,
+    st: ui.StyleId,
+    move msg: Msg,
+) {
+    let sz = explorer.ui.tokens.CONTROL_H
+    v.row(
+        key,
+        ui.Box {
+            w: ui.Sizing.fixed(sz),
+            h: ui.Sizing.fixed(sz),
+            align: .Center,
+            justify: .Center,
+            style: st,
+        },
+    ) { mut v =>
+        v.on_click(move msg)
+        explorer.ui.icons.icon(mut v, "ico", icon, color)
+    }
+}
+
+priv fn draw_tab<Msg>(
+    mut v: ui.View<Msg>,
+    index: u64,
+    title: str,
+    active: bool,
+    can_close: bool,
+    p: explorer.ui.tokens.Palette,
+    tab_st: ui.StyleId,
+    tab_active_st: ui.StyleId,
+    close_st: ui.StyleId,
+    text_st: ui.StyleId,
+    text2_st: ui.StyleId,
+    accent_bar_st: ui.StyleId,
+    move select_msg: Msg,
+    move close_msg: Msg,
+) {
+    let st = if active { tab_active_st } else { tab_st }
+    let label_st = if active { text_st } else { text2_st }
+    let icon_color = if active { p.accent_ink } else { p.text3 }
+    v.col_at(
+        "tab",
+        index,
+        ui.Box {
+            w: ui.Sizing.fixed(explorer.ui.tokens.TAB_MIN_W + 28.0),
+            h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H),
+            style: st,
+        },
+    ) { mut v =>
+        v.on_click(move select_msg)
+        v.row(
+            "inner",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H - if active { 2.0 } else { 0.0 }),
+                gap: explorer.ui.tokens.SPACE_1,
+                align: .Center,
+                pad: ui.Insets { left: explorer.ui.tokens.SPACE_2, right: explorer.ui.tokens.SPACE_1, top: 0.0, bottom: 0.0 },
+            },
+        ) { mut v =>
+            explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
+            v.text_box("title", title, .Fill, .Hug, label_st)
+            if can_close {
+                let csz = explorer.ui.tokens.TAB_CLOSE_SIZE
+                v.row(
+                    "close",
+                    ui.Box {
+                        w: ui.Sizing.fixed(csz),
+                        h: ui.Sizing.fixed(csz),
+                        align: .Center,
+                        justify: .Center,
+                        style: close_st,
+                    },
+                ) { mut v =>
+                    v.on_click(move close_msg)
+                    explorer.ui.icons.icon(mut v, "x", .Close, if active { p.text2 } else { p.text3 })
+                }
+            }
+        }
+        if active {
+            v.rect("active_line", ui.Box { h: ui.Sizing.fixed(2.0), style: accent_bar_st })
+        }
+    }
+}
+
+/// Renders the 36 px Unified Titlebar with brand mark, integrated tabs, `+` button,
+/// and right clearance for native Windows caption buttons.
+pub fn draw_titlebar<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    tabs: [explorer.ui.shell.TabItem],
+    active_tab_ix: u64,
+    caption_inset_right: f32,
+    on_select: |u64| -> Msg,
+    on_close: |u64| -> Msg,
+    move on_add: Msg,
+) {
+    let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let brand_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let tab_st = v.style(explorer.ui.tokens.style_tab(p))
+    let tab_active_st = v.style(explorer.ui.tokens.style_tab_active(p))
+    let close_st = v.style(explorer.ui.tokens.style_tab_close(p))
+    let ctrl_st = v.style(explorer.ui.tokens.style_control(p))
+    let tab_text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let tab_text2_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
+    let can_close = tabs.len() > 1u64
+
+    v.col("titlebar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.TITLEBAR_H), style: chrome_st }) { mut v =>
+        v.row(
+            "titlebar_row",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.TITLEBAR_H - explorer.ui.tokens.HAIRLINE_W),
+                gap: explorer.ui.tokens.SPACE_2,
+                align: .Center,
+                pad: ui.Insets { left: explorer.ui.tokens.SPACE_3, right: 0.0, top: 0.0, bottom: 0.0 },
+            },
+        ) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+                explorer.ui.icons.icon(mut v, "mark", .AppMark, p.accent_ink)
+                v.text("app_title", explorer.core.strings.APP_TITLE, brand_st)
+            }
+
+            v.rect("brand_sep", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(16.0), style: hairline_st })
+
+            v.row("tabs", ui.Box { w: .Hug, h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H), gap: explorer.ui.tokens.SPACE_1, align: .Center }) { mut v =>
+                for i in 0..tabs.len() {
+                    draw_tab(
+                        mut v,
+                        i,
+                        tabs[i].title,
+                        i == active_tab_ix,
+                        can_close,
+                        p,
+                        tab_st,
+                        tab_active_st,
+                        close_st,
+                        tab_text_st,
+                        tab_text2_st,
+                        accent_bar_st,
+                        on_select(i),
+                        on_close(i),
+                    )
+                }
+            }
+
+            draw_icon_button(mut v, "add_tab", .Plus, p.text2, ctrl_st, move on_add)
+
+            v.rect("titlebar_drag_spacer", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H) })
+
+            if caption_inset_right > 0.0 {
+                v.rect("caption_clearance", ui.Box { w: ui.Sizing.fixed(caption_inset_right), h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H) })
+            }
+        }
+        v.rect("titlebar_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+    }
+}
+
+/// Renders the 40 px Navigation Toolbar below the Unified Titlebar.
+pub fn draw_toolbar<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    theme: explorer.ui.tokens.ThemeMode,
+    current_path: str,
+    split_view: bool,
+    move on_back: Msg,
+    move on_forward: Msg,
+    move on_up: Msg,
+    move on_refresh: Msg,
+    move on_new_folder: Msg,
+    move on_toggle_split: Msg,
+    move on_toggle_theme: Msg,
+) {
+    let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let ctrl_st = v.style(explorer.ui.tokens.style_control(p))
+    let ctrl_border_st = v.style(explorer.ui.tokens.style_control_bordered(p))
+    let ctrl_active_st = v.style(explorer.ui.tokens.style_control_active(p))
+    let input_st = v.style(explorer.ui.tokens.style_input_box(p))
+    let path_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let placeholder_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+    let btn_text_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
+
+    let split_st = if split_view { ctrl_active_st } else { ctrl_border_st }
+    let split_ink = if split_view { p.accent_ink } else { p.text2 }
+    let next_theme_label = theme.toggle().label()
+    let theme_icon: explorer.ui.icons.Icon = match theme {
+        .Dark => .Sun
+        .Light => .Moon
+    }
+
+    v.col("toolbar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.TOOLBAR_H), style: chrome_st }) { mut v =>
+        v.row(
+            "toolbar_row",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.TOOLBAR_H - explorer.ui.tokens.HAIRLINE_W),
+                gap: explorer.ui.tokens.SPACE_2,
+                align: .Center,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+            },
+        ) { mut v =>
+            v.row("nav_btns", ui.Box { w: .Hug, h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H), gap: explorer.ui.tokens.SPACE_1, align: .Center }) { mut v =>
+                draw_icon_button(mut v, "btn_back", .Back, p.text2, ctrl_st, move on_back)
+                draw_icon_button(mut v, "btn_forward", .Forward, p.text2, ctrl_st, move on_forward)
+                draw_icon_button(mut v, "btn_up", .Up, p.text2, ctrl_st, move on_up)
+                draw_icon_button(mut v, "btn_refresh", .Refresh, p.text2, ctrl_st, move on_refresh)
+            }
+
+            v.row(
+                "breadcrumb",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    gap: explorer.ui.tokens.SPACE_1,
+                    align: .Center,
+                    style: input_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "bc_ico", .Folder, p.text3)
+                explorer.ui.icons.icon(mut v, "bc_chev", .ChevronRight, p.text3)
+                v.text_box("bc_path", current_path, .Fill, .Hug, path_st)
+            }
+
+            v.row(
+                "filter_box",
+                ui.Box {
+                    w: ui.Sizing.fixed(explorer.ui.tokens.FILTER_W),
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    style: input_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "flt_ico", .Search, p.text3)
+                v.text("flt_hint", explorer.core.strings.FILTER_FOLDER, placeholder_st)
+            }
+
+            draw_icon_button(mut v, "btn_new_folder", .FolderPlus, p.text2, ctrl_border_st, move on_new_folder)
+
+            v.row(
+                "btn_split",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    gap: explorer.ui.tokens.SPACE_1,
+                    align: .Center,
+                    style: split_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                v.on_click(move on_toggle_split)
+                explorer.ui.icons.icon(mut v, "ico", .Split, split_ink)
+                v.text("lbl", explorer.core.strings.SPLIT_VIEW, btn_text_st)
+            }
+
+            v.row(
+                "btn_theme",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    gap: explorer.ui.tokens.SPACE_1,
+                    align: .Center,
+                    style: ctrl_border_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                v.on_click(move on_toggle_theme)
+                explorer.ui.icons.icon(mut v, "ico", theme_icon, p.text2)
+                v.text("lbl", next_theme_label, btn_text_st)
+            }
+        }
+        v.rect("toolbar_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+    }
+}

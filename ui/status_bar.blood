@@ -1,0 +1,39 @@
+/// 28 px bottom status bar displaying item count, selection summary, free space, and chrome/theme state.
+namespace explorer.ui.status_bar
+
+pub fn draw_status_bar<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    theme: explorer.ui.tokens.ThemeMode,
+    item_count: u64,
+    selected_count: u64,
+    free_space_text: str,
+) {
+    let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let meta_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_tabular()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
+    let theme_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
+
+    v.col("status_bar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.STATUS_BAR_H), style: chrome_st }) { mut v =>
+        v.rect("status_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+        v.row(
+            "status_row",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.STATUS_BAR_H - explorer.ui.tokens.HAIRLINE_W),
+                gap: explorer.ui.tokens.SPACE_3,
+                align: .Center,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+            },
+        ) { mut v =>
+            v.text("items_count", "${item_count} ${explorer.core.strings.STATUS_ITEMS}", meta_st)
+            v.rect("sep_sel", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
+            v.text("selected_count", "${selected_count} ${explorer.core.strings.STATUS_SELECTED}", meta_st)
+            v.rect("status_spacer", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+            v.text("free_space", "${free_space_text} ${explorer.core.strings.STATUS_FREE}", meta_st)
+            v.rect("sep_mode", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
+            v.text("chrome_mode", explorer.core.strings.UNIFIED_TITLEBAR, muted_st)
+            v.text("theme_mode", theme.label(), theme_st)
+        }
+    }
+}

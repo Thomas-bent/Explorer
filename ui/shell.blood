@@ -1,0 +1,344 @@
+/// Blood-Explorer window shell state, message dispatch, and top-level layout composition.
+/// Composes Unified Titlebar (36 px) + Toolbar (40 px) + Sidebar (224 px) + Table Pane(s) + Status Bar (28 px).
+namespace explorer.ui.shell
+
+@derive(Copy, Eq, Show)
+pub enum QuickAccessId {
+    Projects
+    Desktop
+    Documents
+    Downloads
+}
+
+pub fn QuickAccessId.label(item: QuickAccessId) -> str {
+    match item {
+        .Projects => explorer.core.strings.PLACEHOLDER_PROJECTS
+        .Desktop => explorer.core.strings.PLACEHOLDER_DESKTOP
+        .Documents => explorer.core.strings.PLACEHOLDER_DOCUMENTS
+        .Downloads => explorer.core.strings.PLACEHOLDER_DOWNLOADS
+    }
+}
+
+pub fn QuickAccessId.path(item: QuickAccessId) -> str {
+    match item {
+        .Projects => "C:\\Users\\Projects"
+        .Desktop => "C:\\Users\\Desktop"
+        .Documents => "C:\\Users\\Documents"
+        .Downloads => "C:\\Users\\Downloads"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaneSide {
+    Primary
+    Secondary
+}
+
+pub struct TabItem {
+    pub id: u64
+    pub title: str
+    pub path: str
+    pub quick_access: Option<QuickAccessId>
+}
+
+pub struct ShellState {
+    pub theme: explorer.ui.tokens.ThemeMode = .Dark
+    pub tabs: Vec<TabItem>
+    pub active_tab_ix: u64 = 0u64
+    pub next_tab_id: u64 = 2u64
+    pub split_view: bool = false
+    pub active_pane: PaneSide = .Primary
+    pub secondary_title: str
+    pub secondary_path: str
+    pub item_count: u64 = 0u64
+    pub selected_count: u64 = 0u64
+    pub free_space_text: str
+    pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShellMsg {
+    ToggleTheme
+    AddTab
+    SelectTab { index: u64 }
+    CloseTab { index: u64 }
+    ToggleSplitView
+    FocusPane { pane: PaneSide }
+    SelectQuickAccess { item: QuickAccessId }
+    NavBack
+    NavForward
+    NavUp
+    NavRefresh
+    NewFolder
+    Noop
+}
+
+pub fn ShellState.initial() -> ShellState {
+    let tabs = Vec.new<TabItem>()
+    tabs.push(TabItem {
+        id: 1u64,
+        title: explorer.core.strings.PLACEHOLDER_PROJECTS.clone(),
+        path: "C:\\Users\\Projects",
+        quick_access: .Some(.Projects),
+    })
+    ShellState {
+        theme: .Dark,
+        tabs,
+        active_tab_ix: 0u64,
+        next_tab_id: 2u64,
+        split_view: false,
+        active_pane: .Primary,
+        secondary_title: explorer.core.strings.PLACEHOLDER_DOWNLOADS.clone(),
+        secondary_path: "C:\\Users\\Downloads",
+        item_count: 0u64,
+        selected_count: 0u64,
+        free_space_text: "—",
+        caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
+    }
+}
+
+priv fn active_tab_index(s: ShellState) -> u64 {
+    if s.tabs.len() == 0u64 { return 0u64 }
+    if s.active_tab_ix >= s.tabs.len() { s.tabs.len() - 1u64 } else { s.active_tab_ix }
+}
+
+priv fn draw_table_pane(
+    mut v: ui.View<ShellMsg>,
+    key: str,
+    title: str,
+    path: str,
+    show_pane_header: bool,
+    is_active: bool,
+    pane: PaneSide,
+    p: explorer.ui.tokens.Palette,
+    bg_st: ui.StyleId,
+    surface_st: ui.StyleId,
+    hairline_st: ui.StyleId,
+    accent_bar_st: ui.StyleId,
+    hdr_st: ui.StyleId,
+    hdr_right_st: ui.StyleId,
+    active_lbl_st: ui.StyleId,
+    muted_st: ui.StyleId,
+) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.on_click(ShellMsg.FocusPane { pane })
+        if show_pane_header {
+            let accent_rule = if is_active { accent_bar_st } else { hairline_st }
+            v.rect("pane_top_rule", ui.Box { h: ui.Sizing.fixed(if is_active { 2.0 } else { 1.0 }), style: accent_rule })
+            v.row(
+                "pane_hdr",
+                ui.Box {
+                    h: ui.Sizing.fixed(explorer.ui.tokens.PANE_HEADER_H),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    style: surface_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                },
+            ) { mut v =>
+                if is_active {
+                    v.text("pane_badge", explorer.core.strings.ACTIVE_PANE, active_lbl_st)
+                } else {
+                    v.text("pane_title", title, muted_st)
+                }
+                v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                v.text("pane_path", path, muted_st)
+            }
+            v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+        }
+
+        v.row(
+            "col_header",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
+                gap: explorer.ui.tokens.SPACE_3,
+                align: .Center,
+                style: surface_st,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+            },
+        ) { mut v =>
+            v.text_box("col_name", explorer.core.strings.COL_NAME, .Fill, .Hug, hdr_st)
+            v.text_box("col_modified", explorer.core.strings.COL_MODIFIED, ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), .Hug, hdr_st)
+            v.text_box("col_type", explorer.core.strings.COL_TYPE, ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), .Hug, hdr_st)
+            v.text_box("col_size", explorer.core.strings.COL_SIZE, ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), .Hug, hdr_right_st)
+        }
+        v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+        v.col(
+            "rows",
+            ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .Center,
+                justify: .Center,
+                gap: explorer.ui.tokens.SPACE_2,
+            },
+        ) { mut v =>
+            explorer.ui.icons.icon(mut v, "empty_ico", .Folder, p.text3)
+            v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
+        }
+    }
+}
+
+pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
+    let p = explorer.ui.tokens.palette(s.theme)
+    let bg_st = v.style(explorer.ui.tokens.style_bg(p))
+    let surface_st = v.style(explorer.ui.tokens.style_surface(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
+    let hdr_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
+    let hdr_right_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right()))
+    let active_lbl_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+
+    let ix = active_tab_index(s)
+    let current_path = if s.tabs.len() > 0u64 { s.tabs[ix].path } else { "" }
+    let current_title = if s.tabs.len() > 0u64 { s.tabs[ix].title } else { explorer.core.strings.APP_TITLE }
+    let active_qa = if s.tabs.len() > 0u64 { s.tabs[ix].quick_access } else { Option<QuickAccessId>.None }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.key(.Char { ch: 116u32 }, ui.Mods { ctrl: true }, .AddTab)
+        v.key(.Char { ch: 119u32 }, ui.Mods { ctrl: true }, .CloseTab { index: ix })
+        v.key(.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .ToggleSplitView)
+
+        explorer.ui.chrome.draw_titlebar(
+            mut v,
+            p,
+            s.tabs.view_of(),
+            ix,
+            s.caption_inset_right,
+            |i| ShellMsg.SelectTab { index: i },
+            |i| ShellMsg.CloseTab { index: i },
+            .AddTab,
+        )
+
+        explorer.ui.chrome.draw_toolbar(
+            mut v,
+            p,
+            s.theme,
+            current_path,
+            s.split_view,
+            .NavBack,
+            .NavForward,
+            .NavUp,
+            .NavRefresh,
+            .NewFolder,
+            .ToggleSplitView,
+            .ToggleTheme,
+        )
+
+        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            explorer.ui.sidebar.draw_sidebar(
+                mut v,
+                p,
+                active_qa,
+                |item| ShellMsg.SelectQuickAccess { item },
+            )
+
+            v.row("panes", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+                draw_table_pane(
+                    mut v,
+                    "pane_primary",
+                    current_title,
+                    current_path,
+                    s.split_view,
+                    !s.split_view || s.active_pane == .Primary,
+                    .Primary,
+                    p,
+                    bg_st,
+                    surface_st,
+                    hairline_st,
+                    accent_bar_st,
+                    hdr_st,
+                    hdr_right_st,
+                    active_lbl_st,
+                    muted_st,
+                )
+
+                if s.split_view {
+                    v.rect("pane_divider", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
+                    draw_table_pane(
+                        mut v,
+                        "pane_secondary",
+                        s.secondary_title,
+                        s.secondary_path,
+                        true,
+                        s.active_pane == .Secondary,
+                        .Secondary,
+                        p,
+                        bg_st,
+                        surface_st,
+                        hairline_st,
+                        accent_bar_st,
+                        hdr_st,
+                        hdr_right_st,
+                        active_lbl_st,
+                        muted_st,
+                    )
+                }
+            }
+        }
+
+        explorer.ui.status_bar.draw_status_bar(
+            mut v,
+            p,
+            s.theme,
+            s.item_count,
+            s.selected_count,
+            s.free_space_text,
+        )
+    }
+}
+
+pub fn on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    match msg {
+        .ToggleTheme => {
+            s.theme = s.theme.toggle()
+        }
+        .AddTab => {
+            let id = s.next_tab_id
+            s.next_tab_id = id + 1u64
+            let new_title = "${explorer.core.strings.PLACEHOLDER_DOCUMENTS}"
+            s.tabs.push(TabItem {
+                id,
+                title: new_title,
+                path: QuickAccessId.Documents.path().clone(),
+                quick_access: .Some(.Documents),
+            })
+            s.active_tab_ix = s.tabs.len() - 1u64
+        }
+        .SelectTab { index } => {
+            if index < s.tabs.len() {
+                s.active_tab_ix = index
+            }
+        }
+        .CloseTab { index } => {
+            if s.tabs.len() > 1u64 && index < s.tabs.len() {
+                let _ = s.tabs.try_remove(index)
+                if s.active_tab_ix >= s.tabs.len() {
+                    s.active_tab_ix = s.tabs.len() - 1u64
+                } else if index < s.active_tab_ix {
+                    s.active_tab_ix = s.active_tab_ix - 1u64
+                }
+            }
+        }
+        .ToggleSplitView => {
+            s.split_view = !s.split_view
+            if !s.split_view {
+                s.active_pane = .Primary
+            }
+        }
+        .FocusPane { pane } => {
+            s.active_pane = pane
+        }
+        .SelectQuickAccess { item } => {
+            let ix = active_tab_index(s)
+            if s.tabs.len() > 0u64 {
+                s.tabs[ix].title = item.label().clone()
+                s.tabs[ix].path = item.path().clone()
+                s.tabs[ix].quick_access = .Some(item)
+            }
+        }
+        .NavBack | .NavForward | .NavUp | .NavRefresh | .NewFolder | .Noop => ()
+    }
+    move cmds
+}
