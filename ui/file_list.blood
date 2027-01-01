@@ -131,6 +131,8 @@ pub struct PaneViewData {
     pub display: PaneDisplay
     pub sort: explorer.core.model.SortSpec
     pub entries: [explorer.core.model.FileEntry]
+    pub rel_dirs: [str]
+    pub empty_label: str
     pub rename_index: Option<u64>
     pub rename_draft: str
     pub list_view_h: f32
@@ -255,10 +257,15 @@ pub fn draw_pane<Msg>(
                 },
             ) { mut v =>
                 explorer.ui.icons.icon(mut v, "empty_ico", .Folder, p.text3)
-                v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
+                v.text("empty_label", data.empty_label, muted_st)
             }
         } else {
-            let at = shown_for_height(vlist, data.list_view_h)
+            let at = if vlist.len() == data.entries.len() {
+                shown_for_height(vlist, data.list_view_h)
+            } else {
+                let fallback_vl = make_vlist(data.entries.len(), data.list_view_h)
+                shown_for_height(fallback_vl, data.list_view_h)
+            }
             let end_ix = if at.end < data.entries.len() { at.end } else { data.entries.len() }
             let first_ix = if at.first < end_ix { at.first } else { end_ix }
             v.list("file_list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
@@ -307,7 +314,11 @@ pub fn draw_pane<Msg>(
                                 v.on_key(.Enter, ui.Mods {}, on_rename_done(true))
                                 v.on_key(.Escape, ui.Mods {}, on_rename_done(false))
                             } else {
-                                v.text_box("name", entry.name, .Fill, .Hug, n_st)
+                                v.text("name", entry.name, n_st)
+                                if i < data.rel_dirs.len() && !data.rel_dirs[i].is_empty() {
+                                    v.text("rel_dir", data.rel_dirs[i], type_st)
+                                }
+                                v.rect("name_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
                             }
                         }
                         v.row("cell_mod", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>

@@ -610,3 +610,164 @@ pub layer ShellService.Memory: ShellService {
         log.with { mut l => l.clipboard_texts.push(text.clone()) }
     }
 }
+
+/// Deterministic in-memory watch slot state for headless tests.
+pub struct MemoryWatchState {
+    pub watched: Map<u64, str>
+    pub dirty: Map<u64, bool>
+}
+
+priv fn empty_watch_state() -> MemoryWatchState {
+    MemoryWatchState {
+        watched: Map.new(),
+        dirty: Map.new(),
+    }
+}
+
+priv fn release_mem_watch(move h: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mem_search_tree(
+    data: MemoryFsData,
+    root_path: str,
+    query: str,
+    max_results: u64,
+) -> Vec<explorer.core.search.SearchMatch> fails { explorer.core.model.FsError } {
+    let q = query.trim()
+    if q.is_empty() || max_results == 0 {
+        return []
+    }
+    let root = explorer.core.nav.normalize_path(root_path)
+    if !mem_exists(data, root) {
+        fail mem_err(.NotFound, root, 3u32)
+    }
+    if is_denied(data, root) {
+        fail mem_err(.AccessDenied, root, 5u32)
+    }
+
+    let queue: Vec<str> = [root.clone()]
+    let q_idx: u64 = 0
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let q_bytes = std.bytes.of_str(q)
+    let hits: Vec<explorer.core.search.SearchMatch> = []
+
+    while q_idx < queue.len() {
+        let dir = queue[q_idx].clone()
+        q_idx += 1
+        let entries_res = try mem_list_dir(data, dir)
+        let .Ok(entries) = entries_res else {
+            continue
+        }
+        let rel = explorer.core.search.rel_dir_for(root, dir)
+        for entry in move entries {
+            let is_dir = entry.kind == .Folder
+            let child_path = entry.full_path.clone()
+            let name_bytes = std.bytes.of_str(entry.name)
+            if matcher.score_only(q_bytes.view_of(), name_bytes.view_of()) is .Some(score) {
+                hits.push(explorer.core.search.SearchMatch {
+                    entry,
+                    rel_dir: rel.clone(),
+                    score,
+                })
+            }
+            if is_dir {
+                queue.push(child_path)
+            }
+        }
+    }
+
+    sort_and_cap_matches(move hits, max_results)
+}
+
+/// Default deterministic in-memory `SearchService` over the sample tree.
+pub layer SearchService.Memory: SearchService {
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
+
+    fn search_tree(
+        root_path: str,
+        query: str,
+        max_results: u64,
+    ) -> Vec<explorer.core.search.SearchMatch> fails { explorer.core.model.FsError } {
+        state.with { mut d => try mem_search_tree(d, root_path, query, max_results) }?
+    }
+}
+
+/// Shared stateful in-memory `SearchService` synced with `FsService.MemoryShared`.
+pub layer SearchService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+): SearchService {
+    defer release_mem_fs(move fs)
+
+    fn search_tree(
+        root_path: str,
+        query: str,
+        max_results: u64,
+    ) -> Vec<explorer.core.search.SearchMatch> fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(fs) { mut d =>
+            try mem_search_tree(d, root_path, query, max_results)
+        }?
+    }
+}
+
+priv fn mem_watch_slot(mut w: MemoryWatchState, slot: u64, path: str) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || slot >= 8 {
+        return false
+    }
+    w.watched.insert(slot, norm)
+    w.dirty.insert(slot, false)
+    true
+}
+
+priv fn mem_poll_changed(mut w: MemoryWatchState, slot: u64) -> bool {
+    if !w.watched.contains(slot) {
+        return false
+    }
+    let was_dirty = w.dirty.get_cloned(slot) ?? false
+    if was_dirty {
+        w.dirty.insert(slot, false)
+    }
+    was_dirty
+}
+
+priv fn mem_unwatch_slot(mut w: MemoryWatchState, slot: u64) {
+    let _ = w.watched.remove(slot)
+    let _ = w.dirty.remove(slot)
+}
+
+/// Default deterministic in-memory `WatchService`.
+pub layer WatchService.Memory: WatchService {
+    let state: std.sync.Mutex<MemoryWatchState> = std.sync.Mutex.new(empty_watch_state())
+
+    fn watch_slot(slot: u64, path: str) -> bool {
+        state.with { mut w => mem_watch_slot(mut w, slot, path) }
+    }
+
+    fn poll_changed(slot: u64) -> bool {
+        state.with { mut w => mem_poll_changed(mut w, slot) }
+    }
+
+    fn unwatch_slot(slot: u64) {
+        state.with { mut w => mem_unwatch_slot(mut w, slot) }
+    }
+}
+
+/// Shared stateful in-memory `WatchService` allowing tests to trigger watch refreshes.
+pub layer WatchService.MemoryShared(
+    move watch: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>,
+): WatchService {
+    defer release_mem_watch(move watch)
+
+    fn watch_slot(slot: u64, path: str) -> bool {
+        std.sync.Shared.with_mutex(watch) { mut w => mem_watch_slot(mut w, slot, path) }
+    }
+
+    fn poll_changed(slot: u64) -> bool {
+        std.sync.Shared.with_mutex(watch) { mut w => mem_poll_changed(mut w, slot) }
+    }
+
+    fn unwatch_slot(slot: u64) {
+        std.sync.Shared.with_mutex(watch) { mut w => mem_unwatch_slot(mut w, slot) }
+    }
+}

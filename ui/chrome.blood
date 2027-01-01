@@ -173,6 +173,8 @@ pub struct ToolbarFlags {
     pub can_up: bool
     pub editing_path: bool
     pub split_view: bool
+    pub search_tree: bool
+    pub search_focused: bool
 }
 
 /// Renders the 40 px Navigation Toolbar below the Unified Titlebar.
@@ -183,6 +185,7 @@ pub fn draw_toolbar<Msg>(
     current_path: str,
     flags: ToolbarFlags,
     path_draft: str,
+    search_query: str,
     move on_back: Msg,
     move on_forward: Msg,
     move on_up: Msg,
@@ -192,6 +195,9 @@ pub fn draw_toolbar<Msg>(
     on_path_draft: |move str| -> Msg,
     move on_commit_path: Msg,
     move on_cancel_path: Msg,
+    on_search_draft: |move str| -> Msg,
+    on_search_action: |bool| -> Msg,
+    move on_open_palette: Msg,
     move on_new_folder: Msg,
     move on_toggle_split: Msg,
     move on_toggle_theme: Msg,
@@ -207,8 +213,22 @@ pub fn draw_toolbar<Msg>(
     let crumb_st = v.style(explorer.ui.tokens.style_control(p))
     let path_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
     let path_field_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
-    let placeholder_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+    let mode_lbl = if flags.search_tree { explorer.core.strings.MODE_TREE } else { explorer.core.strings.MODE_DIR }
+    let mode_st = if flags.search_tree { ctrl_active_st } else { ctrl_st }
+    let mode_txt_st = if flags.search_tree {
+        v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
+    } else {
+        v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_medium()))
+    }
+    let search_wrap_st = if flags.search_focused { input_focus_st } else { input_st }
+    let search_hint = if flags.search_tree {
+        explorer.core.strings.SEARCH_SUBFOLDERS
+    } else {
+        explorer.core.strings.FILTER_FOLDER
+    }
     let btn_text_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
+    let keycap_st = v.style(explorer.ui.tokens.style_keycap(p))
+    let keycap_txt_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
 
     let split_st = if flags.split_view { ctrl_active_st } else { ctrl_border_st }
     let split_ink = if flags.split_view { p.accent_ink } else { p.text2 }
@@ -307,16 +327,51 @@ pub fn draw_toolbar<Msg>(
             v.row(
                 "filter_box",
                 ui.Box {
-                    w: ui.Sizing.fixed(explorer.ui.tokens.FILTER_W),
+                    w: ui.Sizing.fixed(explorer.ui.tokens.SEARCH_W),
                     h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
-                    gap: explorer.ui.tokens.SPACE_2,
+                    gap: explorer.ui.tokens.SPACE_1,
                     align: .Center,
-                    style: input_st,
+                    style: search_wrap_st,
+                    pad: ui.Insets { left: explorer.ui.tokens.SPACE_2, right: 2.0, top: 0.0, bottom: 0.0 },
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "flt_ico", .Search, if flags.search_tree { p.accent_ink } else { p.text3 })
+                let search_spec = ui.FieldSpec {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 4.0),
+                    style: path_field_st,
+                    font: .Some(explorer.ui.tokens.font_meta()),
+                }
+                v.field("search_input", search_hint, search_query, search_spec, on_search_draft)
+                v.on_key(.Escape, ui.Mods {}, on_search_action(false))
+                v.row(
+                    "search_mode_btn",
+                    ui.Box {
+                        w: ui.Sizing.fixed(explorer.ui.tokens.MODE_BADGE_W),
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 6.0),
+                        align: .Center,
+                        justify: .Center,
+                        style: mode_st,
+                    },
+                ) { mut v =>
+                    v.on_click(on_search_action(true))
+                    v.text("lbl", mode_lbl, mode_txt_st)
+                }
+            }
+
+            v.row(
+                "btn_palette",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    align: .Center,
+                    justify: .Center,
+                    style: keycap_st,
                     pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
                 },
             ) { mut v =>
-                explorer.ui.icons.icon(mut v, "flt_ico", .Search, p.text3)
-                v.text("flt_hint", explorer.core.strings.FILTER_FOLDER, placeholder_st)
+                v.on_click(move on_open_palette)
+                v.text("lbl", "Ctrl+K", keycap_txt_st)
             }
 
             draw_icon_button(mut v, "btn_new_folder", .FolderPlus, p.text2, ctrl_border_st, true, move on_new_folder)

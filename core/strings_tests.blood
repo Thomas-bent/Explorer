@@ -82,12 +82,26 @@ priv fn all_strings() -> Vec<str> {
         COPIED_PATH,
         DEFAULT_NEW_FOLDER,
         DEFAULT_NEW_FILE,
+        MODE_DIR,
+        MODE_TREE,
+        INSTANT_FILTER,
+        RECURSIVE_SEARCH,
+        SEARCHING,
+        PALETTE_PLACEHOLDER,
+        NO_MATCHING_ITEMS,
+        NO_MATCHING_COMMANDS,
+        PALETTE_TOGGLE_SPLIT,
+        PALETTE_TOGGLE_THEME,
+        PALETTE_TOGGLE_TREE,
+        PALETTE_JUMP_TO,
+        WATCH_ACTIVE,
+        WATCH_PAUSED,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 64
+    assert entries.len() == 78
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

@@ -1,0 +1,160 @@
+/// Flat Graphite Steel `Ctrl+K` quick-jump and command palette overlay.
+namespace explorer.ui.palette
+
+/// Live state for the open command palette overlay.
+@derive(Eq, Show)
+pub struct PaletteState {
+    pub query: str
+    pub items: Vec<explorer.core.search.PaletteItem>
+    pub selected_ix: u64
+}
+
+pub fn PaletteState.open(
+    folders: [explorer.core.model.KnownFolder],
+    drives: [explorer.core.model.DriveInfo],
+    split_view: bool,
+) -> PaletteState {
+    PaletteState {
+        query: "",
+        items: explorer.core.search.build_palette_items(folders, drives, split_view),
+        selected_ix: 0u64,
+    }
+}
+
+/// Renders the centered `Ctrl+K` quick-jump and command palette modal overlay.
+pub fn draw_palette<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    state: PaletteState,
+    on_query: |move str| -> Msg,
+    on_key_nav: |i64| -> Msg,
+    on_execute: |u64| -> Msg,
+    on_dismiss: |bool| -> Msg,
+) {
+    let scrim_st = v.style(explorer.ui.tokens.style_modal_scrim())
+    let panel_st = v.style(explorer.ui.tokens.style_palette_panel(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let keycap_st = v.style(explorer.ui.tokens.style_keycap(p))
+    let input_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_body()))
+    let item_st = v.style(explorer.ui.tokens.style_menu_item(p))
+    let item_act_st = v.style(explorer.ui.tokens.style_palette_item_active(p))
+    let text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let hint_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+
+    v.col(
+        "palette_scrim",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Start,
+            style: scrim_st,
+            pad: ui.Insets { left: 0.0, top: 88.0, right: 0.0, bottom: 0.0 },
+        },
+    ) { mut v =>
+        v.on_click(on_dismiss(false))
+        v.key(.Escape, ui.Mods {}, on_dismiss(true))
+        v.key(.Up, ui.Mods {}, on_key_nav(-1))
+        v.key(.Down, ui.Mods {}, on_key_nav(1))
+        v.key(.Enter, ui.Mods {}, on_execute(state.selected_ix))
+
+        v.col(
+            "palette_panel",
+            ui.Box {
+                w: ui.Sizing.fixed(explorer.ui.tokens.PALETTE_W),
+                h: .Hug,
+                style: panel_st,
+            },
+        ) { mut v =>
+            v.row(
+                "palette_header",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(44.0),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "pal_ico", .Search, p.accent_ink)
+                let spec = ui.FieldSpec {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(28.0),
+                    style: input_st,
+                    font: .Some(explorer.ui.tokens.font_body()),
+                }
+                v.field("palette_input", explorer.core.strings.PALETTE_PLACEHOLDER, state.query, spec, on_query)
+                v.on_key(.Up, ui.Mods {}, on_key_nav(-1))
+                v.on_key(.Down, ui.Mods {}, on_key_nav(1))
+                v.on_key(.Enter, ui.Mods {}, on_execute(state.selected_ix))
+                v.on_key(.Escape, ui.Mods {}, on_dismiss(true))
+                v.row(
+                    "esc_cap",
+                    ui.Box {
+                        w: .Hug,
+                        h: ui.Sizing.fixed(20.0),
+                        align: .Center,
+                        justify: .Center,
+                        style: keycap_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_1, 0.0),
+                    },
+                ) { mut v =>
+                    v.text("lbl", "Esc", hint_st)
+                }
+            }
+
+            v.rect("pal_rule", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+            v.col(
+                "palette_list",
+                ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: 2.0,
+                    pad: ui.Insets.all(explorer.ui.tokens.SPACE_2),
+                },
+            ) { mut v =>
+                if state.items.len() == 0u64 {
+                    v.row(
+                        "pal_empty",
+                        ui.Box {
+                            w: .Fill,
+                            h: ui.Sizing.fixed(explorer.ui.tokens.PALETTE_ROW_H),
+                            align: .Center,
+                            justify: .Center,
+                        },
+                    ) { mut v =>
+                        v.text("lbl", explorer.core.strings.NO_MATCHING_COMMANDS, muted_st)
+                    }
+                } else {
+                    let max_show: u64 = if state.items.len() < 10u64 { state.items.len() } else { 10u64 }
+                    for i in 0..max_show {
+                        let item = state.items[i]
+                        let is_sel = i == state.selected_ix
+                        let r_st = if is_sel { item_act_st } else { item_st }
+                        v.row_at(
+                            "pal_item",
+                            i,
+                            ui.Box {
+                                w: .Fill,
+                                h: ui.Sizing.fixed(explorer.ui.tokens.PALETTE_ROW_H),
+                                gap: explorer.ui.tokens.SPACE_2,
+                                align: .Center,
+                                style: r_st,
+                                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                            },
+                        ) { mut v =>
+                            v.on_click(on_execute(i))
+                            v.text("lbl", item.label, text_st)
+                            v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                            if !item.hint.is_empty() {
+                                v.text("hint", item.hint, hint_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -825,3 +825,86 @@ int32_t explorer_win_set_clipboard_text(const uint8_t *text_utf8, size_t text_le
     CloseClipboard();
     return 0;
 }
+
+#define EXPLORER_MAX_WATCH_SLOTS 8
+static SRWLOCK g_watch_lock = SRWLOCK_INIT;
+static HANDLE g_watch_handles[EXPLORER_MAX_WATCH_SLOTS] = {0};
+
+static void close_watch_slot_locked(uint32_t slot) {
+    HANDLE h = g_watch_handles[slot];
+    if (h && h != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(h);
+    }
+    g_watch_handles[slot] = NULL;
+}
+
+// Starts or retargets a non-blocking directory watcher for `slot` (0..7).
+// Closes any prior handle in `slot` cleanly. Returns 1 on success, 0 on error.
+int32_t explorer_win_watch_slot(uint32_t slot, const uint8_t *path_utf8, size_t path_len) {
+    if (slot >= EXPLORER_MAX_WATCH_SLOTS || !path_utf8 || path_len == 0) {
+        return 0;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        return 0;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HANDLE h = FindFirstChangeNotificationW(
+        wpath,
+        FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_SIZE
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+    );
+    SetThreadErrorMode(old_mode, NULL);
+    free(wpath);
+
+    AcquireSRWLockExclusive(&g_watch_lock);
+    close_watch_slot_locked(slot);
+    if (h != INVALID_HANDLE_VALUE && h != NULL) {
+        g_watch_handles[slot] = h;
+        ReleaseSRWLockExclusive(&g_watch_lock);
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&g_watch_lock);
+    return 0;
+}
+
+// Non-blocking poll for directory changes on `slot`. Re-arms when signaled.
+// Returns 1 if a change occurred since last poll, 0 otherwise.
+int32_t explorer_win_watch_poll(uint32_t slot) {
+    if (slot >= EXPLORER_MAX_WATCH_SLOTS) {
+        return 0;
+    }
+    int32_t changed = 0;
+    AcquireSRWLockExclusive(&g_watch_lock);
+    HANDLE h = g_watch_handles[slot];
+    if (h && h != INVALID_HANDLE_VALUE) {
+        for (int i = 0; i < 4; i++) {
+            DWORD r = WaitForSingleObject(h, 0);
+            if (r == WAIT_OBJECT_0) {
+                changed = 1;
+                if (!FindNextChangeNotification(h)) {
+                    close_watch_slot_locked(slot);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_watch_lock);
+    return changed;
+}
+
+// Closes the directory watcher handle in `slot`, if any.
+void explorer_win_watch_close(uint32_t slot) {
+    if (slot >= EXPLORER_MAX_WATCH_SLOTS) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_watch_lock);
+    close_watch_slot_locked(slot);
+    ReleaseSRWLockExclusive(&g_watch_lock);
+}

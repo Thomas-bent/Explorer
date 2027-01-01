@@ -1,0 +1,27 @@
+namespace explorer.win32
+
+/// Starts or retargets a non-blocking directory watcher for `slot` (0..7).
+pub fn watch_slot(slot: u64, path: str) -> bool needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || slot >= 8 {
+        return false
+    }
+    let bytes = std.bytes.of_str(norm)
+    WinFsSys.watch_slot_raw(slot.to_u32(), bytes.view_of()) != 0
+}
+
+/// Non-blocking poll checking whether `slot` saw filesystem changes since last poll.
+pub fn poll_changed(slot: u64) -> bool needs { WinFsSys } {
+    if slot >= 8 {
+        return false
+    }
+    WinFsSys.watch_poll_raw(slot.to_u32()) != 0
+}
+
+/// Closes any watcher handle associated with `slot`.
+pub fn unwatch_slot(slot: u64) needs { WinFsSys } {
+    if slot >= 8 {
+        return
+    }
+    WinFsSys.watch_close_raw(slot.to_u32())
+}

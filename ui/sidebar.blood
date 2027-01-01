@@ -96,6 +96,8 @@ pub fn draw_sidebar<Msg>(
     active_path: str,
     known_folders: [explorer.core.model.KnownFolder],
     drives: [explorer.core.model.DriveInfo],
+    watch_active: bool,
+    watch_refresh_count: u64,
     on_navigate: |str| -> Msg,
 ) {
     let sidebar_st = v.style(explorer.ui.tokens.style_sidebar(p))
@@ -109,7 +111,16 @@ pub fn draw_sidebar<Msg>(
     let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
     let track_st = v.style(explorer.ui.tokens.style_drive_track(p))
     let fill_st = v.style(explorer.ui.tokens.style_drive_fill(p))
-    let dot_st = v.style(explorer.ui.tokens.style_positive_dot(p))
+    let dot_st = if watch_active {
+        v.style(explorer.ui.tokens.style_positive_dot(p))
+    } else {
+        v.style(explorer.ui.tokens.style_idle_dot(p))
+    }
+    let watch_status_label = if watch_active {
+        explorer.core.strings.WATCH_ACTIVE
+    } else {
+        explorer.core.strings.WATCH_PAUSED
+    }
     let footer_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
 
     let inner_w = explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.HAIRLINE_W
@@ -173,6 +184,12 @@ pub fn draw_sidebar<Msg>(
                 v.row("live_watch", ui.Box { h: ui.Sizing.fixed(24.0), gap: explorer.ui.tokens.SPACE_2, align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
                     v.rect("lw_dot", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.STATUS_DOT_SIZE), h: ui.Sizing.fixed(explorer.ui.tokens.STATUS_DOT_SIZE), style: dot_st })
                     v.text("lw_label", explorer.core.strings.LIVE_WATCH, footer_st)
+                    v.rect("lw_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                    if watch_refresh_count > 0u64 {
+                        v.text("lw_count", "${watch_refresh_count}", meta_tab_st)
+                    } else {
+                        v.text("lw_state", watch_status_label, meta_tab_st)
+                    }
                 }
             }
         }

@@ -1,0 +1,86 @@
+namespace explorer.core.search
+
+priv fn mk_entry(name: str) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: "C:\\proj\\$name",
+        kind: .File,
+        size_bytes: 100,
+        modified_unix_s: 1735689600,
+        extension: explorer.core.nav.file_extension_lower(name, .File),
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+test "fuzzy_score ranks exact and prefix ahead of scattered subsequence" {
+    assert fuzzy_score("main.blood", "") == .Some(0)
+    assert fuzzy_score("main.blood", "zzz") == .None
+
+    let .Some(exact) = fuzzy_score("main", "main") else { assert false; return }
+    let .Some(prefix) = fuzzy_score("main.blood", "main") else { assert false; return }
+    let .Some(subseq) = fuzzy_score("my_awesome_index_note.txt", "main") else { assert false; return }
+    assert exact >= prefix
+    assert prefix > subseq
+}
+
+test "filter_entries preserves order on empty query and ranks matches" {
+    let entries = [
+        mk_entry("my_awesome_index_note.txt"),
+        mk_entry("package.blood"),
+        mk_entry("main.blood"),
+        mk_entry("README.md"),
+    ]
+    let all = filter_entries(entries, "   ")
+    assert all.len() == 4
+    assert all[0].name == "my_awesome_index_note.txt"
+
+    let matched = filter_entries(entries, "main")
+    assert matched.len() == 2
+    assert matched[0].name == "main.blood"
+    assert matched[1].name == "my_awesome_index_note.txt"
+
+    assert filter_entries(entries, "notfoundxyz").is_empty()
+}
+
+test "rel_dir_for formats relative subfolder hints" {
+    assert rel_dir_for("C:\\proj", "C:\\proj") == ""
+    assert rel_dir_for("C:\\proj", "C:\\proj\\src\\ui") == "\\src\\ui"
+    assert rel_dir_for("C:\\", "C:\\Users\\dev") == "\\Users\\dev"
+    assert rel_dir_for("C:\\", "C:\\") == ""
+}
+
+test "command palette builds actions, folders, drives and filters by label or hint" {
+    let folders = [
+        explorer.core.model.KnownFolder {
+            label: "Projects",
+            path: "C:\\Users\\dev\\Documents\\projects",
+            icon_key: "folder",
+        },
+    ]
+    let drives = [
+        explorer.core.model.DriveInfo {
+            root_path: "D:\\",
+            label: "Data",
+            free_bytes: 500u64 * 1024u64 * 1024u64 * 1024u64,
+            total_bytes: 1000u64 * 1024u64 * 1024u64 * 1024u64,
+        },
+    ]
+    let items_single = build_palette_items(folders, drives, false)
+    let items_split = build_palette_items(folders, drives, true)
+    assert items_split.len() == items_single.len() + 1
+
+    let split_hits = filter_palette_items(items_single, "split")
+    assert !split_hits.is_empty()
+    assert split_hits[0].action == .ToggleSplitView
+
+    let path_hits = filter_palette_items(items_single, "projects")
+    assert !path_hits.is_empty()
+    assert path_hits[0].action == .JumpToPath { path: "C:\\Users\\dev\\Documents\\projects" }
+
+    let drive_hits = filter_palette_items(items_single, "data")
+    assert !drive_hits.is_empty()
+    assert drive_hits[0].action == .JumpToPath { path: "D:\\" }
+
+    assert filter_palette_items(items_single, "zzzz_nope").is_empty()
+}

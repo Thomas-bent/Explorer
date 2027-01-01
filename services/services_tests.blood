@@ -153,3 +153,70 @@ test "live win32 file ops roundtrip in isolated temp dir" {
         assert !FsService.exists(sub)
     }
 }
+
+test "memory search finds nested matches, skips denied dirs, and respects max_results" {
+    provide { SearchService.Memory } {
+        let hits = SearchService.search_tree("C:\\Users\\dev\\Documents\\projects", "blood", 20)?
+        assert hits.len() >= 4
+        let found_listing = false
+        for hit in hits {
+            if hit.entry.name == "listing.blood" {
+                found_listing = true
+                assert hit.rel_dir == "\\explorer\\core"
+            }
+        }
+        assert found_listing
+
+        let capped = SearchService.search_tree("C:\\Users\\dev\\Documents\\projects", "blood", 2)?
+        assert capped.len() == 2
+
+        let empty = SearchService.search_tree("C:\\Users\\dev\\Documents\\projects", "   ", 10)?
+        assert empty.is_empty()
+
+        // Root C:\ includes Restricted (AccessDenied); search skips it gracefully.
+        let root_hits = SearchService.search_tree("C:\\", "readme", 10)?
+        assert !root_hits.is_empty()
+    }
+}
+
+test "memory watch slot polls dirty flag and resets after poll" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let w_a = backend.watch_handle()
+    provide { WatchService.MemoryShared(move w_a) } {
+        assert WatchService.watch_slot(0, "C:\\Users\\dev\\Documents")
+        assert !WatchService.poll_changed(0)
+
+        backend.mark_slot_changed(0)
+        assert WatchService.poll_changed(0)
+        assert !WatchService.poll_changed(0)
+
+        WatchService.unwatch_slot(0)
+        backend.mark_slot_changed(0)
+        assert !WatchService.poll_changed(0)
+    }
+}
+
+test "live win32 watch detects file creation and cleans up handle" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, FsService.Live, SearchService.Live, WatchService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-watch-")?
+        defer tmp.close()?
+        let root = tmp.path().clone()
+        let nested = explorer.core.nav.join_path(root, "sub")
+        let target = explorer.core.nav.join_path(nested, "needle.blood")
+
+        FsService.create_dir(nested)?
+        assert WatchService.watch_slot(0, root)
+        defer WatchService.unwatch_slot(0)
+
+        let created = explorer.core.nav.join_path(root, "trigger.txt")
+        FsService.create_file(created)?
+        assert WatchService.poll_changed(0)
+
+        FsService.create_file(target)?
+        let hits = SearchService.search_tree(root, "needle", 10)?
+        assert hits.len() == 1
+        assert hits[0].entry.name == "needle.blood"
+        assert hits[0].rel_dir == "\\sub"
+    }
+}

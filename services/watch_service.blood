@@ -1,0 +1,23 @@
+namespace explorer.services
+
+/// Service boundary for lightweight non-blocking directory change notifications.
+pub service WatchService {
+    fn watch_slot(slot: u64, path: str) -> bool
+    fn poll_changed(slot: u64) -> bool
+    fn unwatch_slot(slot: u64)
+}
+
+/// Live Windows watch layer backed by `FindFirstChangeNotificationW`.
+pub layer WatchService.Live: WatchService needs { explorer.win32.WinFsSys } {
+    fn watch_slot(slot: u64, path: str) -> bool {
+        explorer.win32.watch_slot(slot, path)
+    }
+
+    fn poll_changed(slot: u64) -> bool {
+        explorer.win32.poll_changed(slot)
+    }
+
+    fn unwatch_slot(slot: u64) {
+        explorer.win32.unwatch_slot(slot)
+    }
+}
