@@ -50,6 +50,7 @@ pub struct AppConfig {
     pub col_modified_w: f32 = 136.0
     pub col_type_w: f32 = 104.0
     pub col_size_w: f32 = 88.0
+    pub preview_open: bool = false
 }
 
 /// Default clean configuration for first launch or corrupt-config fallback.
@@ -70,6 +71,7 @@ pub fn AppConfig.default() -> AppConfig {
         col_modified_w: 136.0,
         col_type_w: 104.0,
         col_size_w: 88.0,
+        preview_open: false,
     }
 }
 

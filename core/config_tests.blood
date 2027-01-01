@@ -121,4 +121,8 @@ test "column widths clamp safely, persist, and decode v0.2.1 JSON without new ke
     assert legacy.window_w == 1280.0
     let legacy_cols = column_widths_from_config(legacy)
     assert legacy_cols == ColumnWidths.default()
+    assert !legacy.preview_open
+
+    let with_prev = AppConfig { preview_open: true, ..AppConfig.default() }
+    assert decode_config(encode_config(with_prev)).preview_open
 }

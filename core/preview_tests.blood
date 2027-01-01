@@ -1,0 +1,72 @@
+namespace explorer.core.preview
+
+test "extension classification covers common images and text" {
+    assert is_image_extension("png")
+    assert is_image_extension("JPG")
+    assert is_image_extension("webp")
+    assert !is_image_extension("exe")
+
+    assert is_text_extension("blood")
+    assert is_text_extension("MD")
+    assert is_text_extension("json")
+    assert !is_text_extension("zip")
+}
+
+test "extract_text_preview strips CR, caps lines, truncates long UTF-8 lines, rejects binary" {
+    let sample = std.bytes.of_str("line one\r\nline two\ncafé résumé ok\nline four\n")
+    let .Some((lines, total, trunc)) = extract_text_preview(sample.view_of(), 3, 6) else {
+        assert false
+        return
+    }
+    assert total == 4
+    assert trunc
+    assert lines.len() == 3
+    assert lines[0] == "line o"
+    assert lines[1] == "line t"
+    assert lines[2] == "café r"
+
+    let nul_bytes: [u8; 4] = [0x61u8, 0x00u8, 0x62u8, 0x63u8]
+    assert extract_text_preview(nul_bytes, 10, 80) == .None
+}
+
+test "format_hex_header produces compact uppercase hex pairs" {
+    let bytes: [u8; 6] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8]
+    assert format_hex_header(bytes, 4) == "89 50 4E 47"
+    assert format_hex_header(bytes, 32) == "89 50 4E 47 0D 0A"
+    assert format_hex_header([], 32) == ""
+}
+
+test "fit_image_box preserves aspect ratio without upscaling" {
+    assert fit_image_box(0u32, 100u32, 200.0, 200.0) == (0.0, 0.0)
+    // Smaller image stays native size.
+    assert fit_image_box(64u32, 32u32, 256.0, 196.0) == (64.0, 32.0)
+    // Wide image fits width.
+    let (w1, h1) = fit_image_box(1000u32, 500u32, 250.0, 200.0)
+    assert w1 == 250.0
+    assert h1 == 125.0
+    // Tall image fits height.
+    let (w2, h2) = fit_image_box(400u32, 800u32, 250.0, 200.0)
+    assert w2 == 100.0
+    assert h2 == 200.0
+}
+
+test "decode_image_preview decodes and downscales a real PNG via image pkg" {
+    // Encode a small 4x2 solid PNG using image.png_encode and roundtrip it.
+    let src = image.Image {
+        w: 4u32,
+        h: 2u32,
+        pixels: Vec.filled(4u64 * 2u64 * 4u64, 0xAAu8),
+    }
+    let png = image.png_encode(src)?
+    let .Some((w, h, tw, th, rgba, fmt)) = decode_image_preview(png.view_of(), 2u32) else {
+        assert false
+        return
+    }
+    assert w == 4u32
+    assert h == 2u32
+    assert tw == 2u32
+    assert th == 1u32
+    assert fmt == "PNG"
+    // Downscaled to max_dim=2 -> 2x1 -> 8 RGBA bytes matching (tw, th).
+    assert rgba.len() == tw.to_u64() * th.to_u64() * 4u64
+}

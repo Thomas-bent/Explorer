@@ -982,3 +982,98 @@ pub layer ConfigService.MemoryShared(
         true
     }
 }
+
+priv fn sample_image_rgba_16() -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled(16u64 * 16u64 * 4u64, 255u8)
+    for y in 0u64..16u64 {
+        for x in 0u64..16u64 {
+            let off = (y * 16u64 + x) * 4u64
+            let accent = ((x / 4u64) + (y / 4u64)) % 2u64 == 0u64
+            if accent {
+                px[off] = 0x4Cu8
+                px[off + 1u64] = 0x8Du8
+                px[off + 2u64] = 0xFFu8
+            } else {
+                px[off] = 0x23u8
+                px[off + 1u64] = 0x23u8
+                px[off + 2u64] = 0x25u8
+            }
+            px[off + 3u64] = 255u8
+        }
+    }
+    px
+}
+
+priv fn mem_load_preview(
+    data: MemoryFsData,
+    entry: explorer.core.model.FileEntry,
+) -> explorer.core.preview.PreviewData {
+    if entry.kind == .Folder {
+        let listed = try mem_list_dir(data, entry.full_path)
+        let kind: explorer.core.preview.PreviewKind = match listed {
+            .Ok(entries) => folder_preview_from_entries(entries.view_of()),
+            .Err(err) => {
+                let msg = if err.kind == .AccessDenied {
+                    explorer.core.strings.ACCESS_DENIED
+                } else {
+                    explorer.core.strings.READ_ERROR
+                }
+                .Error { message: msg }
+            },
+        }
+        return explorer.core.preview.PreviewData.from_entry(entry, move kind)
+    }
+    if explorer.core.preview.is_image_extension(entry.extension) {
+        return explorer.core.preview.PreviewData.from_entry(
+            entry,
+            .Image {
+                width: 16u32,
+                height: 16u32,
+                tex_w: 16u32,
+                tex_h: 16u32,
+                rgba: sample_image_rgba_16(),
+                format: "PNG",
+            },
+        )
+    }
+    if explorer.core.preview.is_text_extension(entry.extension) {
+        let lines: Vec<str> = if entry.name == "main.blood" {
+            ["namespace explorer", "", "pub fn main() -> u8 {", "    0u8", "}"]
+        } else if entry.name == "TODO.md" {
+            ["# Tasks", "- Ship preview pane", "- Keep UI crisp"]
+        } else if entry.name == ".env" {
+            ["MODE=development"]
+        } else {
+            ["// Sample preview for ${entry.name}", "ok"]
+        }
+        let n = lines.len()
+        return explorer.core.preview.PreviewData.from_entry(
+            entry,
+            .Text { lines: move lines, total_lines: n, truncated: false },
+        )
+    }
+    explorer.core.preview.PreviewData.from_entry(
+        entry,
+        .Binary { header_hex: "4D 5A 90 00 03 00 00 00" },
+    )
+}
+
+/// Default deterministic in-memory `PreviewService`.
+pub layer PreviewService.Memory: PreviewService {
+    let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
+
+    fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
+        state.with { mut d => mem_load_preview(d, entry) }
+    }
+}
+
+/// Shared stateful in-memory `PreviewService` reading live folder counts from `MemoryBackend`.
+pub layer PreviewService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+): PreviewService {
+    defer release_mem_fs(move fs)
+
+    fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
+        std.sync.Shared.with_mutex(fs) { mut d => mem_load_preview(d, entry) }
+    }
+}

@@ -189,6 +189,7 @@ pub struct ToolbarFlags {
     pub can_up: bool
     pub editing_path: bool
     pub split_view: bool
+    pub preview_open: bool
     pub search_tree: bool
     pub search_focused: bool
 }
@@ -217,6 +218,7 @@ pub fn draw_toolbar<Msg>(
     move on_open_palette: Msg,
     move on_new_folder: Msg,
     move on_toggle_split: Msg,
+    move on_toggle_preview: Msg,
     move on_toggle_theme: Msg,
 ) {
     let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
@@ -250,6 +252,8 @@ pub fn draw_toolbar<Msg>(
 
     let split_st = if flags.split_view { ctrl_active_st } else { ctrl_border_st }
     let split_ink = if flags.split_view { p.accent_ink } else { p.text2 }
+    let preview_st = if flags.preview_open { ctrl_active_st } else { ctrl_border_st }
+    let preview_ink = if flags.preview_open { p.accent_ink } else { p.text2 }
     let next_theme_label = theme.toggle().label()
     let theme_icon: explorer.ui.icons.Icon = match theme {
         .Dark => .Sun
@@ -414,6 +418,22 @@ pub fn draw_toolbar<Msg>(
                 v.on_click(move on_toggle_split)
                 explorer.ui.icons.icon(mut v, "ico", .Split, split_ink)
                 v.text("lbl", explorer.core.strings.SPLIT_VIEW, btn_text_st)
+            }
+
+            v.row(
+                "btn_preview",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                    gap: explorer.ui.tokens.SPACE_1,
+                    align: .Center,
+                    style: preview_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                v.on_click(move on_toggle_preview)
+                explorer.ui.icons.icon(mut v, "ico", .Preview, preview_ink)
+                v.text("lbl", explorer.core.strings.PREVIEW_PANE, btn_text_st)
             }
 
             v.row(

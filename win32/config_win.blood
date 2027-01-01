@@ -30,3 +30,20 @@ pub fn write_file_atomic(path: str, text: str) -> bool needs { WinFsSys } {
     let data_b = std.bytes.of_str(text)
     WinFsSys.write_file_atomic_raw(path_b.view_of(), data_b.view_of()) == 0
 }
+
+/// Reads at most `max_bytes` from the beginning of `path` safely.
+pub fn read_file_head(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || max_bytes == 0 {
+        return .None
+    }
+    let path_b = std.bytes.of_str(norm)
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let out_len: u64 = 0
+    let rc = WinFsSys.read_file_head_raw(path_b.view_of(), mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc != 0 {
+        return .None
+    }
+    buf.truncate(out_len)
+    .Some(move buf)
+}

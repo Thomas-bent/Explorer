@@ -1,5 +1,35 @@
 namespace explorer
 
+priv fn sync_preview_texture(mut sh: ui.Window, mut s: explorer.ui.shell.ShellState) needs { ui.WindowHost } {
+    if !s.preview_dirty_upload {
+        return
+    }
+    s.preview_dirty_upload = false
+    match s.preview.kind {
+        .Image { tex_w, tex_h, rgba, .. } => {
+            let tw = tex_w.to_u64()
+            let th = tex_h.to_u64()
+            if tw > 0u64 && th > 0u64 && rgba.len() == tw * th * 4u64 {
+                s.preview_image_id = sh.replace_image(
+                    s.preview_image_id,
+                    rgba.view_of(),
+                    tw,
+                    th,
+                )
+            } else if !s.preview_image_id.is_none() {
+                sh.release_image(s.preview_image_id)
+                s.preview_image_id = ui.ImageId.none()
+            }
+        }
+        _ => {
+            if !s.preview_image_id.is_none() {
+                sh.release_image(s.preview_image_id)
+                s.preview_image_id = ui.ImageId.none()
+            }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.Unsafe,
@@ -11,6 +41,7 @@ pub fn main() -> u8 {
         explorer.services.WatchService.Live,
         explorer.services.WindowChromeService.Live,
         explorer.services.ConfigService.Live,
+        explorer.services.PreviewService.Live,
         ui.WindowHost,
     } {
         let boot_cfg = explorer.services.ConfigService.load_config()
@@ -38,13 +69,34 @@ pub fn main() -> u8 {
         let boot_cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
         boot_cmds.after(std.time.millis(350), .WatchTick)
         ui.dispatch_enqueue(mut scene, move boot_cmds)
-        sh.run_with(
-            mut scene,
-            mut state,
-            16u64,
-            explorer.ui.shell.draw,
-            |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
-        )
+        let ev = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let text = ui.OutlineText {}
+        defer {
+            if !state.preview_image_id.is_none() {
+                sh.release_image(state.preview_image_id)
+                state.preview_image_id = ui.ImageId.none()
+            }
+        }
+        loop {
+            if !sh.is_open() { break }
+            let quit = sh.poll_inputs_with(
+                16u64,
+                mut ev,
+                mut scene,
+                mut state,
+                text,
+                explorer.ui.shell.draw,
+                |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
+            )
+            if quit { break }
+            sync_preview_texture(mut sh, mut state)
+            let kind = scene.step_host_with(state, mut sh, explorer.ui.shell.draw)
+            let active = scene.wants_frame()
+            if !(kind is .Idle) || sh.has_pending_submit() {
+                let _ = sh.present(mut scene, kind, active)
+            }
+            if sh.is_open() { let _ = sh.set_cursor(scene.cursor()) }
+        }
         0u8
     }
 }

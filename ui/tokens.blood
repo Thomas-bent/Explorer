@@ -85,6 +85,9 @@ pub const COL_TYPE_W: f32 = 104.0
 pub const COL_SIZE_W: f32 = 88.0
 pub const COL_RESIZE_HANDLE_W: f32 = 6.0
 pub const COL_NAME_MIN_W: f32 = 160.0
+pub const PREVIEW_PANE_W: f32 = 288.0
+pub const PREVIEW_IMG_MAX_W: f32 = 256.0
+pub const PREVIEW_IMG_MAX_H: f32 = 196.0
 pub const CONTEXT_MENU_W: f32 = 228.0
 pub const CONTEXT_MENU_ROW_H: f32 = 32.0
 pub const CONFIRM_DIALOG_W: f32 = 360.0
@@ -212,6 +215,10 @@ pub fn font_caption_medium() -> ui.Font {
 
 pub fn font_caption_tabular() -> ui.Font {
     ui.Font { tabular_digits: true, ..ui.Font.sized(FONT_CAPTION_PT, ui.FACE_REGULAR) }
+}
+
+pub fn font_mono_preview() -> ui.Font {
+    ui.Font.sized(FONT_CAPTION_PT, ui.FACE_TABULAR_MONO)
 }
 
 // --- Layer 3: Reusable flat solid ui.Style builders ---
@@ -451,6 +458,24 @@ pub fn style_col_resize_bar(p: Palette) -> ui.Style {
 
 pub fn style_col_resize_bar_active(p: Palette) -> ui.Style {
     ui.Style { bg: .Some(p.accent) }
+}
+
+pub fn style_preview_box(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_preview_image_frame(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline_strong),
+        radius: RADIUS_KEYCAP,
+    }
 }
 
 pub fn style_menu_backdrop() -> ui.Style {

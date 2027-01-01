@@ -17,6 +17,7 @@ pub enum Icon {
     Plus
     Close
     Split
+    Preview
     Moon
     Sun
     Drive
@@ -125,6 +126,10 @@ priv fn draw_icon_paths(mut c: ui.canvas.Ctx, icon: Icon, color: ui.Color) {
         .Split => {
             stroke_rect(mut c, 2.5, 3.5, 11.0, 9.0, st)
             c.line(pt(8.0, 3.5), pt(8.0, 12.5), st)
+        }
+        .Preview => {
+            stroke_rect(mut c, 2.5, 3.5, 11.0, 9.0, st)
+            c.line(pt(10.0, 3.5), pt(10.0, 12.5), st)
         }
         .Moon => {
             c.arc(pt(8.5, 8.0), 4.6, 0.85, 5.45, st)
