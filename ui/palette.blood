@@ -13,6 +13,7 @@ pub struct PaletteFlags {
 pub enum UiPaletteAction {
     Core { action: explorer.core.search.PaletteAction }
     ToggleHidden
+    TogglePreview
     OpenTerminal
     RevealInExplorer
     ShowProperties
@@ -62,6 +63,11 @@ pub fn build_ui_palette_items(
         label: if flags.show_hidden { explorer.core.strings.HIDE_HIDDEN } else { explorer.core.strings.SHOW_HIDDEN },
         hint: "Ctrl+H",
         action: .ToggleHidden,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.TOGGLE_PREVIEW,
+        hint: "Alt+P",
+        action: .TogglePreview,
     })
     out.push(UiPaletteItem {
         label: explorer.core.strings.OPEN_IN_TERMINAL,

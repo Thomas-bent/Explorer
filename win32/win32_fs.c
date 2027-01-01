@@ -1381,3 +1381,48 @@ int32_t explorer_win_reveal_in_explorer(const uint8_t *path_utf8, size_t path_le
     }
     return 0;
 }
+
+// Reads up to out_cap bytes from the start of path_utf8 (sharing read/write/delete).
+// Returns 0 on success (*out_len = bytes read), 1 on failure.
+int32_t explorer_win_read_file_head(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!path_utf8 || path_len == 0 || !out_buf || out_cap == 0) {
+        return 1;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HANDLE h = CreateFileW(
+        wpath,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    DWORD chunk = (out_cap > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (DWORD)out_cap;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, out_buf, chunk, &got, NULL);
+    CloseHandle(h);
+    SetThreadErrorMode(old_mode, NULL);
+    if (!ok) {
+        return 1;
+    }
+    if (out_len) *out_len = (uint64_t)got;
+    return 0;
+}

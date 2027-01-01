@@ -1,0 +1,295 @@
+namespace explorer.core.preview
+
+/// Discriminated preview payload rendered in the right-hand Preview Pane.
+@derive(Eq, Show)
+pub enum PreviewKind {
+    Empty
+    Text { lines: Vec<str>, total_lines: u64, truncated: bool }
+    Image { width: u32, height: u32, tex_w: u32, tex_h: u32, rgba: Vec<u8>, format: str }
+    Folder { item_count: u64, folder_count: u64, file_count: u64 }
+    Binary { header_hex: str }
+    Error { message: str }
+}
+
+/// Complete preview model combining formatted metadata and preview content.
+@derive(Eq, Show)
+pub struct PreviewData {
+    pub path: str
+    pub name: str
+    pub type_label: str
+    pub size_label: str
+    pub modified_label: str
+    pub is_hidden: bool
+    pub is_system: bool
+    pub kind: PreviewKind
+}
+
+pub fn PreviewData.empty() -> PreviewData {
+    PreviewData {
+        path: "",
+        name: "",
+        type_label: "",
+        size_label: "",
+        modified_label: "",
+        is_hidden: false,
+        is_system: false,
+        kind: .Empty,
+    }
+}
+
+pub fn PreviewData.from_entry(
+    entry: explorer.core.model.FileEntry,
+    move kind: PreviewKind,
+) -> PreviewData {
+    PreviewData {
+        path: entry.full_path.clone(),
+        name: entry.name.clone(),
+        type_label: explorer.core.listing.entry_type_label(entry),
+        size_label: explorer.core.listing.format_bytes(entry),
+        modified_label: explorer.core.listing.format_timestamp(entry.modified_unix_s),
+        is_hidden: entry.is_hidden,
+        is_system: entry.is_system,
+        kind,
+    }
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    explorer.core.listing.cmp_ascii_ci(a, b) == .Equal
+}
+
+/// Returns true for image extensions supported by Blood's pure-Blood `image` decoder.
+pub fn is_image_extension(ext: str) -> bool {
+    eq_ci(ext, "png")
+        || eq_ci(ext, "jpg")
+        || eq_ci(ext, "jpeg")
+        || eq_ci(ext, "bmp")
+        || eq_ci(ext, "webp")
+        || eq_ci(ext, "gif")
+        || eq_ci(ext, "tga")
+        || eq_ci(ext, "tiff")
+        || eq_ci(ext, "tif")
+        || eq_ci(ext, "qoi")
+        || eq_ci(ext, "ppm")
+}
+
+/// Returns true for common source, config, log, and prose text extensions.
+pub fn is_text_extension(ext: str) -> bool {
+    eq_ci(ext, "txt")
+        || eq_ci(ext, "md")
+        || eq_ci(ext, "blood")
+        || eq_ci(ext, "rs")
+        || eq_ci(ext, "c")
+        || eq_ci(ext, "h")
+        || eq_ci(ext, "cpp")
+        || eq_ci(ext, "hpp")
+        || eq_ci(ext, "js")
+        || eq_ci(ext, "ts")
+        || eq_ci(ext, "tsx")
+        || eq_ci(ext, "jsx")
+        || eq_ci(ext, "py")
+        || eq_ci(ext, "json")
+        || eq_ci(ext, "toml")
+        || eq_ci(ext, "yaml")
+        || eq_ci(ext, "yml")
+        || eq_ci(ext, "xml")
+        || eq_ci(ext, "html")
+        || eq_ci(ext, "css")
+        || eq_ci(ext, "csv")
+        || eq_ci(ext, "log")
+        || eq_ci(ext, "ini")
+        || eq_ci(ext, "cfg")
+        || eq_ci(ext, "ps1")
+        || eq_ci(ext, "sh")
+        || eq_ci(ext, "bat")
+        || eq_ci(ext, "cmd")
+        || eq_ci(ext, "sql")
+        || eq_ci(ext, "gitignore")
+        || eq_ci(ext, "env")
+        || eq_ci(ext, "wxs")
+        || eq_ci(ext, "rtf")
+        || eq_ci(ext, "svg")
+}
+
+priv fn truncate_utf8_chars(line: str, max_chars: u64) -> (str, bool) {
+    if max_chars == 0 {
+        return ("", !line.is_empty())
+    }
+    let count: u64 = 0
+    let cut_byte: u64 = line.len()
+    let truncated = false
+    let byte_pos: u64 = 0
+    while byte_pos < line.len() {
+        let dec = std.text.decode_char(line, byte_pos)
+        if count >= max_chars {
+            cut_byte = byte_pos
+            truncated = true
+            break
+        }
+        count += 1
+        byte_pos += if dec.len > 0 { dec.len } else { 1 }
+    }
+    if truncated {
+        (line[0..cut_byte].clone(), true)
+    } else {
+        (line.clone(), false)
+    }
+}
+
+/// Extracts a bounded UTF-8 text preview. Rejects NUL bytes and invalid UTF-8.
+/// Strips trailing `\r`, counts lines, and truncates long lines at UTF-8 char boundaries.
+pub fn extract_text_preview(
+    bytes: [u8],
+    max_lines: u64,
+    max_line_chars: u64,
+) -> Option<(Vec<str>, u64, bool)> {
+    for b in bytes {
+        if b == 0u8 {
+            return .None
+        }
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else {
+        return .None
+    }
+    if text.is_empty() {
+        return .Some(([], 0, false))
+    }
+    let raw_lines = text.split("\n")
+    let total_lines = raw_lines.len()
+    // Avoid counting a final empty slot caused by trailing newline.
+    if total_lines > 0 && raw_lines[total_lines - 1].is_empty() {
+        total_lines -= 1
+    }
+    let out: Vec<str> = []
+    let truncated = total_lines > max_lines
+    let limit = if total_lines < max_lines { total_lines } else { max_lines }
+    for i in 0..limit {
+        let raw = raw_lines[i]
+        let cleaned = if !raw.is_empty() && raw.byte(raw.len() - 1) == '\r' {
+            raw[0..(raw.len() - 1)].clone()
+        } else {
+            raw.clone()
+        }
+        let (clamped, line_trunc) = truncate_utf8_chars(cleaned, max_line_chars)
+        if line_trunc {
+            truncated = true
+        }
+        out.push(clamped)
+    }
+    .Some((move out, total_lines, truncated))
+}
+
+priv fn hex_digit_upper(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+/// Formats up to `max_bytes` from `bytes` as uppercase hex pairs separated by spaces.
+pub fn format_hex_header(bytes: [u8], max_bytes: u64) -> str {
+    let limit = if bytes.len() < max_bytes { bytes.len() } else { max_bytes }
+    if limit == 0 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(limit * 3)
+    for i in 0..limit {
+        if i > 0 {
+            buf.push_byte(' ')
+        }
+        let b = bytes[i]
+        buf.push_byte(hex_digit_upper((b >> 4) & 0x0Fu8))
+        buf.push_byte(hex_digit_upper(b & 0x0Fu8))
+    }
+    buf.to_str() ?? ""
+}
+
+/// Computes an aspect-preserving `(w, h)` display box fitting inside `(max_w, max_h)`
+/// without upscaling smaller images. Returns `(0.0, 0.0)` for zero dimensions.
+pub fn fit_image_box(img_w: u32, img_h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if img_w == 0u32 || img_h == 0u32 || max_w <= 0.0 || max_h <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let fw = img_w.to_f32()
+    let fh = img_h.to_f32()
+    let sx = max_w / fw
+    let sy = max_h / fh
+    let scale = if sx < sy { sx } else { sy }
+    if scale > 1.0 {
+        scale = 1.0
+    }
+    (fw * scale, fh * scale)
+}
+
+priv fn format_label(f: image.Format) -> str {
+    match f {
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .Gif => "GIF",
+        .Webp => "WEBP",
+        .Bmp => "BMP",
+        .Qoi => "QOI",
+        .Ppm => "PPM",
+        .Tga => "TGA",
+        .Tiff => "TIFF",
+    }
+}
+
+priv fn downscale_rgba_nearest(
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let out_len = dst_w.to_u64() * dst_h.to_u64() * 4u64
+    let dst: Vec<u8> = Vec.filled(out_len, 0u8)
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    for y in 0..dh {
+        let sy = (y * sh) / dh
+        for x in 0..dw {
+            let sx = (x * sw) / dw
+            let s_off = (sy * sw + sx) * 4u64
+            let d_off = (y * dw + x) * 4u64
+            dst[d_off] = src[s_off]
+            dst[d_off + 1u64] = src[s_off + 1u64]
+            dst[d_off + 2u64] = src[s_off + 2u64]
+            dst[d_off + 3u64] = src[s_off + 3u64]
+        }
+    }
+    dst
+}
+
+/// Decodes an image byte buffer via Blood's pure-Blood `image` package.
+/// Returns `(orig_w, orig_h, tex_w, tex_h, rgba_pixels, format_label)`, downscaling RGBA if
+/// either dimension exceeds `max_dim` while preserving original dimensions metadata.
+/// Guarantees `rgba_pixels.len() == tex_w * tex_h * 4`.
+pub fn decode_image_preview(
+    bytes: [u8],
+    max_dim: u32,
+) -> Option<(u32, u32, u32, u32, Vec<u8>, str)> {
+    let pixels: Vec<u8> = []
+    let decoded = try image.decode_into(bytes, image.Caps.default(), mut pixels)
+    let .Ok(hdr) = decoded else {
+        return .None
+    }
+    if hdr.w == 0u32 || hdr.h == 0u32 {
+        return .None
+    }
+    let expected = hdr.w.to_u64() * hdr.h.to_u64() * 4u64
+    if pixels.len() < expected {
+        return .None
+    }
+    let fmt_str = format_label(hdr.format)
+    if max_dim > 0u32 && (hdr.w > max_dim || hdr.h > max_dim) {
+        let (fw, fh) = fit_image_box(hdr.w, hdr.h, max_dim.to_f32(), max_dim.to_f32())
+        let dw_i = fw.to_u32()
+        let dh_i = fh.to_u32()
+        let dst_w = if dw_i < 1u32 { 1u32 } else { dw_i }
+        let dst_h = if dh_i < 1u32 { 1u32 } else { dh_i }
+        let scaled = downscale_rgba_nearest(pixels.view_of(), hdr.w, hdr.h, dst_w, dst_h)
+        .Some((hdr.w, hdr.h, dst_w, dst_h, move scaled, fmt_str))
+    } else {
+        pixels.truncate(expected)
+        .Some((hdr.w, hdr.h, hdr.w, hdr.h, move pixels, fmt_str))
+    }
+}

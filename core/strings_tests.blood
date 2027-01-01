@@ -116,12 +116,24 @@ priv fn all_strings() -> Vec<str> {
         OPENED_PROPERTIES,
         REVEALED_IN_EXPLORER,
         RESET_COLUMNS,
+        PREVIEW_PANE,
+        TOGGLE_PREVIEW,
+        PREVIEW_EMPTY,
+        PREVIEW_TRUNCATED,
+        PREVIEW_BINARY,
+        PREVIEW_DIMENSIONS,
+        PREVIEW_LINES,
+        PREVIEW_ITEMS,
+        PREVIEW_ATTRIBUTES,
+        ATTR_HIDDEN,
+        ATTR_SYSTEM,
+        ATTR_NORMAL,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 98
+    assert entries.len() == 110
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

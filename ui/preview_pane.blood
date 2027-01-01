@@ -1,0 +1,248 @@
+/// Flat Graphite Steel right-hand Preview Pane (288 px) supporting Text, RGBA Image,
+/// Folder contents, Binary hex header, Empty/Error states, and aligned tabular metadata.
+namespace explorer.ui.preview_pane
+
+priv fn draw_meta_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    label_st: ui.StyleId,
+    value_st: ui.StyleId,
+) {
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill,
+            h: ui.Sizing.fixed(20.0),
+            gap: explorer.ui.tokens.SPACE_2,
+            align: .Center,
+        },
+    ) { mut v =>
+        v.row("k", ui.Box { w: ui.Sizing.fixed(84.0), h: ui.Sizing.fixed(20.0), align: .Center }) { mut v =>
+            v.text("lbl", label, label_st)
+        }
+        v.text_box("v", value, .Fill, .Hug, value_st)
+    }
+}
+
+priv fn attributes_label(data: explorer.core.preview.PreviewData) -> str {
+    if data.is_hidden && data.is_system {
+        "${explorer.core.strings.ATTR_HIDDEN}, ${explorer.core.strings.ATTR_SYSTEM}"
+    } else if data.is_hidden {
+        explorer.core.strings.ATTR_HIDDEN
+    } else if data.is_system {
+        explorer.core.strings.ATTR_SYSTEM
+    } else {
+        explorer.core.strings.ATTR_NORMAL
+    }
+}
+
+/// Renders the fixed `288 px` Preview Pane separated by a `1 px` left hairline.
+pub fn draw_preview_pane<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    data: explorer.core.preview.PreviewData,
+    image_id: ui.ImageId,
+    move on_close: Msg,
+) {
+    let pane_st = v.style(explorer.ui.tokens.style_sidebar(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let title_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let body_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
+    let meta_key_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_medium()))
+    let meta_val_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_tabular()))
+    let mono_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_mono_preview()))
+    let code_box_st = v.style(explorer.ui.tokens.style_preview_box(p))
+    let img_frame_st = v.style(explorer.ui.tokens.style_preview_image_frame(p))
+    let close_st = v.style(explorer.ui.tokens.style_tab_close(p))
+    let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta()))
+
+    let inner_w = explorer.ui.tokens.PREVIEW_PANE_W - explorer.ui.tokens.HAIRLINE_W
+
+    v.row(
+        "preview_wrap",
+        ui.Box {
+            w: ui.Sizing.fixed(explorer.ui.tokens.PREVIEW_PANE_W),
+            h: .Fill,
+            style: pane_st,
+        },
+    ) { mut v =>
+        v.rect("preview_rule", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), h: .Fill, style: hairline_st })
+        v.col("preview_col", ui.Box { w: ui.Sizing.fixed(inner_w), h: .Fill }) { mut v =>
+            // Header (32 px) matching the Details table column header height.
+            v.row(
+                "preview_hdr",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    pad: ui.Insets { left: explorer.ui.tokens.SPACE_3, right: explorer.ui.tokens.SPACE_2, top: 0.0, bottom: 0.0 },
+                },
+            ) { mut v =>
+                let hdr_title = if data.name.is_empty() { explorer.core.strings.PREVIEW_PANE } else { data.name }
+                v.text_box("hdr_title", hdr_title, .Fill, .Hug, title_st)
+                let csz = explorer.ui.tokens.TAB_CLOSE_SIZE
+                v.row(
+                    "btn_close_preview",
+                    ui.Box {
+                        w: ui.Sizing.fixed(csz),
+                        h: ui.Sizing.fixed(csz),
+                        align: .Center,
+                        justify: .Center,
+                        style: close_st,
+                    },
+                ) { mut v =>
+                    v.on_click(move on_close)
+                    explorer.ui.icons.icon(mut v, "x", .Close, p.text2)
+                }
+            }
+            v.rect("preview_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+            // Body content + metadata.
+            v.col(
+                "preview_body",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    gap: explorer.ui.tokens.SPACE_3,
+                    pad: ui.Insets.all(explorer.ui.tokens.SPACE_3),
+                },
+            ) { mut v =>
+                match data.kind {
+                    .Empty => {
+                        v.col(
+                            "pv_empty",
+                            ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: explorer.ui.tokens.SPACE_2 },
+                        ) { mut v =>
+                            explorer.ui.icons.icon(mut v, "ico", .Preview, p.text3)
+                            v.text("lbl", explorer.core.strings.PREVIEW_EMPTY, muted_st)
+                        }
+                    }
+                    .Error { message } => {
+                        v.col(
+                            "pv_error",
+                            ui.Box { w: .Fill, h: ui.Sizing.fixed(120.0), align: .Center, justify: .Center, gap: explorer.ui.tokens.SPACE_2, style: code_box_st, pad: ui.Insets.all(explorer.ui.tokens.SPACE_3) },
+                        ) { mut v =>
+                            v.text_box("lbl", message, .Fill, .Hug, err_st)
+                        }
+                    }
+                    .Image { width, height, format, .. } => {
+                        let (fw, fh) = explorer.core.preview.fit_image_box(
+                            width,
+                            height,
+                            explorer.ui.tokens.PREVIEW_IMG_MAX_W,
+                            explorer.ui.tokens.PREVIEW_IMG_MAX_H,
+                        )
+                        v.col(
+                            "pv_img_wrap",
+                            ui.Box { w: .Fill, h: .Hug, align: .Center, gap: explorer.ui.tokens.SPACE_2 },
+                        ) { mut v =>
+                            v.row(
+                                "pv_img_frame",
+                                ui.Box {
+                                    w: ui.Sizing.fixed(fw + 2.0),
+                                    h: ui.Sizing.fixed(fh + 2.0),
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: img_frame_st,
+                                },
+                            ) { mut v =>
+                                if !image_id.is_none() {
+                                    v.image("pv_img", ui.Size.new(fw, fh), image_id)
+                                } else {
+                                    v.rect("pv_img_placeholder", ui.Box { w: ui.Sizing.fixed(fw), h: ui.Sizing.fixed(fh) })
+                                }
+                            }
+                            v.text("pv_img_cap", "${width} x ${height} px  ·  ${format}", meta_val_st)
+                        }
+                    }
+                    .Text { lines, truncated, .. } => {
+                        let max_show: u64 = if lines.len() < 18u64 { lines.len() } else { 18u64 }
+                        v.col(
+                            "pv_text_wrap",
+                            ui.Box { w: .Fill, h: .Hug, gap: explorer.ui.tokens.SPACE_1 },
+                        ) { mut v =>
+                            v.col(
+                                "pv_code_box",
+                                ui.Box {
+                                    w: .Fill,
+                                    h: .Hug,
+                                    gap: 2.0,
+                                    style: code_box_st,
+                                    pad: ui.Insets.all(explorer.ui.tokens.SPACE_2),
+                                },
+                            ) { mut v =>
+                                for i in 0..max_show {
+                                    let ln = if lines[i].is_empty() { " " } else { lines[i] }
+                                    v.text_box("ln_${i}", ln, .Fill, ui.Sizing.fixed(15.0), mono_st)
+                                }
+                            }
+                            if truncated || lines.len() > max_show {
+                                v.text("pv_trunc", explorer.core.strings.PREVIEW_TRUNCATED, muted_st)
+                            }
+                        }
+                    }
+                    .Folder { item_count, folder_count, file_count } => {
+                        v.col(
+                            "pv_folder",
+                            ui.Box {
+                                w: .Fill,
+                                h: ui.Sizing.fixed(108.0),
+                                align: .Center,
+                                justify: .Center,
+                                gap: explorer.ui.tokens.SPACE_2,
+                                style: code_box_st,
+                            },
+                        ) { mut v =>
+                            explorer.ui.icons.icon(mut v, "ico", .Folder, p.accent_ink)
+                            v.text("count", "${item_count} ${explorer.core.strings.STATUS_ITEMS}", body_st)
+                            v.text("detail", "${folder_count} folders, ${file_count} files", meta_val_st)
+                        }
+                    }
+                    .Binary { header_hex } => {
+                        v.col(
+                            "pv_bin",
+                            ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                gap: explorer.ui.tokens.SPACE_2,
+                                style: code_box_st,
+                                pad: ui.Insets.all(explorer.ui.tokens.SPACE_2),
+                            },
+                        ) { mut v =>
+                            v.text("bin_lbl", explorer.core.strings.PREVIEW_BINARY, body_st)
+                            if !header_hex.is_empty() {
+                                v.text_box("bin_hex", header_hex, .Fill, .Hug, mono_st)
+                            }
+                        }
+                    }
+                }
+
+                if !(data.kind is .Empty) {
+                    v.rect("meta_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+                    v.col("pv_meta", ui.Box { w: .Fill, h: .Hug, gap: explorer.ui.tokens.SPACE_1 }) { mut v =>
+                        draw_meta_row(mut v, "m_type", explorer.core.strings.COL_TYPE, data.type_label, meta_key_st, meta_val_st)
+                        draw_meta_row(mut v, "m_size", explorer.core.strings.COL_SIZE, data.size_label, meta_key_st, meta_val_st)
+                        draw_meta_row(mut v, "m_mod", explorer.core.strings.COL_MODIFIED, data.modified_label, meta_key_st, meta_val_st)
+                        draw_meta_row(mut v, "m_attr", explorer.core.strings.PREVIEW_ATTRIBUTES, attributes_label(data), meta_key_st, meta_val_st)
+                        match data.kind {
+                            .Image { width, height, format, .. } => {
+                                draw_meta_row(mut v, "m_dim", explorer.core.strings.PREVIEW_DIMENSIONS, "${width} x ${height} (${format})", meta_key_st, meta_val_st)
+                            }
+                            .Text { total_lines, .. } => {
+                                draw_meta_row(mut v, "m_lines", explorer.core.strings.PREVIEW_LINES, "${total_lines}", meta_key_st, meta_val_st)
+                            }
+                            .Folder { item_count, .. } => {
+                                draw_meta_row(mut v, "m_items", explorer.core.strings.PREVIEW_ITEMS, "${item_count}", meta_key_st, meta_val_st)
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

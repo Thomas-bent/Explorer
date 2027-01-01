@@ -324,3 +324,83 @@ test "memory shell service logs terminal, properties, and reveal actions" {
     assert backend.properties_paths() == ["C:\\Users\\dev\\notes.md"]
     assert backend.revealed_paths() == ["C:\\Users\\dev\\notes.md"]
 }
+
+test "memory preview service handles folder, text, image, and binary entries" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    provide { PreviewService.MemoryShared(move fs_a) } {
+        let dir = explorer.core.model.FileEntry {
+            name: "explorer",
+            full_path: "C:\\Users\\dev\\Documents\\projects\\explorer",
+            kind: .Folder,
+            size_bytes: 0,
+            modified_unix_s: 1735689600,
+            extension: "",
+            is_hidden: false,
+            is_system: false,
+        }
+        let dp = PreviewService.load_preview(dir)
+        assert dp.kind is .Folder { item_count: 8, folder_count: 4, file_count: 4 }
+
+        let txt = explorer.core.model.FileEntry {
+            name: "main.blood",
+            full_path: "C:\\Users\\dev\\Documents\\projects\\explorer\\main.blood",
+            kind: .File,
+            size_bytes: 1024,
+            modified_unix_s: 1735688000,
+            extension: "blood",
+            is_hidden: false,
+            is_system: false,
+        }
+        let tp = PreviewService.load_preview(txt)
+        assert tp.kind is .Text { total_lines: 5, .. }
+
+        let img = explorer.core.model.FileEntry {
+            name: "shot.png",
+            full_path: "C:\\Users\\dev\\shot.png",
+            kind: .File,
+            size_bytes: 2048,
+            modified_unix_s: 1735688000,
+            extension: "png",
+            is_hidden: false,
+            is_system: false,
+        }
+        let ip = PreviewService.load_preview(img)
+        assert ip.kind is .Image { width: 16u32, height: 16u32, tex_w: 16u32, tex_h: 16u32, format: "PNG", .. }
+
+        let bin = explorer.core.model.FileEntry {
+            name: "app.exe",
+            full_path: "C:\\Users\\dev\\app.exe",
+            kind: .File,
+            size_bytes: 9999,
+            modified_unix_s: 1735688000,
+            extension: "exe",
+            is_hidden: false,
+            is_system: false,
+        }
+        let bp = PreviewService.load_preview(bin)
+        assert bp.kind is .Binary { .. }
+    }
+}
+
+test "live win32 preview reads text head and decodes PNG in isolated temp dir" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, PreviewService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-prev-")?
+        defer tmp.close()?
+        let txt_path = explorer.core.nav.join_path(tmp.path(), "note.md")
+        assert explorer.win32.write_file_atomic(txt_path, "# Hello\nWorld\n")
+        let entry = explorer.core.model.FileEntry {
+            name: "note.md",
+            full_path: txt_path,
+            kind: .File,
+            size_bytes: 14,
+            modified_unix_s: 1735689600,
+            extension: "md",
+            is_hidden: false,
+            is_system: false,
+        }
+        let pv = PreviewService.load_preview(entry)
+        assert pv.kind is .Text { total_lines: 2, truncated: false, .. }
+    }
+}

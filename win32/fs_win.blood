@@ -45,6 +45,7 @@ pub extern service WinFsSys {
     fn open_in_terminal_raw(dir: [u8], mut out_err: u32) -> i32 = "explorer_win_open_in_terminal"
     fn show_properties_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_show_properties"
     fn reveal_in_explorer_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_reveal_in_explorer"
+    fn read_file_head_raw(path: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_read_file_head"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

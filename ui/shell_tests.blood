@@ -19,6 +19,7 @@ priv fn route_input_meta(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
     let done = false
@@ -53,6 +54,7 @@ priv fn click_node_mods(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -73,6 +75,7 @@ priv fn click_node(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     click_node_mods(mut w, mut s, id, ui.Mods {})
 }
@@ -88,6 +91,7 @@ priv fn right_click_node(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -110,6 +114,7 @@ priv fn send_key(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     route_input_meta(
         mut w,
@@ -129,6 +134,7 @@ priv fn dispatch(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
     let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
@@ -150,6 +156,7 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -230,6 +237,7 @@ test "shell live watch auto-refreshes pane while preserving selection" {
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         assert s.watch_active
@@ -269,6 +277,7 @@ test "shell command palette opens via Ctrl+K, filters, navigates, toggles split/
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -323,6 +332,7 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -394,6 +404,7 @@ test "shell titlebar tabs sync HTCLIENT hit rects, respect caption zone, and lin
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         s.host_handle = 42u64
@@ -494,6 +505,7 @@ test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V past
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -550,6 +562,7 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -642,6 +655,7 @@ test "shell Ctrl+H toggles hidden files visibility, preserves dimmed style, and 
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -700,6 +714,7 @@ test "shell pin and unpin Quick access folders, drag onto pinned row, and lint c
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -760,6 +775,7 @@ test "shell persists theme, tabs, split view, sort, hidden files, and pinned fol
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.Memory,
     } {
         let s1 = explorer.ui.shell.ShellState.initial()
         dispatch(mut s1, .ToggleTheme)
@@ -801,6 +817,7 @@ test "shell Windows shell actions dispatch to ShellService and Alt+Enter opens P
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -850,6 +867,7 @@ test "shell draggable column resize clamps bounds, persists across restart, rese
         explorer.services.WatchService.MemoryShared(move watch_a),
         explorer.services.WindowChromeService.MemoryShared(move chrome_a),
         explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -886,5 +904,76 @@ test "shell draggable column resize clamps bounds, persists across restart, rese
         // Command palette Reset column widths restores defaults.
         dispatch(mut s, .ResetColumns)
         assert s.col_widths == explorer.core.config.ColumnWidths.default()
+    }
+}
+
+test "shell preview pane toggles via Alt+P, persists, previews text/folder/image, and lints cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_p = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.MemoryShared(move fs_p),
+    } {
+        // Add a sample PNG file to Empty so we can verify image preview too.
+        explorer.services.FsService.create_file("C:\\Users\\dev\\Documents\\Empty\\sample.png") ?? ()
+
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        assert !s.preview_open
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Alt+P (opt: true) opens Preview Pane and previews focused folder `explorer`.
+        send_key(mut w, mut s, .Char { ch: 112u32 }, ui.Mods { opt: true })
+        assert s.preview_open
+        assert s.preview.kind is .Folder { .. }
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Text preview on TODO.md (index 2).
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        assert s.preview.kind is .Text { .. }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Light mode + Split View + Preview Pane lints cleanly.
+        dispatch(mut s, .ToggleTheme)
+        dispatch(mut s, .ToggleSplitView)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // Image preview on sample.png.
+        dispatch(mut s, .ToggleSplitView)
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        assert s.preview.kind is .Image { width: 16u32, height: 16u32, .. }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // Fresh ShellState restores persisted preview_open = true.
+        let s2 = explorer.ui.shell.ShellState.initial()
+        assert s2.preview_open
+
+        // Alt+P closes Preview Pane cleanly.
+        send_key(mut w, mut s, .Char { ch: 112u32 }, ui.Mods { opt: true })
+        assert !s.preview_open
     }
 }

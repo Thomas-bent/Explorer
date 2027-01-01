@@ -1,0 +1,86 @@
+namespace explorer.services
+
+/// Service boundary for loading bounded file, image, and folder previews.
+pub service PreviewService {
+    fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData
+}
+
+priv fn folder_preview_from_entries(entries: [explorer.core.model.FileEntry]) -> explorer.core.preview.PreviewKind {
+    let folders: u64 = 0
+    let files: u64 = 0
+    for e in entries {
+        if e.kind == .Folder {
+            folders += 1
+        } else {
+            files += 1
+        }
+    }
+    .Folder {
+        item_count: entries.len(),
+        folder_count: folders,
+        file_count: files,
+    }
+}
+
+priv fn live_load_preview(
+    entry: explorer.core.model.FileEntry,
+) -> explorer.core.preview.PreviewData needs { explorer.win32.WinFsSys } {
+    if entry.kind == .Folder {
+        let listed = try explorer.win32.list_dir(entry.full_path)
+        let kind: explorer.core.preview.PreviewKind = match listed {
+            .Ok(entries) => folder_preview_from_entries(entries.view_of()),
+            .Err(err) => {
+                let msg = if err.kind == .AccessDenied {
+                    explorer.core.strings.ACCESS_DENIED
+                } else {
+                    explorer.core.strings.READ_ERROR
+                }
+                .Error { message: msg }
+            },
+        }
+        return explorer.core.preview.PreviewData.from_entry(entry, move kind)
+    }
+
+    if explorer.core.preview.is_image_extension(entry.extension) {
+        let max_img_bytes: u64 = 4u64 * 1024u64 * 1024u64
+        if entry.size_bytes <= max_img_bytes {
+            if explorer.win32.read_file_head(entry.full_path, max_img_bytes) is .Some(bytes) {
+                if explorer.core.preview.decode_image_preview(bytes.view_of(), 512u32) is .Some((w, h, tw, th, rgba, fmt)) {
+                    return explorer.core.preview.PreviewData.from_entry(
+                        entry,
+                        .Image { width: w, height: h, tex_w: tw, tex_h: th, rgba: move rgba, format: fmt },
+                    )
+                }
+                let hex = explorer.core.preview.format_hex_header(bytes.view_of(), 32u64)
+                return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: hex })
+            }
+        }
+        return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: "" })
+    }
+
+    let max_text_bytes: u64 = 65536u64
+    let .Some(head) = explorer.win32.read_file_head(entry.full_path, max_text_bytes) else {
+        return explorer.core.preview.PreviewData.from_entry(
+            entry,
+            .Error { message: explorer.core.strings.READ_ERROR },
+        )
+    }
+    if explorer.core.preview.is_text_extension(entry.extension) || entry.size_bytes <= max_text_bytes {
+        if explorer.core.preview.extract_text_preview(head.view_of(), 80u64, 140u64) is .Some((lines, total, trunc)) {
+            let truncated = trunc || entry.size_bytes > max_text_bytes
+            return explorer.core.preview.PreviewData.from_entry(
+                entry,
+                .Text { lines: move lines, total_lines: total, truncated },
+            )
+        }
+    }
+    let hex = explorer.core.preview.format_hex_header(head.view_of(), 32u64)
+    explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: hex })
+}
+
+/// Live Windows preview loader backed by `explorer.win32`.
+pub layer PreviewService.Live: PreviewService needs { explorer.win32.WinFsSys } {
+    fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
+        live_load_preview(entry)
+    }
+}

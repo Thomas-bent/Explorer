@@ -94,6 +94,11 @@ pub struct ShellState {
     pub drag: Option<DragState> = .None
     pub col_widths: explorer.core.config.ColumnWidths = explorer.core.config.ColumnWidths.default()
     pub col_resize: Option<ColResizeState> = .None
+    pub preview_open: bool = false
+    pub preview: explorer.core.preview.PreviewData
+    pub preview_modified_s: i64 = 0i64
+    pub preview_image_id: ui.ImageId = ui.ImageId.none()
+    pub preview_dirty_upload: bool = false
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
@@ -101,6 +106,7 @@ pub struct ShellState {
 pub enum ShellMsg {
     ToggleTheme
     ToggleHidden
+    TogglePreview
     TogglePinMenuTarget
     TogglePinPath { path: str }
     UnpinPath { path: str }
@@ -336,6 +342,7 @@ priv fn current_config(s: ShellState) -> explorer.core.config.AppConfig {
         col_modified_w: s.col_widths.modified_w,
         col_type_w: s.col_widths.type_w,
         col_size_w: s.col_widths.size_w,
+        preview_open: s.preview_open,
     }
     explorer.core.config.apply_sort_spec(mut cfg, active_sort)
     explorer.core.config.apply_column_widths(mut cfg, s.col_widths)
@@ -351,6 +358,7 @@ pub fn ShellState.initial() -> ShellState needs {
     explorer.services.ShellService,
     explorer.services.WatchService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
@@ -403,7 +411,7 @@ pub fn ShellState.initial() -> ShellState needs {
         let _ = explorer.services.WatchService.watch_slot(WATCH_SLOT_SECONDARY, secondary_dir)
     }
 
-    ShellState {
+    let state = ShellState {
         theme,
         tabs,
         active_tab_ix: active_ix,
@@ -439,8 +447,15 @@ pub fn ShellState.initial() -> ShellState needs {
         drag: .None,
         col_widths: explorer.core.config.column_widths_from_config(cfg),
         col_resize: .None,
+        preview_open: cfg.preview_open,
+        preview: explorer.core.preview.PreviewData.empty(),
+        preview_modified_s: 0i64,
+        preview_image_id: ui.ImageId.none(),
+        preview_dirty_upload: false,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
+    sync_preview(mut state)
+    state
 }
 
 /// Registers Unified Titlebar `HTCLIENT` cutout rects for tabs and the `+` button
@@ -994,8 +1009,9 @@ priv fn hit_test_drop_target(s: ShellState, x: f32, y: f32, origin_pane: explore
     }
 
     // 3. Details panes (folder row or other pane background in Split View).
-    if x >= explorer.ui.tokens.SIDEBAR_W && x < s.win_width_pt {
-        let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W
+    let right_limit = s.win_width_pt - if s.preview_open { explorer.ui.tokens.PREVIEW_PANE_W } else { 0.0 }
+    if x >= explorer.ui.tokens.SIDEBAR_W && x < right_limit {
+        let panes_w = right_limit - explorer.ui.tokens.SIDEBAR_W
         let pane_side: explorer.core.tabs.ActivePane = if s.split_view {
             let mid = explorer.ui.tokens.SIDEBAR_W + (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5
             if x < mid { .Primary } else { .Secondary }
@@ -1234,9 +1250,48 @@ priv fn focused_item_or_dir(s: ShellState) -> str {
     }
 }
 
+priv fn sync_preview(mut s: ShellState) needs { explorer.services.PreviewService } {
+    if !s.preview_open {
+        if !(s.preview.kind is .Empty) {
+            s.preview = explorer.core.preview.PreviewData.empty()
+            s.preview_modified_s = 0i64
+            s.preview_dirty_upload = true
+        }
+        return
+    }
+    let side = active_side(s)
+    let entries = active_effective_entries(s)
+    let sel_ix: Option<u64> = match side {
+        .Primary => if s.tabs.len() > 0u64 { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) } else { .None }
+        .Secondary => focused_or_first(s.secondary_pane.selection)
+    }
+    let .Some(idx) = sel_ix else {
+        if !(s.preview.kind is .Empty) {
+            s.preview = explorer.core.preview.PreviewData.empty()
+            s.preview_modified_s = 0i64
+            s.preview_dirty_upload = true
+        }
+        return
+    }
+    if idx >= entries.len() {
+        s.preview = explorer.core.preview.PreviewData.empty()
+        s.preview_modified_s = 0i64
+        s.preview_dirty_upload = true
+        return
+    }
+    let entry = entries[idx]
+    if s.preview.path == entry.full_path && s.preview_modified_s == entry.modified_unix_s && !(s.preview.kind is .Empty) {
+        return
+    }
+    s.preview_modified_s = entry.modified_unix_s
+    s.preview = explorer.services.PreviewService.load_preview(entry)
+    s.preview_dirty_upload = true
+}
+
 priv fn clamp_col_widths_for_pane(s: ShellState, raw: explorer.core.config.ColumnWidths) -> explorer.core.config.ColumnWidths {
     let c = explorer.core.config.clamp_column_widths(raw)
-    let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W
+    let preview_w = if s.preview_open { explorer.ui.tokens.PREVIEW_PANE_W } else { 0.0 }
+    let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W - preview_w
     let pane_w = if s.split_view { (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { panes_w }
     let chrome = explorer.ui.tokens.SPACE_2 * 2.0 + explorer.ui.tokens.COL_RESIZE_HANDLE_W * 3.0
     let max_sum = pane_w - chrome - explorer.ui.tokens.COL_NAME_MIN_W
@@ -1272,6 +1327,10 @@ priv fn execute_palette_action(
                 run_recursive_search(mut s)
             }
             set_feedback(mut s, if s.show_hidden { explorer.core.strings.HIDDEN_SHOWN } else { explorer.core.strings.HIDDEN_HIDDEN }, false)
+            persist_config(s)
+        }
+        .TogglePreview => {
+            s.preview_open = !s.preview_open
             persist_config(s)
         }
         .OpenTerminal => {
@@ -1484,6 +1543,10 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
         .Some(rs) => .Some(rs.col)
         .None => .None
     }
+    let avail_panes_w = vp.w - explorer.ui.tokens.SIDEBAR_W - if s.preview_open { explorer.ui.tokens.PREVIEW_PANE_W } else { 0.0 }
+    let each_pane_w = if s.split_view { (avail_panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { avail_panes_w }
+    let min_full_w = s.col_widths.modified_w + s.col_widths.type_w + s.col_widths.size_w + explorer.ui.tokens.COL_NAME_MIN_W + 40.0
+    let compact_cols = each_pane_w < min_full_w
 
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
@@ -1509,6 +1572,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FocusSearch { tree_mode: true })
                 v.key(.Char { ch: 104u32 }, ui.Mods { cmd: true }, .ToggleHidden)
                 v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
+                v.key(.Char { ch: 112u32 }, ui.Mods { opt: true }, .TogglePreview)
                 v.key(.Left, ui.Mods { opt: true }, .NavBack)
                 v.key(.Right, ui.Mods { opt: true }, .NavForward)
                 v.key(.Up, ui.Mods { opt: true }, .NavUp)
@@ -1556,6 +1620,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     can_up,
                     editing_path: s.editing_path,
                     split_view: s.split_view,
+                    preview_open: s.preview_open,
                     search_tree: s.search_mode == .RecursiveTree,
                     search_focused: s.search_focused,
                 },
@@ -1576,6 +1641,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 .OpenPalette,
                 .NewFolder,
                 .ToggleSplitView,
+                .TogglePreview,
                 .ToggleTheme,
             )
 
@@ -1617,6 +1683,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 drop_target_dir: drop_target_dir.clone(),
                                 col_widths: s.col_widths,
                                 resizing_col,
+                                compact_cols,
                             },
                             s.tabs[ix].pane.selection,
                             s.clipboard,
@@ -1660,6 +1727,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 drop_target_dir: drop_target_dir.clone(),
                                 col_widths: s.col_widths,
                                 resizing_col,
+                                compact_cols,
                             },
                             s.secondary_pane.selection,
                             s.clipboard,
@@ -1679,6 +1747,16 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             |commit| if commit { ShellMsg.CommitRename } else { ShellMsg.CancelRename },
                         )
                     }
+                }
+
+                if s.preview_open {
+                    explorer.ui.preview_pane.draw_preview_pane(
+                        mut v,
+                        p,
+                        s.preview,
+                        s.preview_image_id,
+                        .TogglePreview,
+                    )
                 }
             }
 
@@ -1758,6 +1836,7 @@ pub fn on(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
 } {
     match move msg {
         .ToggleTheme => {
@@ -1771,6 +1850,10 @@ pub fn on(
                 run_recursive_search(mut s)
             }
             set_feedback(mut s, if s.show_hidden { explorer.core.strings.HIDDEN_SHOWN } else { explorer.core.strings.HIDDEN_HIDDEN }, false)
+            persist_config(s)
+        }
+        .TogglePreview => {
+            s.preview_open = !s.preview_open
             persist_config(s)
         }
         .TogglePinMenuTarget => {
@@ -2672,5 +2755,6 @@ pub fn on(
         }
         .Noop => ()
     }
+    sync_preview(mut s)
     move cmds
 }

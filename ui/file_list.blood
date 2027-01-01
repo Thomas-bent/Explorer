@@ -198,6 +198,7 @@ pub struct PaneViewData {
     pub drop_target_dir: Option<str>
     pub col_widths: explorer.core.config.ColumnWidths
     pub resizing_col: Option<u8>
+    pub compact_cols: bool
 }
 
 /// Renders one Details pane (optional split header, sortable column header, and virtualized rows).
@@ -283,7 +284,12 @@ pub fn draw_pane<Msg>(
                     v.text("pane_title", data.pane_label, muted_st)
                 }
                 v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
-                v.text("pane_path", data.pane_path, muted_st)
+                let hdr_path = if data.compact_cols {
+                    explorer.core.nav.folder_name(data.pane_path)
+                } else {
+                    data.pane_path
+                }
+                v.text("pane_path", hdr_path, muted_st)
             }
             v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
         }
@@ -299,12 +305,14 @@ pub fn draw_pane<Msg>(
             },
         ) { mut v =>
             draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, data.sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
-            let r0 = data.resizing_col == .Some(0u8)
-            draw_resize_handle(mut v, "resize_mod", 0u8, r0, is_resizing, resize_handle_st, if r0 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
-            draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, data.sort, ui.Sizing.fixed(data.col_widths.modified_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
-            let r1 = data.resizing_col == .Some(1u8)
-            draw_resize_handle(mut v, "resize_type", 1u8, r1, is_resizing, resize_handle_st, if r1 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
-            draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, data.sort, ui.Sizing.fixed(data.col_widths.type_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+            if !data.compact_cols {
+                let r0 = data.resizing_col == .Some(0u8)
+                draw_resize_handle(mut v, "resize_mod", 0u8, r0, is_resizing, resize_handle_st, if r0 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
+                draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, data.sort, ui.Sizing.fixed(data.col_widths.modified_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
+                let r1 = data.resizing_col == .Some(1u8)
+                draw_resize_handle(mut v, "resize_type", 1u8, r1, is_resizing, resize_handle_st, if r1 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
+                draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, data.sort, ui.Sizing.fixed(data.col_widths.type_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+            }
             let r2 = data.resizing_col == .Some(2u8)
             draw_resize_handle(mut v, "resize_size", 2u8, r2, is_resizing, resize_handle_st, if r2 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
             draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, data.sort, ui.Sizing.fixed(data.col_widths.size_w), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
@@ -411,13 +419,15 @@ pub fn draw_pane<Msg>(
                                 v.rect("name_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
                             }
                         }
-                        v.rect("sp_mod", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_RESIZE_HANDLE_W), h: ui.Sizing.fixed(1.0) })
-                        v.row("cell_mod", ui.Box { w: ui.Sizing.fixed(data.col_widths.modified_w), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
-                            v.text_box("mod", mod_str, .Fill, .Hug, mod_st)
-                        }
-                        v.rect("sp_type", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_RESIZE_HANDLE_W), h: ui.Sizing.fixed(1.0) })
-                        v.row("cell_type", ui.Box { w: ui.Sizing.fixed(data.col_widths.type_w), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
-                            v.text_box("type", type_str, .Fill, .Hug, type_st)
+                        if !data.compact_cols {
+                            v.rect("sp_mod", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_RESIZE_HANDLE_W), h: ui.Sizing.fixed(1.0) })
+                            v.row("cell_mod", ui.Box { w: ui.Sizing.fixed(data.col_widths.modified_w), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                                v.text_box("mod", mod_str, .Fill, .Hug, mod_st)
+                            }
+                            v.rect("sp_type", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_RESIZE_HANDLE_W), h: ui.Sizing.fixed(1.0) })
+                            v.row("cell_type", ui.Box { w: ui.Sizing.fixed(data.col_widths.type_w), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                                v.text_box("type", type_str, .Fill, .Hug, type_st)
+                            }
                         }
                         v.rect("sp_size", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_RESIZE_HANDLE_W), h: ui.Sizing.fixed(1.0) })
                         v.row("cell_size", ui.Box { w: ui.Sizing.fixed(data.col_widths.size_w), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, justify: .End, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>

@@ -1,12 +1,12 @@
 Package {
     name: "explorer"
-    version: "0.2.2"
+    version: "0.3.0"
     entry: "explorer.main"
     windows: Windows {
         product: "Blood-Explorer"
         description: "Native Windows Explorer built in Blood"
     }
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "fuzzy", source: .Blood }]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "fuzzy", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: .Some { value: Ffi {
         symbols: ["explorer_win_*", "blood_win_hwnd_for_host", "blood_win_set_titlebar"]
         windows: Link {
