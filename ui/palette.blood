@@ -1,22 +1,136 @@
 /// Flat Graphite Steel `Ctrl+K` quick-jump and command palette overlay.
 namespace explorer.ui.palette
 
+/// Display and mode flags for building command palette items.
+@derive(Copy, Eq, Show)
+pub struct PaletteFlags {
+    pub split_view: bool
+    pub show_hidden: bool
+}
+
+/// Action carried by a UI command palette row (wraps core actions plus UI-local commands).
+@derive(Eq, Show)
+pub enum UiPaletteAction {
+    Core { action: explorer.core.search.PaletteAction }
+    ToggleHidden
+}
+
+/// One UI command palette row.
+@derive(Eq, Show)
+pub struct UiPaletteItem {
+    pub label: str
+    pub hint: str
+    pub action: UiPaletteAction
+}
+
 /// Live state for the open command palette overlay.
 @derive(Eq, Show)
 pub struct PaletteState {
     pub query: str
-    pub items: Vec<explorer.core.search.PaletteItem>
+    pub items: Vec<UiPaletteItem>
     pub selected_ix: u64
+}
+
+/// Builds palette items from core folders/drives/commands, pinned folders, and hidden-files toggle.
+pub fn build_ui_palette_items(
+    folders: [explorer.core.model.KnownFolder],
+    pinned: [explorer.core.config.PinnedFolder],
+    drives: [explorer.core.model.DriveInfo],
+    flags: PaletteFlags,
+) -> Vec<UiPaletteItem> {
+    let base = explorer.core.search.build_palette_items(folders, drives, flags.split_view)
+    let out: Vec<UiPaletteItem> = Vec.with_capacity(base.len() + pinned.len() + 1u64)
+    for item in base {
+        out.push(UiPaletteItem {
+            label: item.label.clone(),
+            hint: item.hint.clone(),
+            action: .Core { action: item.action.clone() },
+        })
+    }
+    for pf in pinned {
+        out.push(UiPaletteItem {
+            label: "${explorer.core.strings.PINNED_SECTION}: ${pf.label}",
+            hint: pf.path.clone(),
+            action: .Core { action: .JumpToPath { path: pf.path.clone() } },
+        })
+    }
+    out.push(UiPaletteItem {
+        label: if flags.show_hidden { explorer.core.strings.HIDE_HIDDEN } else { explorer.core.strings.SHOW_HIDDEN },
+        hint: "Ctrl+H",
+        action: .ToggleHidden,
+    })
+    out
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    let hl = hb.len()
+    let nl = nb.len()
+    if nl == 0u64 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl
+    for i in 0u64..=limit {
+        let ok = for j in 0u64..nl {
+            if ascii_lower(hb[i + j]) != ascii_lower(nb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Fuzzy-filters core palette items via `explorer.core.search.filter_palette_items`
+/// and matches UI-local actions case-insensitively.
+pub fn filter_ui_palette_items(items: [UiPaletteItem], query: str) -> Vec<UiPaletteItem> {
+    let core_items: Vec<explorer.core.search.PaletteItem> = []
+    let ui_only: Vec<UiPaletteItem> = []
+    for it in items {
+        match it.action {
+            .Core { action } => {
+                core_items.push(explorer.core.search.PaletteItem {
+                    label: it.label.clone(),
+                    hint: it.hint.clone(),
+                    action: action.clone(),
+                })
+            }
+            .ToggleHidden => ui_only.push(it.clone())
+        }
+    }
+    let filtered_core = explorer.core.search.filter_palette_items(core_items.view_of(), query)
+    let q = query.trim()
+    let out: Vec<UiPaletteItem> = Vec.with_capacity(filtered_core.len() + ui_only.len())
+    for c in filtered_core {
+        out.push(UiPaletteItem {
+            label: c.label.clone(),
+            hint: c.hint.clone(),
+            action: .Core { action: c.action.clone() },
+        })
+    }
+    for u in ui_only {
+        if q.is_empty() || contains_ascii_ci(u.label, q) || contains_ascii_ci(u.hint, q) {
+            out.push(u.clone())
+        }
+    }
+    out
 }
 
 pub fn PaletteState.open(
     folders: [explorer.core.model.KnownFolder],
+    pinned: [explorer.core.config.PinnedFolder],
     drives: [explorer.core.model.DriveInfo],
-    split_view: bool,
+    flags: PaletteFlags,
 ) -> PaletteState {
     PaletteState {
         query: "",
-        items: explorer.core.search.build_palette_items(folders, drives, split_view),
+        items: build_ui_palette_items(folders, pinned, drives, flags),
         selected_ix: 0u64,
     }
 }

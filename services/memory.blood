@@ -76,6 +76,24 @@ priv fn mem_file(
     }
 }
 
+priv fn mem_file_hidden(
+    dir: str,
+    name: str,
+    size_bytes: u64,
+    modified_unix_s: i64,
+) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: explorer.core.nav.join_path(dir, name),
+        kind: .File,
+        size_bytes,
+        modified_unix_s,
+        extension: explorer.core.nav.file_extension_lower(name, .File),
+        is_hidden: true,
+        is_system: false,
+    }
+}
+
 /// Realistic deterministic Windows directory tree for headless tests.
 priv fn sample_memory_fs() -> MemoryFsData {
     let d = memory_fs_new()
@@ -128,6 +146,7 @@ priv fn sample_memory_fs() -> MemoryFsData {
         mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "AGENTS.md", 2300, 1735685000),
         mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "main.blood", 1024, 1735688000),
         mem_file("C:\\Users\\dev\\Documents\\projects\\explorer", "package.blood", 480, 1735687000),
+        mem_file_hidden("C:\\Users\\dev\\Documents\\projects\\explorer", ".env", 128, 1735684000),
     ])
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects\\explorer\\core", [
         mem_file("C:\\Users\\dev\\Documents\\projects\\explorer\\core", "listing.blood", 5120, 1735689500),
@@ -880,5 +899,44 @@ pub layer WindowChromeService.MemoryShared(
         std.sync.Shared.with_mutex(chrome) { mut l =>
             record_chrome_call(mut l, host, height_pt, rects_xywh)
         }
+    }
+}
+
+priv fn release_mem_config(move h: std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+/// Default deterministic in-memory `ConfigService`.
+pub layer ConfigService.Memory: ConfigService {
+    let state: std.sync.Mutex<explorer.core.config.AppConfig> =
+        std.sync.Mutex.new(explorer.core.config.AppConfig.default())
+
+    fn load_config() -> explorer.core.config.AppConfig {
+        state.with { mut c => c.clone() }
+    }
+
+    fn save_config(cfg: explorer.core.config.AppConfig) -> bool {
+        state.with { mut c =>
+            c = cfg.clone()
+        }
+        true
+    }
+}
+
+/// Shared stateful in-memory `ConfigService` allowing tests to simulate restarts.
+pub layer ConfigService.MemoryShared(
+    move cfg_state: std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>>,
+): ConfigService {
+    defer release_mem_config(move cfg_state)
+
+    fn load_config() -> explorer.core.config.AppConfig {
+        std.sync.Shared.with_mutex(cfg_state) { mut c => c.clone() }
+    }
+
+    fn save_config(cfg: explorer.core.config.AppConfig) -> bool {
+        std.sync.Shared.with_mutex(cfg_state) { mut c =>
+            c = cfg.clone()
+        }
+        true
     }
 }

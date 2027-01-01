@@ -13,6 +13,8 @@ pub enum ContextMenuTarget {
 pub struct ContextMenuState {
     pub target: ContextMenuTarget
     pub paste_enabled: bool
+    pub pin_visible: bool
+    pub pin_is_pinned: bool
     pub anchor_x: f32
     pub anchor_y: f32
 }
@@ -26,6 +28,7 @@ pub struct MenuCallbacks<Msg> {
     pub on_cut: Msg
     pub on_paste: Msg
     pub on_copy_path: Msg
+    pub on_toggle_pin: Msg
     pub on_new_folder: Msg
     pub on_new_file: Msg
     pub on_recycle: Msg
@@ -107,7 +110,13 @@ pub fn draw_context_menu<Msg>(
     let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
 
     let is_row = menu.target is .Row { .. }
-    let est_h: f32 = if is_row { 356.0 } else { 116.0 }
+    let est_h: f32 = if is_row {
+        if menu.pin_visible { 396.0 } else { 356.0 }
+    } else if menu.pin_visible {
+        156.0
+    } else {
+        116.0
+    }
     let max_x = vp.w - explorer.ui.tokens.CONTEXT_MENU_W - explorer.ui.tokens.SPACE_2
     let max_y = vp.h - est_h - explorer.ui.tokens.SPACE_2
     let x = if menu.anchor_x < explorer.ui.tokens.SPACE_2 {
@@ -148,6 +157,10 @@ pub fn draw_context_menu<Msg>(
             if is_row {
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_open", label: explorer.core.strings.OPEN, shortcut: "Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_rename", label: explorer.core.strings.RENAME, shortcut: "F2", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_rename)
+                if menu.pin_visible {
+                    let pin_lbl = if menu.pin_is_pinned { explorer.core.strings.UNPIN_FROM_QUICK_ACCESS } else { explorer.core.strings.PIN_TO_QUICK_ACCESS }
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_pin", label: pin_lbl, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_toggle_pin)
+                }
                 draw_menu_divider(mut v, "div_1", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_copy", label: explorer.core.strings.COPY, shortcut: "Ctrl+C", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_cut", label: explorer.core.strings.CUT, shortcut: "Ctrl+X", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_cut)
@@ -161,6 +174,10 @@ pub fn draw_context_menu<Msg>(
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
             } else {
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                if menu.pin_visible {
+                    let pin_lbl = if menu.pin_is_pinned { explorer.core.strings.UNPIN_FROM_QUICK_ACCESS } else { explorer.core.strings.PIN_TO_QUICK_ACCESS }
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_pin", label: pin_lbl, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_toggle_pin)
+                }
                 draw_menu_divider(mut v, "div_bg", hairline_st)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)

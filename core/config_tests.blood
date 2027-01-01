@@ -1,0 +1,91 @@
+namespace explorer.core.config
+
+priv fn mk_entry(name: str, is_hidden: bool, is_system: bool) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: "C:\\work\\$name",
+        kind: .File,
+        size_bytes: 64,
+        modified_unix_s: 1735689600,
+        extension: "",
+        is_hidden,
+        is_system,
+    }
+}
+
+test "config JSON roundtrip and corrupt fallback with window clamping" {
+    let cfg = AppConfig.default()
+    cfg.theme_dark = false
+    cfg.show_hidden = true
+    cfg.split_view = true
+    cfg.tab_paths = ["C:\\Users\\dev", "D:\\Backups"]
+    cfg.active_tab_ix = 1
+    cfg.secondary_path = "C:\\Windows"
+    cfg.window_w = 1440.0
+    cfg.window_h = 900.0
+    assert pin_folder(mut cfg, "C:\\Users\\dev\\Documents")
+    apply_sort_spec(mut cfg, explorer.core.model.SortSpec {
+        col: .Size,
+        dir: .Desc,
+        folders_first: false,
+    })
+
+    let encoded = encode_config(cfg)
+    let restored = decode_config(encoded)
+    assert !restored.theme_dark
+    assert restored.show_hidden
+    assert restored.split_view
+    assert restored.tab_paths.len() == 2
+    assert restored.active_tab_ix == 1
+    assert restored.secondary_path == "C:\\Windows"
+    assert restored.window_w == 1440.0
+    assert restored.window_h == 900.0
+    assert is_pinned(restored, "c:/users/dev/documents")
+    let spec = sort_spec_from_config(restored)
+    assert spec.col == .Size
+    assert spec.dir == .Desc
+    assert !spec.folders_first
+
+    // Empty and corrupt JSON fall back cleanly to defaults.
+    let fb_empty = decode_config("   ")
+    assert fb_empty == AppConfig.default()
+    let fb_bad = decode_config("{not valid json")
+    assert fb_bad == AppConfig.default()
+
+    // Tiny window bounds clamp to safe minimums and active_tab_ix clamps to range.
+    let tiny = AppConfig { window_w: 100.0, window_h: 50.0, tab_paths: ["C:\\"], active_tab_ix: 9, ..AppConfig.default() }
+    let clamped = decode_config(encode_config(tiny))
+    assert clamped.window_w == 800.0
+    assert clamped.window_h == 480.0
+    assert clamped.active_tab_ix == 0
+}
+
+test "pin and unpin folders normalize and deduplicate case-insensitively" {
+    let cfg = AppConfig.default()
+    assert !pin_folder(mut cfg, "   ")
+    assert pin_folder(mut cfg, "C:/Users/dev/Documents/")
+    assert cfg.pinned_folders.len() == 1
+    assert cfg.pinned_folders[0].label == "Documents"
+    assert cfg.pinned_folders[0].path == "C:\\Users\\dev\\Documents"
+    assert !pin_folder(mut cfg, "c:\\USERS\\dev\\documents")
+    assert is_pinned(cfg, "C:\\Users\\dev\\Documents")
+
+    assert unpin_folder(mut cfg, "c:/users/dev/DOCUMENTS")
+    assert cfg.pinned_folders.is_empty()
+    assert !unpin_folder(mut cfg, "C:\\Users\\dev\\Documents")
+}
+
+test "filter_hidden hides hidden and system entries when disabled" {
+    let entries = [
+        mk_entry("visible.txt", false, false),
+        mk_entry(".env", true, false),
+        mk_entry("pagefile.sys", false, true),
+        mk_entry("desktop.ini", true, true),
+    ]
+    let hidden_off = filter_hidden(entries, false)
+    assert hidden_off.len() == 1
+    assert hidden_off[0].name == "visible.txt"
+
+    let hidden_on = filter_hidden(entries, true)
+    assert hidden_on.len() == 4
+}

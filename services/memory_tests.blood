@@ -1,12 +1,13 @@
 namespace explorer.services
 
-/// Test-only helper bundle owning shared in-memory FS, shell action log, watch state, and chrome log.
+/// Test-only helper bundle owning shared in-memory FS, shell action log, watch state, chrome log, and config.
 /// Kept in `*_tests.blood` so it stays out of production builds and lint export checks.
 pub linear struct MemoryBackend {
     pub fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>
     pub log: std.sync.Shared<std.sync.Mutex<MemoryShellLog>>
     pub watch: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>
     pub chrome: std.sync.Shared<std.sync.Mutex<MemoryChromeLog>>
+    pub config: std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>>
 }
 
 pub fn MemoryBackend.sample() -> MemoryBackend {
@@ -15,6 +16,7 @@ pub fn MemoryBackend.sample() -> MemoryBackend {
         log: std.sync.Shared.new_mutex(empty_shell_log()),
         watch: std.sync.Shared.new_mutex(empty_watch_state()),
         chrome: std.sync.Shared.new_mutex(empty_chrome_log()),
+        config: std.sync.Shared.new_mutex(explorer.core.config.AppConfig.default()),
     }
 }
 
@@ -32,6 +34,12 @@ pub fn MemoryBackend.watch_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.
 
 pub fn MemoryBackend.chrome_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryChromeLog>> {
     std.sync.Shared.share(b.chrome)
+}
+
+pub fn MemoryBackend.config_handle(
+    b: MemoryBackend,
+) -> std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>> {
+    std.sync.Shared.share(b.config)
 }
 
 pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
@@ -57,9 +65,10 @@ pub fn MemoryBackend.clipboard_files(b: MemoryBackend) -> explorer.core.selectio
 }
 
 pub fn MemoryBackend.close(move b: MemoryBackend) {
-    let MemoryBackend { fs, log, watch, chrome } = move b
+    let MemoryBackend { fs, log, watch, chrome, config } = move b
     release_mem_fs(move fs)
     release_mem_log(move log)
     release_mem_watch(move watch)
     release_mem_chrome(move chrome)
+    release_mem_config(move config)
 }

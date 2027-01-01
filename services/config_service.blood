@@ -1,0 +1,37 @@
+namespace explorer.services
+
+/// Service boundary for loading and persisting `AppConfig` (sessions, bookmarks, preferences).
+pub service ConfigService {
+    fn load_config() -> explorer.core.config.AppConfig
+    fn save_config(cfg: explorer.core.config.AppConfig) -> bool
+}
+
+priv fn live_config_path() -> Option<str> needs { explorer.win32.WinFsSys } {
+    if explorer.win32.get_env("APPDATA") is .Some(appdata) {
+        let dir = explorer.core.nav.join_path(appdata, "Blood-Explorer")
+        .Some(explorer.core.nav.join_path(dir, "config.json"))
+    } else {
+        .None
+    }
+}
+
+/// Live Windows config layer persisting atomically to `%APPDATA%\Blood-Explorer\config.json`.
+pub layer ConfigService.Live: ConfigService needs { explorer.win32.WinFsSys } {
+    fn load_config() -> explorer.core.config.AppConfig {
+        let .Some(path) = live_config_path() else {
+            return explorer.core.config.AppConfig.default()
+        }
+        match explorer.win32.read_file_text(path) {
+            .Some(raw) => explorer.core.config.decode_config(raw),
+            .None => explorer.core.config.AppConfig.default(),
+        }
+    }
+
+    fn save_config(cfg: explorer.core.config.AppConfig) -> bool {
+        let .Some(path) = live_config_path() else {
+            return false
+        }
+        let encoded = explorer.core.config.encode_config(cfg)
+        explorer.win32.write_file_atomic(path, encoded)
+    }
+}

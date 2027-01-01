@@ -61,6 +61,8 @@ pub struct ShellState {
     pub secondary_pane: PaneState
     pub drives: Vec<explorer.core.model.DriveInfo>
     pub known_folders: Vec<explorer.core.model.KnownFolder>
+    pub pinned_folders: Vec<explorer.core.config.PinnedFolder>
+    pub show_hidden: bool = false
     pub clipboard: explorer.core.selection.FileClipboard
     pub rename: Option<RenameState> = .None
     pub context_menu: Option<explorer.ui.context_menu.ContextMenuState> = .None
@@ -89,6 +91,10 @@ pub struct ShellState {
 @derive(Eq, Show)
 pub enum ShellMsg {
     ToggleTheme
+    ToggleHidden
+    TogglePinMenuTarget
+    TogglePinPath { path: str }
+    UnpinPath { path: str }
     AddTab
     SelectTab { index: u64 }
     CloseTab { index: u64 }
@@ -182,10 +188,11 @@ priv fn fs_error_message(err: explorer.core.model.FsError) -> str {
     }
 }
 
-priv fn load_dir_into_pane(mut pane: PaneState, path: str) needs { explorer.services.FsService } {
+priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) needs { explorer.services.FsService } {
     let norm = explorer.core.nav.normalize_path(path)
     match try explorer.services.FsService.list_dir(norm) {
-        .Ok(list) => {
+        .Ok(raw_list) => {
+            let list = explorer.core.config.filter_hidden(raw_list.view_of(), show_hidden)
             explorer.core.listing.sort_entries(mut list, pane.sort)
             let count = list.len()
             pane.vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
@@ -207,7 +214,7 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str) needs { explorer.serv
 }
 
 /// Reloads a pane while preserving selected entry path and `ui.VList` scroll offset.
-priv fn reload_pane_preserve_state(mut pane: PaneState) needs { explorer.services.FsService } {
+priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs { explorer.services.FsService } {
     let cur = explorer.core.nav.current(pane.history)
     let prev_anchor = pane.vlist.anchor
     let prev_path: Option<str> = match focused_or_first(pane.selection) {
@@ -215,7 +222,8 @@ priv fn reload_pane_preserve_state(mut pane: PaneState) needs { explorer.service
         .None => .None
     }
     match try explorer.services.FsService.list_dir(cur) {
-        .Ok(list) => {
+        .Ok(raw_list) => {
+            let list = explorer.core.config.filter_hidden(raw_list.view_of(), show_hidden)
             explorer.core.listing.sort_entries(mut list, pane.sort)
             let count = list.len()
             let next_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
@@ -268,45 +276,126 @@ priv fn existing_entry_names(entries: [explorer.core.model.FileEntry]) -> Vec<st
     out
 }
 
-priv fn make_pane_at(path: str) -> PaneState needs { explorer.services.FsService } {
+priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden: bool) -> PaneState needs { explorer.services.FsService } {
     let norm = explorer.core.nav.normalize_path(path)
     let pane = PaneState {
         history: explorer.core.nav.history_new(norm),
         entries: [],
-        sort: explorer.core.model.SortSpec.default(),
+        sort,
         selection: explorer.core.selection.SelectionState.empty(),
         error: .None,
         vlist: explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT),
     }
-    load_dir_into_pane(mut pane, norm)
+    load_dir_into_pane(mut pane, norm, show_hidden)
     move pane
 }
 
-pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService } {
+priv fn current_config(s: ShellState) -> explorer.core.config.AppConfig {
+    let tab_paths: Vec<str> = Vec.with_capacity(s.tabs.len())
+    for t in s.tabs {
+        tab_paths.push(explorer.core.nav.current(t.pane.history))
+    }
+    let pinned: Vec<explorer.core.config.PinnedFolder> = Vec.with_capacity(s.pinned_folders.len())
+    for pf in s.pinned_folders {
+        pinned.push(pf.clone())
+    }
+    let active_ix = active_tab_index(s)
+    let active_sort = if s.tabs.len() > 0u64 {
+        s.tabs[active_ix].pane.sort
+    } else {
+        explorer.core.model.SortSpec.default()
+    }
+    let cfg = explorer.core.config.AppConfig {
+        theme_dark: s.theme == .Dark,
+        show_hidden: s.show_hidden,
+        split_view: s.split_view,
+        tab_paths,
+        active_tab_ix: active_ix,
+        secondary_path: explorer.core.nav.current(s.secondary_pane.history),
+        sort_col: "name",
+        sort_asc: true,
+        folders_first: true,
+        pinned_folders: pinned,
+        window_w: s.win_width_pt,
+        window_h: s.win_height_pt,
+    }
+    explorer.core.config.apply_sort_spec(mut cfg, active_sort)
+    cfg
+}
+
+priv fn persist_config(s: ShellState) needs { explorer.services.ConfigService } {
+    let _ = explorer.services.ConfigService.save_config(current_config(s))
+}
+
+pub fn ShellState.initial() -> ShellState needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.WatchService,
+    explorer.services.ConfigService,
+} {
+    let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
     let known_folders = explorer.services.ShellService.known_folders()
-    let start_dir = explorer.core.nav.normalize_path(explorer.services.ShellService.initial_dir())
-    let secondary_dir = if drives.len() > 0u64 { drives[0u64].root_path.clone() } else { start_dir.clone() }
+    let default_dir = explorer.core.nav.normalize_path(explorer.services.ShellService.initial_dir())
+    let sort = explorer.core.config.sort_spec_from_config(cfg)
+    let show_hidden = cfg.show_hidden
+    let theme: explorer.ui.tokens.ThemeMode = if cfg.theme_dark { .Dark } else { .Light }
 
     let tabs = Vec.new<TabItem>()
-    tabs.push(TabItem {
-        id: 1u64,
-        title: explorer.core.nav.folder_name(start_dir),
-        pane: make_pane_at(start_dir),
-    })
+    let next_id: u64 = 1u64
+    for raw in cfg.tab_paths {
+        let norm = explorer.core.nav.normalize_path(raw)
+        if !norm.is_empty() && explorer.services.FsService.exists(norm) {
+            tabs.push(TabItem {
+                id: next_id,
+                title: explorer.core.nav.folder_name(norm),
+                pane: make_pane_at(norm, sort, show_hidden),
+            })
+            next_id += 1u64
+        }
+    }
+    if tabs.is_empty() {
+        tabs.push(TabItem {
+            id: next_id,
+            title: explorer.core.nav.folder_name(default_dir),
+            pane: make_pane_at(default_dir, sort, show_hidden),
+        })
+        next_id += 1u64
+    }
+    let active_ix = if cfg.active_tab_ix < tabs.len() { cfg.active_tab_ix } else { tabs.len() - 1u64 }
+    let start_dir = explorer.core.nav.current(tabs[active_ix].pane.history)
+
+    let sec_norm = explorer.core.nav.normalize_path(cfg.secondary_path)
+    let secondary_dir = if !sec_norm.is_empty() && explorer.services.FsService.exists(sec_norm) {
+        sec_norm
+    } else if drives.len() > 0u64 {
+        drives[0u64].root_path.clone()
+    } else {
+        start_dir.clone()
+    }
+
+    let pinned: Vec<explorer.core.config.PinnedFolder> = Vec.with_capacity(cfg.pinned_folders.len())
+    for pf in cfg.pinned_folders {
+        pinned.push(pf.clone())
+    }
 
     let watching = explorer.services.WatchService.watch_slot(WATCH_SLOT_PRIMARY, start_dir)
+    if cfg.split_view {
+        let _ = explorer.services.WatchService.watch_slot(WATCH_SLOT_SECONDARY, secondary_dir)
+    }
 
     ShellState {
-        theme: .Dark,
+        theme,
         tabs,
-        active_tab_ix: 0u64,
-        next_tab_id: 2u64,
-        split_view: false,
+        active_tab_ix: active_ix,
+        next_tab_id: next_id,
+        split_view: cfg.split_view,
         active_pane: .Primary,
-        secondary_pane: make_pane_at(secondary_dir),
+        secondary_pane: make_pane_at(secondary_dir, sort, show_hidden),
         drives,
         known_folders,
+        pinned_folders: pinned,
+        show_hidden,
         clipboard: explorer.core.selection.FileClipboard.empty(),
         rename: .None,
         context_menu: .None,
@@ -326,8 +415,8 @@ pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, e
         status_message: "",
         status_is_error: false,
         host_handle: 0u64,
-        win_width_pt: explorer.ui.tokens.WINDOW_DEFAULT_W,
-        win_height_pt: explorer.ui.tokens.WINDOW_DEFAULT_H,
+        win_width_pt: cfg.window_w,
+        win_height_pt: cfg.window_h,
         drag: .None,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
@@ -426,7 +515,13 @@ priv fn run_recursive_search(mut s: ShellState) needs { explorer.services.Search
     }
     let root = active_path_of(s)
     match try explorer.services.SearchService.search_tree(root, q, SEARCH_MAX_RESULTS) {
-        .Ok(hits) => {
+        .Ok(raw_hits) => {
+            let hits: Vec<explorer.core.search.SearchMatch> = Vec.with_capacity(raw_hits.len())
+            for h in raw_hits {
+                if s.show_hidden || (!h.entry.is_hidden && !h.entry.is_system) {
+                    hits.push(h.clone())
+                }
+            }
             let count = hits.len()
             s.search_results = move hits
             s.search_vlist = explorer.ui.file_list.make_vlist(count, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT)
@@ -496,32 +591,33 @@ priv fn selection_summary(pane: PaneState, entries: [explorer.core.model.FileEnt
     }
 }
 
-priv fn navigate_pane(mut pane: PaneState, raw_path: str) needs { explorer.services.FsService } {
+priv fn navigate_pane(mut pane: PaneState, raw_path: str, show_hidden: bool) needs { explorer.services.FsService } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     explorer.core.nav.push(mut pane.history, norm)
-    load_dir_into_pane(mut pane, norm)
+    load_dir_into_pane(mut pane, norm, show_hidden)
 }
 
-priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService, explorer.services.WatchService } {
+priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs { explorer.services.FsService, explorer.services.WatchService, explorer.services.ConfigService } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     if s.split_view && s.active_pane == .Secondary {
-        navigate_pane(mut s.secondary_pane, norm)
+        navigate_pane(mut s.secondary_pane, norm, s.show_hidden)
     } else if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
-        navigate_pane(mut s.tabs[ix].pane, norm)
+        navigate_pane(mut s.tabs[ix].pane, norm, s.show_hidden)
         s.tabs[ix].title = explorer.core.nav.folder_name(norm)
     }
     reset_search_state(mut s)
     sync_watches(mut s)
+    persist_config(s)
 }
 
 priv fn refresh_visible_panes(mut s: ShellState) needs { explorer.services.FsService } {
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
-        reload_pane_preserve_state(mut s.tabs[ix].pane)
+        reload_pane_preserve_state(mut s.tabs[ix].pane, s.show_hidden)
     }
     if s.split_view {
-        reload_pane_preserve_state(mut s.secondary_pane)
+        reload_pane_preserve_state(mut s.secondary_pane, s.show_hidden)
     }
 }
 
@@ -588,7 +684,7 @@ priv fn open_row_in_pane(
     mut s: ShellState,
     pane_side: explorer.core.tabs.ActivePane,
     index: u64,
-) needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService } {
+) needs { explorer.services.FsService, explorer.services.ShellService, explorer.services.WatchService, explorer.services.ConfigService } {
     let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
         .Primary => {
             if s.tabs.len() == 0u64 { return }
@@ -828,9 +924,36 @@ priv fn hit_test_drop_target(s: ShellState, x: f32, y: f32, origin_pane: explore
         } else {
             24.0 + n_qa.to_f32() * (explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_1)
         }
+        let n_pin = s.pinned_folders.len()
+        let pin_block_h: f32 = if n_pin == 0u64 {
+            0.0
+        } else {
+            let pin_y0 = explorer.ui.tokens.TOP_CHROME_H
+                + explorer.ui.tokens.SPACE_3
+                + qa_h
+                + explorer.ui.tokens.SPACE_2
+                + explorer.ui.tokens.SPACE_2
+                + explorer.ui.tokens.SPACE_2
+                + 24.0
+                + explorer.ui.tokens.SPACE_1
+            for i in 0..n_pin {
+                let py = pin_y0 + i.to_f32() * (explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_1)
+                if y >= py && y <= py + explorer.ui.tokens.CONTROL_H {
+                    return .Some(DropTarget {
+                        dir: s.pinned_folders[i].path.clone(),
+                        label: s.pinned_folders[i].label.clone(),
+                    })
+                }
+            }
+            24.0 + n_pin.to_f32() * (explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_1)
+                + explorer.ui.tokens.SPACE_2
+                + explorer.ui.tokens.SPACE_2
+                + explorer.ui.tokens.SPACE_2
+        }
         let drv_y0 = explorer.ui.tokens.TOP_CHROME_H
             + explorer.ui.tokens.SPACE_3
             + qa_h
+            + pin_block_h
             + explorer.ui.tokens.SPACE_2
             + explorer.ui.tokens.SPACE_2
             + explorer.ui.tokens.SPACE_2
@@ -1040,55 +1163,73 @@ priv fn draw_drag_badge(
 
 priv fn execute_palette_action(
     mut s: ShellState,
-    move action: explorer.core.search.PaletteAction,
+    move action: explorer.ui.palette.UiPaletteAction,
     mut cmds: ui.Cmds<ShellMsg>,
 ) needs {
     explorer.services.FsService,
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     match move action {
-        .JumpToPath { path } => navigate_active_pane(mut s, path)
-        .ToggleSplitView => {
-            s.split_view = !s.split_view
-            if !s.split_view {
-                s.active_pane = .Primary
-            }
-            sync_watches(mut s)
-        }
-        .ToggleTheme => s.theme = s.theme.toggle()
-        .ToggleSearchMode => {
-            s.search_mode = match s.search_mode {
-                .DirFilter => .RecursiveTree
-                .RecursiveTree => .DirFilter
-            }
-            s.search_focused = true
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            refresh_visible_panes(mut s)
             if s.search_mode == .RecursiveTree && search_active(s) {
                 run_recursive_search(mut s)
             }
-            cmds.focus(search_input_id())
+            set_feedback(mut s, if s.show_hidden { explorer.core.strings.HIDDEN_SHOWN } else { explorer.core.strings.HIDDEN_HIDDEN }, false)
+            persist_config(s)
         }
-        .NewTab => {
-            let id = s.next_tab_id
-            s.next_tab_id = id + 1u64
-            let target = active_path_of(s)
-            s.tabs.push(TabItem {
-                id,
-                title: explorer.core.nav.folder_name(target),
-                pane: make_pane_at(target),
-            })
-            s.active_tab_ix = s.tabs.len() - 1u64
-            s.active_pane = .Primary
-            reset_search_state(mut s)
-            sync_watches(mut s)
-            sync_titlebar_rects(s)
-        }
-        .NewFolder => create_new_item(mut s, true, mut cmds)
-        .Refresh => refresh_visible_panes(mut s)
-        .SwitchPane => {
-            if s.split_view {
-                s.active_pane = s.active_pane.toggle()
+        .Core { action: inner } => match move inner {
+            .JumpToPath { path } => navigate_active_pane(mut s, path)
+            .ToggleSplitView => {
+                s.split_view = !s.split_view
+                if !s.split_view {
+                    s.active_pane = .Primary
+                }
+                sync_watches(mut s)
+                persist_config(s)
+            }
+            .ToggleTheme => {
+                s.theme = s.theme.toggle()
+                persist_config(s)
+            }
+            .ToggleSearchMode => {
+                s.search_mode = match s.search_mode {
+                    .DirFilter => .RecursiveTree
+                    .RecursiveTree => .DirFilter
+                }
+                s.search_focused = true
+                if s.search_mode == .RecursiveTree && search_active(s) {
+                    run_recursive_search(mut s)
+                }
+                cmds.focus(search_input_id())
+            }
+            .NewTab => {
+                let id = s.next_tab_id
+                s.next_tab_id = id + 1u64
+                let target = active_path_of(s)
+                let sort = if s.tabs.len() > 0u64 { s.tabs[active_tab_index(s)].pane.sort } else { explorer.core.model.SortSpec.default() }
+                s.tabs.push(TabItem {
+                    id,
+                    title: explorer.core.nav.folder_name(target),
+                    pane: make_pane_at(target, sort, s.show_hidden),
+                })
+                s.active_tab_ix = s.tabs.len() - 1u64
+                s.active_pane = .Primary
+                reset_search_state(mut s)
+                sync_watches(mut s)
+                sync_titlebar_rects(s)
+                persist_config(s)
+            }
+            .NewFolder => create_new_item(mut s, true, mut cmds)
+            .Refresh => refresh_visible_panes(mut s)
+            .SwitchPane => {
+                if s.split_view {
+                    s.active_pane = s.active_pane.toggle()
+                }
             }
         }
     }
@@ -1243,6 +1384,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.F { n: 5u8 }, ui.Mods {}, .NavRefresh)
                 v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true }, .FocusSearch { tree_mode: false })
                 v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FocusSearch { tree_mode: true })
+                v.key(.Char { ch: 104u32 }, ui.Mods { cmd: true }, .ToggleHidden)
                 v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
                 v.key(.Left, ui.Mods { opt: true }, .NavBack)
                 v.key(.Right, ui.Mods { opt: true }, .NavForward)
@@ -1319,11 +1461,13 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     p,
                     current_path,
                     s.known_folders.view_of(),
+                    s.pinned_folders.view_of(),
                     s.drives.view_of(),
                     s.watch_active,
                     s.watch_refresh_count,
                     drop_target_dir,
                     |path| ShellMsg.NavigateTo { path: path.clone() },
+                    |path| ShellMsg.UnpinPath { path: path.clone() },
                 )
 
                 v.row("panes", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
@@ -1433,6 +1577,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     on_cut: .CutSelected,
                     on_paste: .Paste,
                     on_copy_path: .CopyPath,
+                    on_toggle_pin: .TogglePinMenuTarget,
                     on_new_folder: .NewFolder,
                     on_new_file: .NewFile,
                     on_recycle: .RecycleSelected,
@@ -1479,19 +1624,96 @@ pub fn on(
     explorer.services.SearchService,
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
+    explorer.services.ConfigService,
 } {
     match move msg {
         .ToggleTheme => {
             s.theme = s.theme.toggle()
+            persist_config(s)
+        }
+        .ToggleHidden => {
+            s.show_hidden = !s.show_hidden
+            refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            }
+            set_feedback(mut s, if s.show_hidden { explorer.core.strings.HIDDEN_SHOWN } else { explorer.core.strings.HIDDEN_HIDDEN }, false)
+            persist_config(s)
+        }
+        .TogglePinMenuTarget => {
+            let target_dir: Option<str> = match s.context_menu {
+                .Some(menu) => match menu.target {
+                    .Row { pane, index } => {
+                        let entries: Vec<explorer.core.model.FileEntry> = match pane {
+                            .Primary => if s.tabs.len() > 0u64 {
+                                let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+                                e
+                            } else { [] }
+                            .Secondary => {
+                                let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+                                e
+                            }
+                        }
+                        if index < entries.len() && entries[index].kind == .Folder {
+                            .Some(entries[index].full_path.clone())
+                        } else {
+                            .None
+                        }
+                    }
+                    .Background { pane } => match pane {
+                        .Primary => if s.tabs.len() > 0u64 { .Some(explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history)) } else { .None }
+                        .Secondary => .Some(explorer.core.nav.current(s.secondary_pane.history))
+                    }
+                }
+                .None => .None
+            }
+            s.context_menu = .None
+            if target_dir is .Some(dir) {
+                let cfg = current_config(s)
+                if explorer.core.config.is_pinned(cfg, dir) {
+                    if explorer.core.config.unpin_folder(mut cfg, dir) {
+                        s.pinned_folders = cfg.pinned_folders
+                        set_feedback(mut s, explorer.core.strings.UNPINNED_STATUS, false)
+                        persist_config(s)
+                    }
+                } else if explorer.core.config.pin_folder(mut cfg, dir) {
+                    s.pinned_folders = cfg.pinned_folders
+                    set_feedback(mut s, explorer.core.strings.PINNED_STATUS, false)
+                    persist_config(s)
+                }
+            }
+        }
+        .TogglePinPath { path } => {
+            let cfg = current_config(s)
+            if explorer.core.config.is_pinned(cfg, path) {
+                if explorer.core.config.unpin_folder(mut cfg, path) {
+                    s.pinned_folders = cfg.pinned_folders
+                    set_feedback(mut s, explorer.core.strings.UNPINNED_STATUS, false)
+                    persist_config(s)
+                }
+            } else if explorer.core.config.pin_folder(mut cfg, path) {
+                s.pinned_folders = cfg.pinned_folders
+                set_feedback(mut s, explorer.core.strings.PINNED_STATUS, false)
+                persist_config(s)
+            }
+        }
+        .UnpinPath { path } => {
+            let cfg = current_config(s)
+            if explorer.core.config.unpin_folder(mut cfg, path) {
+                s.pinned_folders = cfg.pinned_folders
+                set_feedback(mut s, explorer.core.strings.UNPINNED_STATUS, false)
+                persist_config(s)
+            }
         }
         .AddTab => {
             let id = s.next_tab_id
             s.next_tab_id = id + 1u64
             let target = active_path_of(s)
+            let sort = if s.tabs.len() > 0u64 { s.tabs[active_tab_index(s)].pane.sort } else { explorer.core.model.SortSpec.default() }
             s.tabs.push(TabItem {
                 id,
                 title: explorer.core.nav.folder_name(target),
-                pane: make_pane_at(target),
+                pane: make_pane_at(target, sort, s.show_hidden),
             })
             s.active_tab_ix = s.tabs.len() - 1u64
             s.active_pane = .Primary
@@ -1501,6 +1723,7 @@ pub fn on(
             reset_search_state(mut s)
             sync_watches(mut s)
             sync_titlebar_rects(s)
+            persist_config(s)
         }
         .SelectTab { index } => {
             if index < s.tabs.len() {
@@ -1512,6 +1735,7 @@ pub fn on(
                 reset_search_state(mut s)
                 sync_watches(mut s)
                 sync_titlebar_rects(s)
+                persist_config(s)
             }
         }
         .CloseTab { index } => {
@@ -1527,6 +1751,7 @@ pub fn on(
                 reset_search_state(mut s)
                 sync_watches(mut s)
                 sync_titlebar_rects(s)
+                persist_config(s)
             }
         }
         .NextTab => {
@@ -1538,6 +1763,7 @@ pub fn on(
             reset_search_state(mut s)
             sync_watches(mut s)
             sync_titlebar_rects(s)
+            persist_config(s)
         }
         .PrevTab => {
             s.active_tab_ix = explorer.core.tabs.prev_tab_index(s.active_tab_ix, s.tabs.len())
@@ -1548,6 +1774,7 @@ pub fn on(
             reset_search_state(mut s)
             sync_watches(mut s)
             sync_titlebar_rects(s)
+            persist_config(s)
         }
         .JumpTab { one_based } => {
             if explorer.core.tabs.jump_tab_index(one_based, s.tabs.len()) is .Some(target_ix) {
@@ -1559,6 +1786,7 @@ pub fn on(
                 reset_search_state(mut s)
                 sync_watches(mut s)
                 sync_titlebar_rects(s)
+                persist_config(s)
             }
         }
         .ToggleSplitView => {
@@ -1568,6 +1796,7 @@ pub fn on(
             }
             s.context_menu = .None
             sync_watches(mut s)
+            persist_config(s)
         }
         .FocusPane { pane } => {
             if s.active_pane != pane {
@@ -1592,12 +1821,12 @@ pub fn on(
         .NavBack => {
             if s.split_view && s.active_pane == .Secondary {
                 if explorer.core.nav.go_back(mut s.secondary_pane.history) is .Some(prev) {
-                    load_dir_into_pane(mut s.secondary_pane, prev)
+                    load_dir_into_pane(mut s.secondary_pane, prev, s.show_hidden)
                 }
             } else if s.tabs.len() > 0u64 {
                 let ix = active_tab_index(s)
                 if explorer.core.nav.go_back(mut s.tabs[ix].pane.history) is .Some(prev) {
-                    load_dir_into_pane(mut s.tabs[ix].pane, prev)
+                    load_dir_into_pane(mut s.tabs[ix].pane, prev, s.show_hidden)
                     s.tabs[ix].title = explorer.core.nav.folder_name(prev)
                 }
             }
@@ -1606,16 +1835,17 @@ pub fn on(
             s.context_menu = .None
             reset_search_state(mut s)
             sync_watches(mut s)
+            persist_config(s)
         }
         .NavForward => {
             if s.split_view && s.active_pane == .Secondary {
                 if explorer.core.nav.go_forward(mut s.secondary_pane.history) is .Some(next) {
-                    load_dir_into_pane(mut s.secondary_pane, next)
+                    load_dir_into_pane(mut s.secondary_pane, next, s.show_hidden)
                 }
             } else if s.tabs.len() > 0u64 {
                 let ix = active_tab_index(s)
                 if explorer.core.nav.go_forward(mut s.tabs[ix].pane.history) is .Some(next) {
-                    load_dir_into_pane(mut s.tabs[ix].pane, next)
+                    load_dir_into_pane(mut s.tabs[ix].pane, next, s.show_hidden)
                     s.tabs[ix].title = explorer.core.nav.folder_name(next)
                 }
             }
@@ -1624,6 +1854,7 @@ pub fn on(
             s.context_menu = .None
             reset_search_state(mut s)
             sync_watches(mut s)
+            persist_config(s)
         }
         .NavUp => {
             let cur = active_path_of(s)
@@ -1651,6 +1882,7 @@ pub fn on(
                 }
                 .Secondary => resort_pane(mut s.secondary_pane, col)
             }
+            persist_config(s)
         }
         .SelectRow { pane, index, mods } => {
             let was_search_focused = s.search_focused
@@ -2089,9 +2321,19 @@ pub fn on(
                 }
             }
             let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
+            let (pin_vis, pin_on): (bool, bool) = {
+                let entries = active_effective_entries(s)
+                if index < entries.len() && entries[index].kind == .Folder {
+                    (true, explorer.core.config.is_pinned(current_config(s), entries[index].full_path))
+                } else {
+                    (false, false)
+                }
+            }
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Row { pane, index },
                 paste_enabled: can_paste,
+                pin_visible: pin_vis,
+                pin_is_pinned: pin_on,
                 anchor_x: x,
                 anchor_y: y,
             })
@@ -2099,9 +2341,13 @@ pub fn on(
         .OpenBgMenu { pane, x, y } => {
             s.active_pane = pane
             let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
+            let cur_dir = active_path_of(s)
+            let pin_on = explorer.core.config.is_pinned(current_config(s), cur_dir)
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Background { pane },
                 paste_enabled: can_paste,
+                pin_visible: !cur_dir.is_empty(),
+                pin_is_pinned: pin_on,
                 anchor_x: x,
                 anchor_y: y,
             })
@@ -2163,18 +2409,20 @@ pub fn on(
             s.search_focused = false
             s.palette = .Some(explorer.ui.palette.PaletteState.open(
                 s.known_folders.view_of(),
+                s.pinned_folders.view_of(),
                 s.drives.view_of(),
-                s.split_view,
+                explorer.ui.palette.PaletteFlags { split_view: s.split_view, show_hidden: s.show_hidden },
             ))
             cmds.focus(palette_input_id())
         }
         .PaletteQueryChanged { value } => {
-            let all = explorer.core.search.build_palette_items(
+            let all = explorer.ui.palette.build_ui_palette_items(
                 s.known_folders.view_of(),
+                s.pinned_folders.view_of(),
                 s.drives.view_of(),
-                s.split_view,
+                explorer.ui.palette.PaletteFlags { split_view: s.split_view, show_hidden: s.show_hidden },
             )
-            let filtered = explorer.core.search.filter_palette_items(all.view_of(), value)
+            let filtered = explorer.ui.palette.filter_ui_palette_items(all.view_of(), value)
             s.palette = .Some(explorer.ui.palette.PaletteState {
                 query: move value,
                 items: move filtered,
@@ -2213,10 +2461,10 @@ pub fn on(
             }
             if changed_p && s.tabs.len() > 0u64 {
                 let ix = active_tab_index(s)
-                reload_pane_preserve_state(mut s.tabs[ix].pane)
+                reload_pane_preserve_state(mut s.tabs[ix].pane, s.show_hidden)
             }
             if changed_s && s.split_view {
-                reload_pane_preserve_state(mut s.secondary_pane)
+                reload_pane_preserve_state(mut s.secondary_pane, s.show_hidden)
             }
             if changed_p || changed_s {
                 s.watch_refresh_count += 1u64

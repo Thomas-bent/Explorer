@@ -415,6 +415,26 @@ pub fn style_cut_row_selected(p: Palette, focused: bool) -> ui.Style {
     }
 }
 
+pub fn style_hidden_row(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        opacity: 0.65,
+    }
+}
+
+pub fn style_hidden_row_selected(p: Palette, focused: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+        border_w: if focused { HAIRLINE_W } else { 0.0 },
+        border: if focused { .Some(p.accent) } else { .None },
+        opacity: 0.65,
+    }
+}
+
 pub fn style_menu_backdrop() -> ui.Style {
     ui.Style {
         bg: .Some(ui.Color.clear()),

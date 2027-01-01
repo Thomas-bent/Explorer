@@ -1,0 +1,197 @@
+namespace explorer.core.config
+
+/// User-pinned Quick Access bookmark persisted in `config.json`.
+@derive(std.Json, Eq, Show)
+pub struct PinnedFolder {
+    pub label: str
+    pub path: str
+}
+
+/// Persisted session, layout, preference, and bookmark state for Blood-Explorer.
+@derive(std.Json, Eq, Show)
+pub struct AppConfig {
+    pub theme_dark: bool
+    pub show_hidden: bool
+    pub split_view: bool
+    pub tab_paths: Vec<str>
+    pub active_tab_ix: u64
+    pub secondary_path: str
+    pub sort_col: str
+    pub sort_asc: bool
+    pub folders_first: bool
+    pub pinned_folders: Vec<PinnedFolder>
+    pub window_w: f32
+    pub window_h: f32
+}
+
+/// Default clean configuration for first launch or corrupt-config fallback.
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        theme_dark: true,
+        show_hidden: false,
+        split_view: false,
+        tab_paths: [],
+        active_tab_ix: 0,
+        secondary_path: "",
+        sort_col: "name",
+        sort_asc: true,
+        folders_first: true,
+        pinned_folders: [],
+        window_w: 1200.0,
+        window_h: 760.0,
+    }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v != v {
+        fallback
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Serializes `cfg` to JSON text.
+pub fn encode_config(cfg: AppConfig) -> str {
+    std.json.encode(cfg)
+}
+
+/// Deserializes `raw` JSON into `AppConfig`, falling back cleanly to defaults
+/// on empty or malformed input and clamping window bounds & indices.
+pub fn decode_config(raw: str) -> AppConfig {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return AppConfig.default()
+    }
+    let decoded = try std.json.decode<AppConfig>(trimmed)
+    let .Ok(cfg) = decoded else {
+        return AppConfig.default()
+    }
+    cfg.window_w = clamp_f32(cfg.window_w, 800.0, 7680.0, 1200.0)
+    cfg.window_h = clamp_f32(cfg.window_h, 480.0, 4320.0, 760.0)
+    if cfg.tab_paths.is_empty() {
+        cfg.active_tab_ix = 0
+    } else if cfg.active_tab_ix >= cfg.tab_paths.len() {
+        cfg.active_tab_ix = cfg.tab_paths.len() - 1
+    }
+    let clean_pins: Vec<PinnedFolder> = []
+    for pin in cfg.pinned_folders {
+        let norm = explorer.core.nav.normalize_path(pin.path)
+        if !norm.is_empty() {
+            let dup = for existing in clean_pins {
+                if explorer.core.listing.cmp_ascii_ci(existing.path, norm) == .Equal {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                let lbl = if pin.label.trim().is_empty() {
+                    explorer.core.nav.folder_name(norm)
+                } else {
+                    pin.label.clone()
+                }
+                clean_pins.push(PinnedFolder { label: lbl, path: norm })
+            }
+        }
+    }
+    cfg.pinned_folders = clean_pins
+    cfg
+}
+
+/// Returns true when `path` is already pinned (case-insensitive normalized match).
+pub fn is_pinned(cfg: AppConfig, path: str) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() {
+        return false
+    }
+    for pin in cfg.pinned_folders {
+        if explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(pin.path), norm) == .Equal {
+            return true
+        }
+    }
+    false
+}
+
+/// Pins `path` to Quick Access. Returns `true` if added, `false` if empty or duplicate.
+pub fn pin_folder(mut cfg: AppConfig, path: str) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || is_pinned(cfg, norm) {
+        return false
+    }
+    let label = explorer.core.nav.folder_name(norm)
+    cfg.pinned_folders.push(PinnedFolder {
+        label,
+        path: norm,
+    })
+    true
+}
+
+/// Removes `path` from Quick Access pins. Returns `true` if removed.
+pub fn unpin_folder(mut cfg: AppConfig, path: str) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() {
+        return false
+    }
+    let removed = false
+    let next: Vec<PinnedFolder> = Vec.with_capacity(cfg.pinned_folders.len())
+    for pin in cfg.pinned_folders {
+        if explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(pin.path), norm) == .Equal {
+            removed = true
+        } else {
+            next.push(pin.clone())
+        }
+    }
+    if removed {
+        cfg.pinned_folders = next
+    }
+    removed
+}
+
+/// Converts persisted sort fields into a typed `SortSpec`.
+pub fn sort_spec_from_config(cfg: AppConfig) -> explorer.core.model.SortSpec {
+    let col: explorer.core.model.SortColumn = if explorer.core.listing.cmp_ascii_ci(cfg.sort_col, "modified") == .Equal {
+        .Modified
+    } else if explorer.core.listing.cmp_ascii_ci(cfg.sort_col, "type") == .Equal {
+        .Type
+    } else if explorer.core.listing.cmp_ascii_ci(cfg.sort_col, "size") == .Equal {
+        .Size
+    } else {
+        .Name
+    }
+    let dir: explorer.core.model.SortDir = if cfg.sort_asc { .Asc } else { .Desc }
+    explorer.core.model.SortSpec {
+        col,
+        dir,
+        folders_first: cfg.folders_first,
+    }
+}
+
+/// Copies a typed `SortSpec` back into `cfg`.
+pub fn apply_sort_spec(mut cfg: AppConfig, spec: explorer.core.model.SortSpec) {
+    cfg.sort_col = match spec.col {
+        .Name => "name",
+        .Modified => "modified",
+        .Type => "type",
+        .Size => "size",
+    }
+    cfg.sort_asc = spec.dir == .Asc
+    cfg.folders_first = spec.folders_first
+}
+
+/// Filters hidden and system entries unless `show_hidden` is enabled.
+pub fn filter_hidden(
+    entries: [explorer.core.model.FileEntry],
+    show_hidden: bool,
+) -> Vec<explorer.core.model.FileEntry> {
+    let out: Vec<explorer.core.model.FileEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        if show_hidden || (!e.is_hidden && !e.is_system) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
