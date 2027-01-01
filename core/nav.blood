@@ -1,0 +1,308 @@
+namespace explorer.core.nav
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+/// Returns true for canonical Windows drive roots such as `C:\`.
+pub fn is_drive_root(path: str) -> bool {
+    path.len() == 3 && is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) == '\\'
+}
+
+/// Normalizes a Windows path: converts `/` to `\`, trims whitespace, collapses
+/// duplicate separators (preserving leading `\\` for UNC paths), turns `C:` into
+/// `C:\`, and removes trailing `\` except on drive roots.
+pub fn normalize_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+
+    let is_unc = trimmed.len() >= 2
+        && (trimmed.byte(0) == '\\' || trimmed.byte(0) == '/')
+        && (trimmed.byte(1) == '\\' || trimmed.byte(1) == '/')
+
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len() + 1)
+    let start: u64 = if is_unc {
+        buf.push_str("\\\\")
+        2
+    } else {
+        0
+    }
+
+    let prev_sep = is_unc
+    for i in start..trimmed.len() {
+        let raw_b = trimmed.byte(i)
+        let b = if raw_b == '/' { '\\' } else { raw_b }
+        if b == '\\' {
+            if !prev_sep {
+                buf.push_byte('\\')
+                prev_sep = true
+            }
+        } else {
+            buf.push_byte(b)
+            prev_sep = false
+        }
+    }
+
+    let out = buf.to_str() ?? trimmed.clone()
+    if out.len() == 2 && is_ascii_alpha(out.byte(0)) && out.byte(1) == ':' {
+        out.push("\\")
+        return out
+    }
+
+    while out.len() > 3 && out.byte(out.len() - 1) == '\\' {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    if out.len() == 3 && is_unc && out.byte(2) == '\\' {
+        return "\\\\"
+    }
+    if out.len() > 1 && out.byte(out.len() - 1) == '\\' && !is_drive_root(out) && out != "\\\\" {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    out
+}
+
+/// Returns the drive root (`C:\`) for a drive-rooted path, or `.None`.
+pub fn drive_root_of(path: str) -> Option<str> {
+    let norm = normalize_path(path)
+    if norm.len() >= 3 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == ':' && norm.byte(2) == '\\' {
+        let buf = std.bytes.Bytes.with_capacity(3)
+        buf.push_byte(to_ascii_upper(norm.byte(0)))
+        buf.push_str(":\\")
+        try buf.to_str()
+    } else {
+        .None
+    }
+}
+
+/// Returns the parent directory of `path`, or `.None` at a drive or UNC root.
+pub fn parent_path(path: str) -> Option<str> {
+    let norm = normalize_path(path)
+    if norm.is_empty() || is_drive_root(norm) || norm == "\\\\" {
+        return .None
+    }
+
+    let last_sep: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+
+    match last_sep {
+        .None => .None,
+        .Some(idx) => {
+            if idx == 0 {
+                .None
+            } else if idx == 2 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == ':' {
+                .Some(norm[0..3].clone())
+            } else if idx == 1 && norm.byte(0) == '\\' {
+                .None
+            } else {
+                .Some(norm[0..idx].clone())
+            }
+        },
+    }
+}
+
+/// Returns the display name of the final path segment (or `C:\` at drive root).
+pub fn folder_name(path: str) -> str {
+    let norm = normalize_path(path)
+    if norm.is_empty() {
+        return ""
+    }
+    if is_drive_root(norm) {
+        return norm
+    }
+    let last_sep: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .None => norm,
+        .Some(idx) => {
+            if idx + 1 >= norm.len() {
+                norm
+            } else {
+                norm[(idx + 1)..norm.len()].clone()
+            }
+        },
+    }
+}
+
+/// Joins a directory path and child name with a single `\`.
+pub fn join_path(dir: str, name: str) -> str {
+    let base = normalize_path(dir)
+    if base.is_empty() {
+        return normalize_path(name)
+    }
+    if name.is_empty() {
+        return base
+    }
+    let out = base.clone()
+    if out.byte(out.len() - 1) != '\\' {
+        out.push("\\")
+    }
+    out.push(name)
+    normalize_path(out)
+}
+
+/// Splits a path into clickable breadcrumb segments from drive root to target.
+pub fn breadcrumbs(path: str) -> Vec<explorer.core.model.Breadcrumb> {
+    let norm = normalize_path(path)
+    let out: Vec<explorer.core.model.Breadcrumb> = []
+    if norm.is_empty() {
+        return out
+    }
+
+    if norm.len() >= 3 && is_ascii_alpha(norm.byte(0)) && norm.byte(1) == ':' && norm.byte(2) == '\\' {
+        let drive_label = norm[0..2].clone()
+        let drive_path = norm[0..3].clone()
+        out.push(explorer.core.model.Breadcrumb {
+            label: drive_label,
+            path: drive_path,
+        })
+        if norm.len() == 3 {
+            return out
+        }
+        let seg_start: u64 = 3
+        for i in 3..=norm.len() {
+            let at_end = i == norm.len()
+            let is_sep = if at_end { false } else { norm.byte(i) == '\\' }
+            if at_end || is_sep {
+                if i > seg_start {
+                    out.push(explorer.core.model.Breadcrumb {
+                        label: norm[seg_start..i].clone(),
+                        path: norm[0..i].clone(),
+                    })
+                }
+                seg_start = i + 1
+            }
+        }
+        return out
+    }
+
+    if norm.len() > 2 && norm.byte(0) == '\\' && norm.byte(1) == '\\' {
+        let seg_start: u64 = 2
+        for i in 2..=norm.len() {
+            let at_end = i == norm.len()
+            let is_sep = if at_end { false } else { norm.byte(i) == '\\' }
+            if at_end || is_sep {
+                if i > seg_start {
+                    out.push(explorer.core.model.Breadcrumb {
+                        label: norm[seg_start..i].clone(),
+                        path: norm[0..i].clone(),
+                    })
+                }
+                seg_start = i + 1
+            }
+        }
+        return out
+    }
+
+    out.push(explorer.core.model.Breadcrumb {
+        label: norm.clone(),
+        path: norm,
+    })
+    out
+}
+
+/// Extracts the lowercase ASCII file extension without a leading dot.
+/// Returns `""` for folders, trailing dots, or dotfiles without another dot.
+pub fn file_extension_lower(name: str, kind: explorer.core.model.EntryKind) -> str {
+    if kind == .Folder || name.is_empty() {
+        return ""
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .None => "",
+        .Some(dot) => {
+            if dot == 0 || dot + 1 >= name.len() {
+                return ""
+            }
+            let buf = std.bytes.Bytes.with_capacity(name.len() - dot - 1)
+            for i in (dot + 1)..name.len() {
+                buf.push_byte(to_ascii_lower(name.byte(i)))
+            }
+            buf.to_str() ?? ""
+        },
+    }
+}
+
+/// Creates a new navigation history rooted at `initial_path`.
+pub fn history_new(initial_path: str) -> explorer.core.model.NavHistory {
+    let norm = normalize_path(initial_path)
+    explorer.core.model.NavHistory {
+        entries: [norm],
+        index: 0,
+    }
+}
+
+/// Returns the active path in `h`.
+pub fn current(h: explorer.core.model.NavHistory) -> str {
+    match h.entries.get_view(h.index) {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+/// Returns true when `go_back` can move to an earlier entry.
+pub fn can_back(h: explorer.core.model.NavHistory) -> bool {
+    h.index > 0 && !h.entries.is_empty()
+}
+
+/// Returns true when `go_forward` can move to a later entry.
+pub fn can_forward(h: explorer.core.model.NavHistory) -> bool {
+    !h.entries.is_empty() && h.index + 1 < h.entries.len()
+}
+
+/// Navigates to `raw_path`, truncating any forward entries.
+/// No-op when `raw_path` matches the current entry.
+pub fn push(mut h: explorer.core.model.NavHistory, raw_path: str) {
+    let norm = normalize_path(raw_path)
+    if norm.is_empty() {
+        return
+    }
+    if !h.entries.is_empty() && current(h) == norm {
+        return
+    }
+    if h.index + 1 < h.entries.len() {
+        h.entries.truncate(h.index + 1)
+    }
+    h.entries.push(norm)
+    h.index = h.entries.len() - 1
+}
+
+/// Moves one step back in history and returns the new path, if any.
+pub fn go_back(mut h: explorer.core.model.NavHistory) -> Option<str> {
+    if !can_back(h) {
+        return .None
+    }
+    h.index -= 1
+    .Some(current(h))
+}
+
+/// Moves one step forward in history and returns the new path, if any.
+pub fn go_forward(mut h: explorer.core.model.NavHistory) -> Option<str> {
+    if !can_forward(h) {
+        return .None
+    }
+    h.index += 1
+    .Some(current(h))
+}

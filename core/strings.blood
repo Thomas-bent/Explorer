@@ -44,3 +44,12 @@ pub const UNIFIED_TITLEBAR: str = "Unified titlebar"
 pub const STATUS_ITEMS: str = "items"
 pub const STATUS_SELECTED: str = "selected"
 pub const STATUS_FREE: str = "free"
+
+// Navigation, types, and empty/error states
+pub const HOME: str = "Home"
+pub const EDIT_PATH: str = "Edit path"
+pub const FOLDER_TYPE: str = "Folder"
+pub const FILE_TYPE: str = "File"
+pub const ACCESS_DENIED: str = "Access denied"
+pub const FOLDER_NOT_FOUND: str = "Folder not found"
+pub const READ_ERROR: str = "Unable to read folder"

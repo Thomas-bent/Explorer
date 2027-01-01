@@ -1,7 +1,13 @@
 namespace explorer
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
+    provide {
+        std.Unsafe,
+        explorer.win32.WinFsSys,
+        explorer.services.FsService.Live,
+        explorer.services.ShellService.Live,
+        ui.WindowHost,
+    } {
         let mode = ui.SurfaceMode.Standard {
             unified_toolbar: true,
             min_w_pt: explorer.ui.tokens.WINDOW_MIN_W,
@@ -26,7 +32,7 @@ pub fn main() -> u8 {
             mut state,
             16u64,
             explorer.ui.shell.draw,
-            explorer.ui.shell.on,
+            |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
         )
         0u8
     }

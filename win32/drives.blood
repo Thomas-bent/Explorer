@@ -1,0 +1,129 @@
+namespace explorer.win32
+
+priv fn read_drive_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8)
+        | (buf[off + 2].to_u32() << 16)
+        | (buf[off + 3].to_u32() << 24)
+}
+
+priv fn read_drive_u64(buf: [u8], off: u64) -> u64 {
+    let lo = read_drive_u32(buf, off).to_u64()
+    let hi = read_drive_u32(buf, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Lists all ready logical drives without triggering OS error dialogs.
+pub fn list_drives() -> Vec<explorer.core.model.DriveInfo> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let out_len: u64 = 0
+    let out_count: u32 = 0
+    let rc = WinFsSys.list_drives_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len, mut out_count)
+    if rc == 2 {
+        buf = Vec.filled(out_len + 1024u64, 0u8)
+        rc = WinFsSys.list_drives_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len, mut out_count)
+    }
+    let out: Vec<explorer.core.model.DriveInfo> = []
+    if rc != 0 {
+        return out
+    }
+    let view = buf.view_of()
+    let pos: u64 = 0
+    while pos + 24u64 <= out_len {
+        let root_len = read_drive_u32(view, pos).to_u64()
+        let label_len = read_drive_u32(view, pos + 4).to_u64()
+        let free_bytes = read_drive_u64(view, pos + 8)
+        let total_bytes = read_drive_u64(view, pos + 16)
+        let root_start = pos + 24u64
+        let root_end = root_start + root_len
+        let label_end = root_end + label_len
+        if label_end > out_len {
+            break
+        }
+        let root_path = std.text.from_utf8_slice(view[root_start..root_end]) ?? ""
+        let label = if label_len > 0 {
+            std.text.from_utf8_slice(view[root_end..label_end]) ?? ""
+        } else {
+            ""
+        }
+        pos = label_end
+        if !root_path.is_empty() {
+            out.push(explorer.core.model.DriveInfo {
+                root_path: explorer.core.nav.normalize_path(root_path),
+                label,
+                free_bytes,
+                total_bytes,
+            })
+        }
+    }
+    out
+}
+
+priv fn push_if_exists(
+    mut out: Vec<explorer.core.model.KnownFolder>,
+    label: str,
+    path: str,
+    icon_key: str,
+) needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if !norm.is_empty() && exists(norm) {
+        out.push(explorer.core.model.KnownFolder {
+            label: label.clone(),
+            path: norm,
+            icon_key: icon_key.clone(),
+        })
+    }
+}
+
+/// Resolves Quick Access known folders from `USERPROFILE` on Windows.
+pub fn known_folders() -> Vec<explorer.core.model.KnownFolder> needs { WinFsSys } {
+    let out: Vec<explorer.core.model.KnownFolder> = []
+    if get_env("USERPROFILE") is .Some(profile) {
+        let base = explorer.core.nav.normalize_path(profile)
+        push_if_exists(mut out, explorer.core.strings.HOME, base, "home")
+        let docs_projects = explorer.core.nav.join_path(
+            explorer.core.nav.join_path(base, "Documents"),
+            "projects",
+        )
+        if exists(docs_projects) {
+            push_if_exists(mut out, explorer.core.strings.PLACEHOLDER_PROJECTS, docs_projects, "folder")
+        } else {
+            let home_projects = explorer.core.nav.join_path(base, "Projects")
+            push_if_exists(mut out, explorer.core.strings.PLACEHOLDER_PROJECTS, home_projects, "folder")
+        }
+        push_if_exists(
+            mut out,
+            explorer.core.strings.PLACEHOLDER_DESKTOP,
+            explorer.core.nav.join_path(base, "Desktop"),
+            "folder",
+        )
+        push_if_exists(
+            mut out,
+            explorer.core.strings.PLACEHOLDER_DOCUMENTS,
+            explorer.core.nav.join_path(base, "Documents"),
+            "folder",
+        )
+        push_if_exists(
+            mut out,
+            explorer.core.strings.PLACEHOLDER_DOWNLOADS,
+            explorer.core.nav.join_path(base, "Downloads"),
+            "folder",
+        )
+    }
+    out
+}
+
+/// Returns the initial startup directory (`USERPROFILE`, first drive, or `C:\`).
+pub fn initial_dir() -> str needs { WinFsSys } {
+    if get_env("USERPROFILE") is .Some(profile) {
+        let norm = explorer.core.nav.normalize_path(profile)
+        if !norm.is_empty() && exists(norm) {
+            return norm
+        }
+    }
+    let drives = list_drives()
+    if drives.get_view(0) is .Some(first) {
+        return first.root_path.clone()
+    }
+    "C:\\"
+}

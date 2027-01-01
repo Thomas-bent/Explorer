@@ -1,0 +1,227 @@
+namespace explorer.core.listing
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn flip_ordering(ord: Ordering) -> Ordering {
+    match ord {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+/// Case-insensitive ASCII lexicographical comparison.
+pub fn cmp_ascii_ci(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = to_ascii_lower(a.byte(i))
+        let cb = to_ascii_lower(b.byte(i))
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Human-readable type column label for a directory entry.
+pub fn entry_type_label(entry: explorer.core.model.FileEntry) -> str {
+    if entry.kind == .Folder {
+        return explorer.core.strings.FOLDER_TYPE
+    }
+    if entry.extension.is_empty() {
+        return explorer.core.strings.FILE_TYPE
+    }
+    let buf = std.bytes.Bytes.with_capacity(entry.extension.len())
+    for i in 0..entry.extension.len() {
+        buf.push_byte(to_ascii_upper(entry.extension.byte(i)))
+    }
+    let out = buf.to_str() ?? entry.extension.clone()
+    out.push(" file")
+    out
+}
+
+priv fn compare_entries(
+    a: explorer.core.model.FileEntry,
+    b: explorer.core.model.FileEntry,
+    spec: explorer.core.model.SortSpec,
+) -> Ordering {
+    if spec.folders_first {
+        let a_dir = a.kind == .Folder
+        let b_dir = b.kind == .Folder
+        if a_dir && !b_dir { return .Less }
+        if !a_dir && b_dir { return .Greater }
+    }
+
+    let primary: Ordering = match spec.col {
+        .Name => cmp_ascii_ci(a.name, b.name),
+        .Modified => {
+            if a.modified_unix_s < b.modified_unix_s {
+                .Less
+            } else if a.modified_unix_s > b.modified_unix_s {
+                .Greater
+            } else {
+                .Equal
+            }
+        },
+        .Type => {
+            let ta = entry_type_label(a)
+            let tb = entry_type_label(b)
+            cmp_ascii_ci(ta, tb)
+        },
+        .Size => {
+            if a.size_bytes < b.size_bytes {
+                .Less
+            } else if a.size_bytes > b.size_bytes {
+                .Greater
+            } else {
+                .Equal
+            }
+        },
+    }
+
+    let ordered = if spec.dir == .Desc { flip_ordering(primary) } else { primary }
+    if ordered != .Equal {
+        ordered
+    } else {
+        cmp_ascii_ci(a.name, b.name)
+    }
+}
+
+/// Deterministically sorts `entries` in place according to `spec`.
+pub fn sort_entries(
+    mut entries: Vec<explorer.core.model.FileEntry>,
+    spec: explorer.core.model.SortSpec,
+) {
+    entries.sort_by { a, b => compare_entries(a, b, spec) }
+}
+
+priv fn format_scaled_unit(bytes: u64, unit_bytes: u64, unit: str) -> str {
+    let tenths = (bytes * 10 + (unit_bytes / 2)) / unit_bytes
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if whole >= 100 {
+        "$whole $unit"
+    } else {
+        "$whole.$frac $unit"
+    }
+}
+
+/// Formats a byte count using binary units (`B`, `KB`, `MB`, `GB`, `TB`).
+pub fn format_size_bytes(bytes: u64) -> str {
+    let kb: u64 = 1024
+    let mb: u64 = kb * 1024
+    let gb: u64 = mb * 1024
+    let tb: u64 = gb * 1024
+    if bytes < kb {
+        "$bytes B"
+    } else if bytes < mb {
+        format_scaled_unit(bytes, kb, "KB")
+    } else if bytes < gb {
+        format_scaled_unit(bytes, mb, "MB")
+    } else if bytes < tb {
+        format_scaled_unit(bytes, gb, "GB")
+    } else {
+        format_scaled_unit(bytes, tb, "TB")
+    }
+}
+
+/// Tabular-ready size column text: `"—"` for folders, formatted size for files.
+pub fn format_bytes(entry: explorer.core.model.FileEntry) -> str {
+    if entry.kind == .Folder {
+        "—"
+    } else {
+        format_size_bytes(entry.size_bytes)
+    }
+}
+
+priv fn push_2d(mut out: str, v: u64) {
+    let d1 = (v / 10) % 10
+    let d0 = v % 10
+    out.push_byte('0' + d1.to_u8())
+    out.push_byte('0' + d0.to_u8())
+}
+
+priv fn push_4d(mut out: str, v: u64) {
+    let d3 = (v / 1000) % 10
+    let d2 = (v / 100) % 10
+    let d1 = (v / 10) % 10
+    let d0 = v % 10
+    out.push_byte('0' + d3.to_u8())
+    out.push_byte('0' + d2.to_u8())
+    out.push_byte('0' + d1.to_u8())
+    out.push_byte('0' + d0.to_u8())
+}
+
+/// Formats a Unix timestamp (seconds, UTC) as `YYYY-MM-DD HH:MM`.
+/// Uses Howard Hinnant's civil-from-days algorithm with pure integer math.
+pub fn format_timestamp(unix_s: i64) -> str {
+    if unix_s < 0 {
+        return "—"
+    }
+    let total_s = unix_s.to_u64()
+    let days = total_s / 86400
+    let secs_of_day = total_s % 86400
+    let hour = secs_of_day / 3600
+    let minute = (secs_of_day % 3600) / 60
+
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+
+    let out = ""
+    push_4d(mut out, year)
+    out.push_byte('-')
+    push_2d(mut out, month)
+    out.push_byte('-')
+    push_2d(mut out, day)
+    out.push_byte(' ')
+    push_2d(mut out, hour)
+    out.push_byte(':')
+    push_2d(mut out, minute)
+    out
+}
+
+/// Formats a free-space capacity readout such as `"240 GB free"`.
+pub fn format_free_gb(free_bytes: u64) -> str {
+    let gb: u64 = 1024 * 1024 * 1024
+    let amount = format_scaled_unit(free_bytes, gb, "GB")
+    "$amount ${explorer.core.strings.STATUS_FREE}"
+}
+
+/// Returns used capacity ratio in `[0.0, 1.0]` for a drive's progress bar.
+pub fn drive_used_ratio(drive: explorer.core.model.DriveInfo) -> f32 {
+    if drive.total_bytes == 0 {
+        return 0.0
+    }
+    let used = if drive.free_bytes >= drive.total_bytes {
+        0u64
+    } else {
+        drive.total_bytes - drive.free_bytes
+    }
+    let ratio = used.to_f64() / drive.total_bytes.to_f64()
+    if ratio < 0.0 {
+        0.0
+    } else if ratio > 1.0 {
+        1.0
+    } else {
+        ratio.to_f32()
+    }
+}

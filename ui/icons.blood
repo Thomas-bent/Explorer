@@ -12,6 +12,8 @@ pub enum Icon {
     Search
     Folder
     FolderPlus
+    File
+    Home
     Plus
     Close
     Split
@@ -19,6 +21,8 @@ pub enum Icon {
     Sun
     Drive
     ChevronRight
+    ArrowUp
+    ArrowDown
 }
 
 priv fn pen(color: ui.Color) -> ui.canvas.StrokeStyle {
@@ -94,6 +98,22 @@ priv fn draw_icon_paths(mut c: ui.canvas.Ctx, icon: Icon, color: ui.Color) {
             c.line(pt(8.0, 7.6), pt(8.0, 11.0), st)
             c.line(pt(6.3, 9.3), pt(9.7, 9.3), st)
         }
+        .File => {
+            c.line(pt(4.0, 2.5), pt(9.5, 2.5), st)
+            c.line(pt(9.5, 2.5), pt(12.0, 5.0), st)
+            c.line(pt(12.0, 5.0), pt(12.0, 13.5), st)
+            c.line(pt(12.0, 13.5), pt(4.0, 13.5), st)
+            c.line(pt(4.0, 13.5), pt(4.0, 2.5), st)
+            c.line(pt(9.5, 2.5), pt(9.5, 5.0), st)
+            c.line(pt(9.5, 5.0), pt(12.0, 5.0), st)
+        }
+        .Home => {
+            c.line(pt(2.5, 7.8), pt(8.0, 3.0), st)
+            c.line(pt(8.0, 3.0), pt(13.5, 7.8), st)
+            c.line(pt(4.2, 6.5), pt(4.2, 13.0), st)
+            c.line(pt(4.2, 13.0), pt(11.8, 13.0), st)
+            c.line(pt(11.8, 13.0), pt(11.8, 6.5), st)
+        }
         .Plus => {
             c.line(pt(8.0, 3.5), pt(8.0, 12.5), st)
             c.line(pt(3.5, 8.0), pt(12.5, 8.0), st)
@@ -125,6 +145,16 @@ priv fn draw_icon_paths(mut c: ui.canvas.Ctx, icon: Icon, color: ui.Color) {
         .ChevronRight => {
             c.line(pt(6.2, 4.8), pt(9.8, 8.0), st)
             c.line(pt(9.8, 8.0), pt(6.2, 11.2), st)
+        }
+        .ArrowUp => {
+            c.line(pt(8.0, 12.0), pt(8.0, 4.0), st)
+            c.line(pt(5.0, 7.0), pt(8.0, 4.0), st)
+            c.line(pt(8.0, 4.0), pt(11.0, 7.0), st)
+        }
+        .ArrowDown => {
+            c.line(pt(8.0, 4.0), pt(8.0, 12.0), st)
+            c.line(pt(5.0, 9.0), pt(8.0, 12.0), st)
+            c.line(pt(8.0, 12.0), pt(11.0, 9.0), st)
         }
     }
 }

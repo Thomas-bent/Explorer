@@ -1,0 +1,116 @@
+namespace explorer.core.model
+
+/// Distinguishes folders from regular files in a directory listing.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Folder
+    File
+}
+
+/// Metadata for a single directory entry.
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub name: str
+    pub full_path: str
+    pub kind: EntryKind
+    pub size_bytes: u64
+    pub modified_unix_s: i64
+    pub extension: str
+    pub is_hidden: bool
+    pub is_system: bool
+}
+
+/// Metadata and capacity for a mounted logical drive.
+@derive(Eq, Show)
+pub struct DriveInfo {
+    pub root_path: str
+    pub label: str
+    pub free_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Sidebar quick-access folder entry.
+@derive(Eq, Show)
+pub struct KnownFolder {
+    pub label: str
+    pub path: str
+    pub icon_key: str
+}
+
+/// Sortable columns of the Details table.
+@derive(Copy, Eq, Show)
+pub enum SortColumn {
+    Name
+    Modified
+    Type
+    Size
+}
+
+/// Sort direction for the Details table.
+@derive(Copy, Eq, Show)
+pub enum SortDir {
+    Asc
+    Desc
+}
+
+/// Active sort specification for directory listings.
+@derive(Copy, Eq, Show)
+pub struct SortSpec {
+    pub col: SortColumn
+    pub dir: SortDir
+    pub folders_first: bool
+}
+
+pub fn SortSpec.default() -> SortSpec {
+    SortSpec {
+        col: .Name,
+        dir: .Asc,
+        folders_first: true,
+    }
+}
+
+pub fn SortSpec.toggled(s: SortSpec, col: SortColumn) -> SortSpec {
+    if s.col == col {
+        let next_dir: SortDir = if s.dir == .Asc { .Desc } else { .Asc }
+        SortSpec { dir: next_dir, ..s }
+    } else {
+        let default_dir: SortDir = match col {
+            .Name => .Asc,
+            .Type => .Asc,
+            .Modified => .Desc,
+            .Size => .Desc,
+        }
+        SortSpec { col, dir: default_dir, ..s }
+    }
+}
+
+/// Single clickable segment of the navigation breadcrumb bar.
+@derive(Eq, Show)
+pub struct Breadcrumb {
+    pub label: str
+    pub path: str
+}
+
+/// Pure back/forward navigation history stack for a single pane.
+@derive(Eq, Show)
+pub struct NavHistory {
+    pub entries: Vec<str>
+    pub index: u64
+}
+
+/// Categorized filesystem error returned by `FsService`.
+@derive(Copy, Eq, Show)
+pub enum FsErrorKind {
+    NotFound
+    AccessDenied
+    NotADirectory
+    IoError
+}
+
+/// Error returned when listing or inspecting a path fails.
+@derive(Eq, Show)
+pub struct FsError {
+    pub kind: FsErrorKind
+    pub path: str
+    pub code: u32
+}

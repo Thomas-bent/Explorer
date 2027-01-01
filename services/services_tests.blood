@@ -1,0 +1,71 @@
+namespace explorer.services
+
+test "memory fs lists dirs, empty dirs, missing dirs, and denied dirs" {
+    provide { FsService.Memory, ShellService.Memory } {
+        let start = ShellService.initial_dir()
+        assert start == "C:\\Users\\dev\\Documents\\projects"
+        assert FsService.exists(start)
+
+        let entries = FsService.list_dir(start)?
+        assert entries.len() == 3
+
+        let empty = FsService.list_dir("C:\\Users\\dev\\Documents\\Empty")?
+        assert empty.is_empty()
+
+        let missing_res = try FsService.list_dir("C:\\DoesNotExist")
+        match missing_res {
+            .Err(err) => assert err.kind == .NotFound,
+            .Ok(_) => assert false,
+        }
+
+        let denied_res = try FsService.list_dir("C:\\Restricted")
+        match denied_res {
+            .Err(err) => assert err.kind == .AccessDenied,
+            .Ok(_) => assert false,
+        }
+
+        let drives = ShellService.list_drives()
+        assert drives.len() == 2
+        assert drives[0].root_path == "C:\\"
+
+        let folders = ShellService.known_folders()
+        assert folders.len() == 4
+    }
+}
+
+test "memory fs custom tree works via MemoryWith" {
+    let custom = memory_fs_new()
+    let custom = memory_fs_with_dir(move custom, "Z:\\Test", [
+        explorer.core.model.FileEntry {
+            name: "hello.txt",
+            full_path: "Z:\\Test\\hello.txt",
+            kind: .File,
+            size_bytes: 42,
+            modified_unix_s: 1735689600,
+            extension: "txt",
+            is_hidden: false,
+            is_system: false,
+        },
+    ])
+    provide { FsService.MemoryWith(move custom) } {
+        assert FsService.exists("Z:\\Test")
+        let items = FsService.list_dir("Z:\\Test")?
+        assert items.len() == 1
+        assert items[0].name == "hello.txt"
+    }
+}
+
+test "live win32 services enumerate drives and C root" {
+    provide { std.Unsafe, explorer.win32.WinFsSys, FsService.Live, ShellService.Live } {
+        let drives = ShellService.list_drives()
+        assert !drives.is_empty()
+        let first_root = drives[0].root_path.clone()
+        assert FsService.exists(first_root)
+        let entries = FsService.list_dir(first_root)?
+        assert !entries.is_empty()
+        let folders = ShellService.known_folders()
+        assert !folders.is_empty()
+        let start = ShellService.initial_dir()
+        assert FsService.exists(start)
+    }
+}

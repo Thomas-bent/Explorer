@@ -1,0 +1,277 @@
+/// Virtualized Details table backed by `ui.VList` (`32 px` fixed rows).
+/// Supports clickable sortable columns, selection, keyboard focus ring, double-click open,
+/// wheel scrolling, and calm empty/error states.
+namespace explorer.ui.file_list
+
+/// Constructs a fixed-height `ui.VList` sized for `count` rows at `FILE_ROW_H`.
+pub fn make_vlist(count: u64, view_h: f32) -> ui.VList {
+    let row_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
+    let cap = if count > 0u64 { count } else { 1u64 }
+    let heights = Vec.filled(count, row_u)
+    let heads = Vec.filled(count, false)
+    ui.VList.from(
+        cap,
+        0u64,
+        heights,
+        heads,
+        view_h,
+        explorer.ui.tokens.LIST_OVERSCAN_PT,
+    )
+}
+
+/// Scrolls `l` minimally so `row` is fully visible inside the viewport.
+pub fn ensure_row_visible(mut l: ui.VList, row: u64) {
+    if row >= l.len() { return }
+    let row_top = l.rows.top(row)
+    let row_bot = row_top.saturating_add(l.rows.height(row))
+    let off = l.offset()
+    if row_top < off {
+        let _ = l.scroll_to(row_top)
+    } else if row_bot > off.saturating_add(l.view) {
+        let _ = l.scroll_to(row_bot.saturating_sub(l.view))
+    }
+}
+
+/// Approximate visible row count for PageUp / PageDown navigation.
+pub fn page_rows(l: ui.VList) -> u64 {
+    let row_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
+    if row_u <= 0i64 { return 10u64 }
+    let n = l.view / row_u
+    if n < 1i64 { 1u64 } else { n.to_u64() }
+}
+
+priv fn error_label(err: explorer.core.model.FsError) -> str {
+    match err.kind {
+        .AccessDenied => explorer.core.strings.ACCESS_DENIED
+        .NotFound => explorer.core.strings.FOLDER_NOT_FOUND
+        .NotADirectory | .IoError => explorer.core.strings.READ_ERROR
+    }
+}
+
+priv fn draw_sort_cell<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    col: explorer.core.model.SortColumn,
+    sort: explorer.core.model.SortSpec,
+    w: ui.Sizing,
+    right_align: bool,
+    p: explorer.ui.tokens.Palette,
+    cell_st: ui.StyleId,
+    text_st: ui.StyleId,
+    active_text_st: ui.StyleId,
+    move msg: Msg,
+) {
+    let active = sort.col == col
+    let lbl_st = if active { active_text_st } else { text_st }
+    let arrow: explorer.ui.icons.Icon = if sort.dir == .Asc { .ArrowUp } else { .ArrowDown }
+    let justify: ui.Justify = if right_align { .End } else { .Start }
+
+    v.row(
+        key,
+        ui.Box {
+            w,
+            h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
+            gap: explorer.ui.tokens.SPACE_1,
+            align: .Center,
+            justify,
+            style: cell_st,
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+        },
+    ) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, lbl_st)
+        if active {
+            explorer.ui.icons.icon(mut v, "dir", arrow, p.accent_ink)
+        }
+    }
+}
+
+/// Display mode flags for one Details pane.
+@derive(Copy, Eq)
+pub struct PaneDisplay {
+    pub show_header: bool
+    pub is_active: bool
+}
+
+/// Renders one Details pane (optional split header, sortable column header, and virtualized rows).
+pub fn draw_pane<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    pane_title: str,
+    pane_path: str,
+    display: PaneDisplay,
+    sort: explorer.core.model.SortSpec,
+    entries: [explorer.core.model.FileEntry],
+    selected_ix: Option<u64>,
+    error: Option<explorer.core.model.FsError>,
+    vlist: ui.VList,
+    p: explorer.ui.tokens.Palette,
+    move on_focus: Msg,
+    on_sort: |explorer.core.model.SortColumn| -> Msg,
+    on_select: |u64| -> Msg,
+    on_open: |u64| -> Msg,
+    on_scroll: |f32| -> Msg,
+) {
+    let bg_st = v.style(explorer.ui.tokens.style_bg(p))
+    let surface_st = v.style(explorer.ui.tokens.style_surface(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
+    let hdr_cell_st = v.style(explorer.ui.tokens.style_col_header(p))
+    let hdr_text_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_medium()))
+    let hdr_active_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let active_lbl_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+    let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta_medium()))
+
+    let row_st = v.style(explorer.ui.tokens.style_row(p))
+    let row_sel_st = v.style(explorer.ui.tokens.style_row_selected(p, display.is_active))
+    let name_folder_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let name_file_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let mod_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular()))
+    let type_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
+    let size_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right_regular()))
+
+    let wheel_mask = ui.InputMask.of(.Wheel)
+    let click_mask = ui.InputMask.of(.Down)
+
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        v.on_click(move on_focus)
+
+        if display.show_header {
+            let top_rule_st = if display.is_active { accent_bar_st } else { hairline_st }
+            let top_rule_h = if display.is_active { 2.0 } else { explorer.ui.tokens.HAIRLINE_W }
+            v.rect("pane_top_rule", ui.Box { h: ui.Sizing.fixed(top_rule_h), style: top_rule_st })
+            v.row(
+                "pane_hdr",
+                ui.Box {
+                    h: ui.Sizing.fixed(explorer.ui.tokens.PANE_HEADER_H),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    style: surface_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                },
+            ) { mut v =>
+                if display.is_active {
+                    v.text("pane_badge", explorer.core.strings.ACTIVE_PANE, active_lbl_st)
+                } else {
+                    v.text("pane_title", pane_title, muted_st)
+                }
+                v.rect("pane_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                v.text("pane_path", pane_path, muted_st)
+            }
+            v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+        }
+
+        v.row(
+            "col_header",
+            ui.Box {
+                h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
+                gap: explorer.ui.tokens.SPACE_1,
+                align: .Center,
+                style: surface_st,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+            },
+        ) { mut v =>
+            draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
+            draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
+            draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+            draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, sort, ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
+        }
+        v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+        if error is .Some(err) {
+            v.col(
+                "error_state",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    align: .Center,
+                    justify: .Center,
+                    gap: explorer.ui.tokens.SPACE_2,
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "err_ico", .Folder, p.negative)
+                v.text("err_title", error_label(err), err_st)
+                v.text("err_path", err.path, muted_st)
+            }
+        } else if entries.len() == 0u64 {
+            v.col(
+                "rows_empty",
+                ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    align: .Center,
+                    justify: .Center,
+                    gap: explorer.ui.tokens.SPACE_2,
+                },
+            ) { mut v =>
+                explorer.ui.icons.icon(mut v, "empty_ico", .Folder, p.text3)
+                v.text("empty_label", explorer.core.strings.NO_ITEMS, muted_st)
+            }
+        } else {
+            let at = vlist.shown()
+            let end_ix = if at.end < entries.len() { at.end } else { entries.len() }
+            let first_ix = if at.first < end_ix { at.first } else { end_ix }
+            v.list("file_list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+                v.on_input_masked(wheel_mask) { move ev =>
+                    match ev.kind {
+                        .Wheel { dy, .. } => ui.Reply.Send(on_scroll(dy)),
+                        _ => ui.Reply.Pass,
+                    }
+                }
+                for i in first_ix..end_ix {
+                    let entry = entries[i]
+                    let is_sel = selected_ix == .Some(i)
+                    let is_folder = entry.kind == .Folder
+                    let r_st = if is_sel { row_sel_st } else { row_st }
+                    let n_st = if is_folder { name_folder_st } else { name_file_st }
+                    let ico: explorer.ui.icons.Icon = if is_folder { .Folder } else { .File }
+                    let ico_color = if is_folder { p.accent_ink } else { p.text3 }
+                    let mod_str = explorer.core.listing.format_timestamp(entry.modified_unix_s)
+                    let type_str = explorer.core.listing.entry_type_label(entry)
+                    let size_str = explorer.core.listing.format_bytes(entry)
+
+                    v.row_at(
+                        "row",
+                        i,
+                        ui.Box {
+                            w: .Fill,
+                            h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H),
+                            gap: explorer.ui.tokens.SPACE_1,
+                            align: .Center,
+                            style: r_st,
+                            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                        },
+                    ) { mut v =>
+                        v.on_input_masked(click_mask) { move ev =>
+                            match ev.kind {
+                                .Down { button: .Left, clicks } => {
+                                    if clicks >= 2u32 {
+                                        ui.Reply.Send(on_open(i))
+                                    } else {
+                                        ui.Reply.Send(on_select(i))
+                                    }
+                                }
+                                _ => ui.Reply.Pass,
+                            }
+                        }
+                        v.row("cell_name", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), gap: explorer.ui.tokens.SPACE_2, align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                            explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                            v.text_box("name", entry.name, .Fill, .Hug, n_st)
+                        }
+                        v.row("cell_mod", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_MODIFIED_W), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                            v.text_box("mod", mod_str, .Fill, .Hug, mod_st)
+                        }
+                        v.row("cell_type", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_TYPE_W), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                            v.text_box("type", type_str, .Fill, .Hug, type_st)
+                        }
+                        v.row("cell_size", ui.Box { w: ui.Sizing.fixed(explorer.ui.tokens.COL_SIZE_W), h: ui.Sizing.fixed(explorer.ui.tokens.FILE_ROW_H), align: .Center, justify: .End, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                            v.text_box("size", size_str, .Fill, .Hug, size_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
