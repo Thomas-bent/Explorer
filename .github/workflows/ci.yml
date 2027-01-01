@@ -1,0 +1,132 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_VERSION: "0.0.30"
+
+    steps:
+      - name: Configure Git LF line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\blood\cache
+          key: blood-cache-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.blood', 'package.lock') }}
+          restore-keys: |
+            blood-cache-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1" `
+            -OutFile $installer `
+            -UseBasicParsing
+          & $installer -Version $env:BLOOD_VERSION -NoPathUpdate
+          $bloodBin = Join-Path $env:LOCALAPPDATA "Programs\Blood\bin"
+          if (-not (Test-Path (Join-Path $bloodBin "blood.exe"))) {
+            throw "blood.exe not found at $bloodBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$bloodBin;$env:PATH"
+          blood --version
+
+      - name: Ensure LLVM (clang.exe and lld-link.exe)
+        run: |
+          function Find-ToolDir {
+            param([string]$ToolName)
+            $cmd = Get-Command $ToolName -ErrorAction SilentlyContinue
+            if ($cmd) { return Split-Path $cmd.Source -Parent }
+            $candidates = @(
+              "C:\Program Files\LLVM\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Preview\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
+              "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir $ToolName)) { return $dir }
+            }
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path $vswhere) {
+              $found = & $vswhere -latest -products * -find "VC\Tools\Llvm\x64\bin\$ToolName" 2>$null | Select-Object -First 1
+              if ($found) { return Split-Path $found -Parent }
+            }
+            return $null
+          }
+
+          $clangDir = Find-ToolDir "clang.exe"
+          $lldDir = Find-ToolDir "lld-link.exe"
+          if (-not $clangDir -or -not $lldDir) {
+            Write-Host "Installing LLVM via Chocolatey..."
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install LLVM (exit $LASTEXITCODE)" }
+            $clangDir = Find-ToolDir "clang.exe"
+            $lldDir = Find-ToolDir "lld-link.exe"
+          }
+          if (-not $clangDir -or -not $lldDir) {
+            throw "clang.exe or lld-link.exe still missing after lookup/install."
+          }
+          foreach ($dir in (@($clangDir, $lldDir) | Select-Object -Unique)) {
+            Add-Content -Path $env:GITHUB_PATH -Value $dir
+            $env:PATH = "$dir;$env:PATH"
+          }
+          clang --version
+          lld-link --version
+
+      - name: blood check
+        run: |
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood test
+        run: |
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood lint
+        run: |
+          blood lint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: blood build
+        run: |
+          blood build explorer.main -o explorer.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item explorer.exe | Format-Table Name, Length, LastWriteTime
+
+      - name: Upload explorer.exe artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-windows-x86_64
+          path: explorer.exe
+          retention-days: 30
+          if-no-files-found: error
