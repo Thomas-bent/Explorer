@@ -36,7 +36,12 @@ pub const COL_SIZE: str = "Size"
 // Tab and pane labels
 pub const NEW_TAB: str = "New tab"
 pub const CLOSE_TAB: str = "Close tab"
+pub const NEXT_TAB: str = "Next tab"
+pub const PREV_TAB: str = "Previous tab"
 pub const ACTIVE_PANE: str = "Active pane"
+pub const PANE_1: str = "Pane 1"
+pub const PANE_2: str = "Pane 2"
+pub const SWITCH_PANE: str = "Switch pane"
 pub const NO_ITEMS: str = "No items"
 pub const UNIFIED_TITLEBAR: str = "Unified titlebar"
 
