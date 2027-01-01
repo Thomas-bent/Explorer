@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#include <shellapi.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -351,5 +352,476 @@ int32_t explorer_win_get_env(
         wide_to_utf8(wval, (int)got, out_buf, utf8_len);
     }
     free(wval);
+    return 0;
+}
+
+static uint32_t read_u32_le(const uint8_t *src) {
+    return ((uint32_t)src[0])
+        | ((uint32_t)src[1] << 8)
+        | ((uint32_t)src[2] << 16)
+        | ((uint32_t)src[3] << 24);
+}
+
+static int is_descendant_or_same_w(const wchar_t *src, const wchar_t *dst) {
+    size_t slen = wcslen(src);
+    while (slen > 3 && src[slen - 1] == L'\\') {
+        slen--;
+    }
+    size_t dlen = wcslen(dst);
+    if (dlen < slen) {
+        return 0;
+    }
+    if (_wcsnicmp(src, dst, slen) != 0) {
+        return 0;
+    }
+    return dlen == slen || dst[slen] == L'\\';
+}
+
+static wchar_t *join_wide_alloc(const wchar_t *dir, const wchar_t *name) {
+    size_t dlen = wcslen(dir);
+    size_t nlen = wcslen(name);
+    int need_sep = (dlen > 0 && dir[dlen - 1] != L'\\' && dir[dlen - 1] != L'/') ? 1 : 0;
+    wchar_t *out = (wchar_t *)malloc((dlen + (size_t)need_sep + nlen + 1u) * sizeof(wchar_t));
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, dir, dlen * sizeof(wchar_t));
+    size_t pos = dlen;
+    if (need_sep) {
+        out[pos++] = L'\\';
+    }
+    memcpy(out + pos, name, nlen * sizeof(wchar_t));
+    out[pos + nlen] = L'\0';
+    return out;
+}
+
+static int32_t copy_entry_recursive_w(const wchar_t *src, const wchar_t *dst, DWORD *out_err) {
+    DWORD attrs = GetFileAttributesW(src);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        *out_err = GetLastError();
+        return 1;
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!CopyFileW(src, dst, TRUE)) {
+            *out_err = GetLastError();
+            return 1;
+        }
+        return 0;
+    }
+    if (is_descendant_or_same_w(src, dst)) {
+        *out_err = ERROR_INVALID_PARAMETER;
+        return 1;
+    }
+    if (!CreateDirectoryW(dst, NULL)) {
+        *out_err = GetLastError();
+        return 1;
+    }
+    wchar_t *pattern = join_wide_alloc(src, L"*");
+    if (!pattern) {
+        *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(
+        pattern,
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        NULL,
+        FIND_FIRST_EX_LARGE_FETCH
+    );
+    DWORD first_err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (first_err == ERROR_FILE_NOT_FOUND) {
+            return 0;
+        }
+        *out_err = first_err;
+        return 1;
+    }
+    int32_t status = 0;
+    do {
+        const wchar_t *name = fd.cFileName;
+        if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) {
+            continue;
+        }
+        wchar_t *child_src = join_wide_alloc(src, name);
+        wchar_t *child_dst = join_wide_alloc(dst, name);
+        if (!child_src || !child_dst) {
+            free(child_src);
+            free(child_dst);
+            *out_err = ERROR_NOT_ENOUGH_MEMORY;
+            status = 1;
+            break;
+        }
+        status = copy_entry_recursive_w(child_src, child_dst, out_err);
+        free(child_src);
+        free(child_dst);
+        if (status != 0) {
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return status;
+}
+
+static int32_t delete_recursive_w(const wchar_t *wpath, DWORD *out_err) {
+    DWORD attrs = GetFileAttributesW(wpath);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        *out_err = GetLastError();
+        return 1;
+    }
+    if (attrs & FILE_ATTRIBUTE_READONLY) {
+        SetFileAttributesW(wpath, attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        BOOL ok = (attrs & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryW(wpath) : DeleteFileW(wpath);
+        if (!ok) {
+            *out_err = GetLastError();
+            return 1;
+        }
+        return 0;
+    }
+    wchar_t *pattern = join_wide_alloc(wpath, L"*");
+    if (!pattern) {
+        *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(
+        pattern,
+        FindExInfoBasic,
+        &fd,
+        FindExSearchNameMatch,
+        NULL,
+        FIND_FIRST_EX_LARGE_FETCH
+    );
+    DWORD first_err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    free(pattern);
+    if (h != INVALID_HANDLE_VALUE) {
+        int32_t status = 0;
+        do {
+            const wchar_t *name = fd.cFileName;
+            if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) {
+                continue;
+            }
+            wchar_t *child = join_wide_alloc(wpath, name);
+            if (!child) {
+                *out_err = ERROR_NOT_ENOUGH_MEMORY;
+                status = 1;
+                break;
+            }
+            status = delete_recursive_w(child, out_err);
+            free(child);
+            if (status != 0) {
+                break;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        if (status != 0) {
+            return status;
+        }
+    } else if (first_err != ERROR_FILE_NOT_FOUND) {
+        *out_err = first_err;
+        return 1;
+    }
+    if (!RemoveDirectoryW(wpath)) {
+        *out_err = GetLastError();
+        return 1;
+    }
+    return 0;
+}
+
+int32_t explorer_win_create_dir(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    BOOL ok = CreateDirectoryW(wpath, NULL);
+    DWORD err = ok ? 0 : GetLastError();
+    SetThreadErrorMode(old_mode, NULL);
+    free(wpath);
+    if (!ok && out_err) *out_err = err;
+    return ok ? 0 : 1;
+}
+
+int32_t explorer_win_create_file(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HANDLE h = CreateFileW(wpath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+    }
+    SetThreadErrorMode(old_mode, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t explorer_win_rename(
+    const uint8_t *from_utf8,
+    size_t from_len,
+    const uint8_t *to_utf8,
+    size_t to_len,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = 0;
+    wchar_t *wfrom = utf8_to_wide_alloc(from_utf8, from_len, 0);
+    wchar_t *wto = utf8_to_wide_alloc(to_utf8, to_len, 0);
+    if (!wfrom || !wto) {
+        free(wfrom);
+        free(wto);
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    BOOL ok = MoveFileExW(wfrom, wto, MOVEFILE_WRITE_THROUGH);
+    DWORD err = ok ? 0 : GetLastError();
+    SetThreadErrorMode(old_mode, NULL);
+    free(wfrom);
+    free(wto);
+    if (!ok && out_err) *out_err = err;
+    return ok ? 0 : 1;
+}
+
+int32_t explorer_win_copy_entry(
+    const uint8_t *from_utf8,
+    size_t from_len,
+    const uint8_t *to_utf8,
+    size_t to_len,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = 0;
+    wchar_t *wfrom = utf8_to_wide_alloc(from_utf8, from_len, 0);
+    wchar_t *wto = utf8_to_wide_alloc(to_utf8, to_len, 0);
+    if (!wfrom || !wto) {
+        free(wfrom);
+        free(wto);
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    DWORD err = 0;
+    int32_t rc = copy_entry_recursive_w(wfrom, wto, &err);
+    SetThreadErrorMode(old_mode, NULL);
+    free(wfrom);
+    free(wto);
+    if (rc != 0 && out_err) *out_err = err;
+    return rc;
+}
+
+int32_t explorer_win_move_entry(
+    const uint8_t *from_utf8,
+    size_t from_len,
+    const uint8_t *to_utf8,
+    size_t to_len,
+    uint32_t *out_err
+) {
+    if (out_err) *out_err = 0;
+    wchar_t *wfrom = utf8_to_wide_alloc(from_utf8, from_len, 0);
+    wchar_t *wto = utf8_to_wide_alloc(to_utf8, to_len, 0);
+    if (!wfrom || !wto) {
+        free(wfrom);
+        free(wto);
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    BOOL ok = MoveFileExW(wfrom, wto, MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH);
+    DWORD err = ok ? 0 : GetLastError();
+    if (!ok && err == ERROR_NOT_SAME_DEVICE) {
+        DWORD fb_err = 0;
+        if (copy_entry_recursive_w(wfrom, wto, &fb_err) != 0) {
+            err = fb_err;
+        } else if (delete_recursive_w(wfrom, &fb_err) != 0) {
+            err = fb_err;
+        } else {
+            ok = TRUE;
+            err = 0;
+        }
+    }
+    SetThreadErrorMode(old_mode, NULL);
+    free(wfrom);
+    free(wto);
+    if (!ok && out_err) *out_err = err;
+    return ok ? 0 : 1;
+}
+
+int32_t explorer_win_delete_permanent(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    DWORD err = 0;
+    int32_t rc = delete_recursive_w(wpath, &err);
+    SetThreadErrorMode(old_mode, NULL);
+    free(wpath);
+    if (rc != 0 && out_err) *out_err = err;
+    return rc;
+}
+
+int32_t explorer_win_shell_open(const uint8_t *path_utf8, size_t path_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        if (out_err) *out_err = ERROR_INVALID_NAME;
+        return 1;
+    }
+    HINSTANCE res = ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
+    DWORD err = ((INT_PTR)res <= 32) ? GetLastError() : 0;
+    free(wpath);
+    if ((INT_PTR)res <= 32) {
+        if (out_err) *out_err = (err != 0) ? err : ERROR_GEN_FAILURE;
+        return 1;
+    }
+    return 0;
+}
+
+// Moves packed UTF-8 paths ([u32 len][bytes]...) to the Windows Recycle Bin.
+int32_t explorer_win_recycle(const uint8_t *packed, size_t packed_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    if (!packed || packed_len == 0) {
+        return 0;
+    }
+    // First pass: compute total UTF-16 code units (including per-path NUL + final NUL).
+    size_t pos = 0;
+    size_t total_chars = 1;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos);
+        pos += 4;
+        if (pos + plen > packed_len) {
+            if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+            return 1;
+        }
+        if (plen > 0) {
+            int needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)(packed + pos), (int)plen, NULL, 0);
+            if (needed <= 0) {
+                if (out_err) *out_err = ERROR_INVALID_NAME;
+                return 1;
+            }
+            total_chars += (size_t)needed + 1u;
+        }
+        pos += plen;
+    }
+    if (total_chars <= 1) {
+        return 0;
+    }
+    wchar_t *from_buf = (wchar_t *)calloc(total_chars, sizeof(wchar_t));
+    if (!from_buf) {
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    pos = 0;
+    size_t wpos = 0;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos);
+        pos += 4;
+        if (plen > 0) {
+            int written = MultiByteToWideChar(
+                CP_UTF8,
+                0,
+                (const char *)(packed + pos),
+                (int)plen,
+                from_buf + wpos,
+                (int)(total_chars - wpos)
+            );
+            if (written <= 0) {
+                free(from_buf);
+                if (out_err) *out_err = ERROR_INVALID_NAME;
+                return 1;
+            }
+            wpos += (size_t)written;
+            from_buf[wpos++] = L'\0';
+        }
+        pos += plen;
+    }
+    from_buf[wpos] = L'\0';
+
+    SHFILEOPSTRUCTW op;
+    memset(&op, 0, sizeof(op));
+    op.wFunc = FO_DELETE;
+    op.pFrom = from_buf;
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+
+    int rc = SHFileOperationW(&op);
+    DWORD err = (rc != 0) ? (DWORD)rc : (op.fAnyOperationsAborted ? ERROR_CANCELLED : 0);
+    free(from_buf);
+    if (rc != 0 || op.fAnyOperationsAborted) {
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    return 0;
+}
+
+int32_t explorer_win_set_clipboard_text(const uint8_t *text_utf8, size_t text_len, uint32_t *out_err) {
+    if (out_err) *out_err = 0;
+    wchar_t *wtext = utf8_to_wide_alloc(text_utf8 ? text_utf8 : (const uint8_t *)"", text_len, 0);
+    if (!wtext) {
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return 1;
+    }
+    size_t bytes = (wcslen(wtext) + 1u) * sizeof(wchar_t);
+    if (!OpenClipboard(NULL)) {
+        DWORD err = GetLastError();
+        free(wtext);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    if (!EmptyClipboard()) {
+        DWORD err = GetLastError();
+        CloseClipboard();
+        free(wtext);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hmem) {
+        DWORD err = GetLastError();
+        CloseClipboard();
+        free(wtext);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    void *dst = GlobalLock(hmem);
+    if (!dst) {
+        DWORD err = GetLastError();
+        GlobalFree(hmem);
+        CloseClipboard();
+        free(wtext);
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    memcpy(dst, wtext, bytes);
+    GlobalUnlock(hmem);
+    free(wtext);
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        DWORD err = GetLastError();
+        GlobalFree(hmem);
+        CloseClipboard();
+        if (out_err) *out_err = err;
+        return 1;
+    }
+    CloseClipboard();
     return 0;
 }

@@ -1,0 +1,109 @@
+namespace explorer.win32
+
+/// Creates a new directory at `path`.
+pub fn create_dir(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.create_dir_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Creates a new empty file at `path` (fails if it already exists).
+pub fn create_file(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.create_file_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Renames a file or directory without overwriting an existing destination.
+pub fn rename_entry(from_path: str, to_path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let from_norm = explorer.core.nav.normalize_path(from_path)
+    let to_norm = explorer.core.nav.normalize_path(to_path)
+    let from_b = std.bytes.of_str(from_norm)
+    let to_b = std.bytes.of_str(to_norm)
+    let out_err: u32 = 0
+    if WinFsSys.rename_raw(from_b.view_of(), to_b.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, to_norm)
+    }
+}
+
+/// Copies a file or directory recursively without overwriting existing targets.
+pub fn copy_entry(from_path: str, to_path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let from_norm = explorer.core.nav.normalize_path(from_path)
+    let to_norm = explorer.core.nav.normalize_path(to_path)
+    let from_b = std.bytes.of_str(from_norm)
+    let to_b = std.bytes.of_str(to_norm)
+    let out_err: u32 = 0
+    if WinFsSys.copy_entry_raw(from_b.view_of(), to_b.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, to_norm)
+    }
+}
+
+/// Moves a file or directory, falling back to copy+delete across drives.
+pub fn move_entry(from_path: str, to_path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let from_norm = explorer.core.nav.normalize_path(from_path)
+    let to_norm = explorer.core.nav.normalize_path(to_path)
+    let from_b = std.bytes.of_str(from_norm)
+    let to_b = std.bytes.of_str(to_norm)
+    let out_err: u32 = 0
+    if WinFsSys.move_entry_raw(from_b.view_of(), to_b.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, to_norm)
+    }
+}
+
+/// Permanently deletes a file or directory tree (clearing read-only attributes).
+pub fn delete_permanent(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.delete_permanent_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Opens `path` with the default Windows shell association.
+pub fn open_default(path: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let bytes = std.bytes.of_str(norm)
+    let out_err: u32 = 0
+    if WinFsSys.shell_open_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, norm)
+    }
+}
+
+/// Moves one or more paths to the Windows Recycle Bin.
+pub fn recycle_entries(paths: [str]) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    if paths.is_empty() {
+        return
+    }
+    let packed = std.bytes.Bytes.new()
+    for p in paths {
+        let norm = explorer.core.nav.normalize_path(p)
+        if !norm.is_empty() {
+            let b = std.bytes.of_str(norm)
+            packed.push_u32_le(b.len().to_u32())
+            packed.push_bytes(b.view_of())
+        }
+    }
+    if packed.is_empty() {
+        return
+    }
+    let out_err: u32 = 0
+    if WinFsSys.recycle_raw(packed.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, paths[0])
+    }
+}
+
+/// Writes UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
+pub fn copy_text_to_clipboard(text: str) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    let bytes = std.bytes.of_str(text)
+    let out_err: u32 = 0
+    if WinFsSys.set_clipboard_text_raw(bytes.view_of(), mut out_err) != 0 {
+        fail make_win_error(out_err, "")
+    }
+}

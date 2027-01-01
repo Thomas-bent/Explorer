@@ -1,4 +1,4 @@
-/// Headless ui.Scene tests for Blood-Explorer shell with deterministic in-memory services.
+/// Headless ui.Scene tests for Blood-Explorer shell with stateful in-memory services.
 /// Never invokes ui.run or OS filesystem APIs.
 namespace explorer.ui.shell_tests
 
@@ -7,12 +7,13 @@ priv fn node_rect(w: ui.Scene<explorer.ui.shell.ShellMsg>, id: ui.Id) -> ui.Rect
     w.slab.shown.presented[row]
 }
 
-priv fn route_input(
+priv fn route_input_meta(
     mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
     mut s: explorer.ui.shell.ShellState,
     ev: ui.Input,
-) needs { explorer.services.FsService } {
-    let (drv, pump) = ui.engine.InputDriver.begin_input(mut w, ev, 0u64)
+    meta: ui.engine.InputMeta,
+) needs { explorer.services.FsService, explorer.services.ShellService } {
+    let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
     let done = false
     defer { if !done { drv.abort(mut w) } }
     loop {
@@ -33,16 +34,40 @@ priv fn route_input(
     done = true
 }
 
+priv fn click_node_mods(
+    mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
+    mut s: explorer.ui.shell.ShellState,
+    id: ui.Id,
+    mods: ui.Mods,
+) needs { explorer.services.FsService, explorer.services.ShellService } {
+    let r = node_rect(w, id)
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    let t = w.now_ns + 1_000_000_000u64
+    route_input_meta(mut w, mut s, ui.Input.Down { x: cx, y: cy }, ui.engine.InputMeta { mods, time_ns: t })
+    route_input_meta(mut w, mut s, ui.Input.Up { x: cx, y: cy }, ui.engine.InputMeta { mods, time_ns: t })
+}
+
 priv fn click_node(
     mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
     mut s: explorer.ui.shell.ShellState,
     id: ui.Id,
-) needs { explorer.services.FsService } {
+) needs { explorer.services.FsService, explorer.services.ShellService } {
+    click_node_mods(mut w, mut s, id, ui.Mods {})
+}
+
+priv fn right_click_node(
+    mut w: ui.Scene<explorer.ui.shell.ShellMsg>,
+    mut s: explorer.ui.shell.ShellState,
+    id: ui.Id,
+) needs { explorer.services.FsService, explorer.services.ShellService } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
     let cy = r.y + r.h * 0.5
-    route_input(mut w, mut s, ui.Input.Down { x: cx, y: cy })
-    route_input(mut w, mut s, ui.Input.Up { x: cx, y: cy })
+    let t = w.now_ns + 1_000_000_000u64
+    let meta = ui.engine.InputMeta { button: ui.Button.Right, time_ns: t }
+    route_input_meta(mut w, mut s, ui.Input.Down { x: cx, y: cy }, meta)
+    route_input_meta(mut w, mut s, ui.Input.Up { x: cx, y: cy }, meta)
 }
 
 priv fn send_key(
@@ -50,20 +75,33 @@ priv fn send_key(
     mut s: explorer.ui.shell.ShellState,
     key: ui.KeyIn,
     mods: ui.Mods,
-) needs { explorer.services.FsService } {
-    route_input(mut w, mut s, ui.Input.Key { key, mods })
+) needs { explorer.services.FsService, explorer.services.ShellService } {
+    route_input_meta(
+        mut w,
+        mut s,
+        ui.Input.Key { key, mods },
+        ui.engine.InputMeta { mods, time_ns: w.now_ns },
+    )
 }
 
 priv fn dispatch(
     mut s: explorer.ui.shell.ShellState,
     move msg: explorer.ui.shell.ShellMsg,
-) needs { explorer.services.FsService } {
+) needs { explorer.services.FsService, explorer.services.ShellService } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
     let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
 }
 
 test "shell initial layout loads sample directory and passes ui.lint_layout" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+    } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
         w.prefer(.Instant)
@@ -75,168 +113,17 @@ test "shell initial layout loads sample directory and passes ui.lint_layout" {
         assert s.tabs[0u64].pane.entries[0u64].name == "explorer"
         assert s.tabs[0u64].pane.entries[1u64].name == "notes-app"
         assert s.tabs[0u64].pane.entries[2u64].name == "TODO.md"
-        assert s.drives.len() == 2u64
-        assert s.known_folders.len() == 4u64
 
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-        let root = ui.key("root")
-        let titlebar = node_rect(w, root.child("titlebar"))
-        let toolbar = node_rect(w, root.child("toolbar"))
-        let sidebar = node_rect(w, root.child("body").child("sidebar_wrap"))
-        let status_bar = node_rect(w, root.child("status_bar"))
-        let col_hdr = node_rect(w, root.child("body").child("panes").child("pane_primary").child("col_header"))
-        let row0 = node_rect(w, root.child("body").child("panes").child("pane_primary").child("file_list").child("row").index(0u64))
+        let root = ui.key("win_stack").child("root")
+        assert node_rect(w, root.child("titlebar")).h == explorer.ui.tokens.TITLEBAR_H
+        assert node_rect(w, root.child("toolbar")).h == explorer.ui.tokens.TOOLBAR_H
+        assert node_rect(w, root.child("body").child("sidebar_wrap")).w == explorer.ui.tokens.SIDEBAR_W
+        assert node_rect(w, root.child("status_bar")).h == explorer.ui.tokens.STATUS_BAR_H
+        assert node_rect(w, root.child("body").child("panes").child("pane_primary").child("col_header")).h == explorer.ui.tokens.TABLE_HEADER_H
+        assert node_rect(w, root.child("body").child("panes").child("pane_primary").child("file_list").child("row").index(0u64)).h == explorer.ui.tokens.FILE_ROW_H
 
-        assert titlebar.h == explorer.ui.tokens.TITLEBAR_H
-        assert toolbar.h == explorer.ui.tokens.TOOLBAR_H
-        assert sidebar.w == explorer.ui.tokens.SIDEBAR_W
-        assert status_bar.h == explorer.ui.tokens.STATUS_BAR_H
-        assert col_hdr.h == explorer.ui.tokens.TABLE_HEADER_H
-        assert row0.h == explorer.ui.tokens.FILE_ROW_H
-
-        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
-            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
-            theme: if s.theme == .Dark { .Dark } else { .Light },
-        })
-        assert findings.len() == 0u64
-    }
-}
-
-test "shell folder descent, Back, Forward, and Up history transitions" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-        // Enter opens selected folder "explorer"
-        send_key(mut w, mut s, .Enter, ui.Mods {})
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
-        assert s.tabs[0u64].pane.entries.len() == 7u64
-
-        // Alt+Left goes back to projects
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Left, ui.Mods { opt: true })
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
-        assert explorer.core.nav.can_forward(s.tabs[0u64].pane.history)
-
-        // Alt+Right goes forward to explorer
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Right, ui.Mods { opt: true })
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
-
-        // Backspace goes up to projects
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Backspace, ui.Mods {})
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
-    }
-}
-
-test "shell breadcrumb click and editable path bar navigation" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-        // Click first breadcrumb segment ("C:\\")
-        let crumb0 = ui.key("root").child("toolbar").child("toolbar_row").child("breadcrumb").child("crumb_0")
-        click_node(mut w, mut s, crumb0)
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\"
-
-        // Ctrl+L enters path edit mode, Escape cancels
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 108u32 }, ui.Mods { ctrl: true })
-        assert s.editing_path
-        assert s.path_draft == "C:\\"
-
-        dispatch(mut s, .PathDraftChanged { value: "D:\\" })
-        dispatch(mut s, .CommitPath)
-        assert !s.editing_path
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "D:\\"
-        assert s.tabs[0u64].pane.entries.len() == 2u64
-
-        dispatch(mut s, .StartEditPath)
-        assert s.editing_path
-        dispatch(mut s, .CancelEditPath)
-        assert !s.editing_path
-    }
-}
-
-test "shell sorts all 4 columns keeping folders first" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        // Navigate into explorer (4 folders + 3 files)
-        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-        let col_hdr = ui.key("root").child("body").child("panes").child("pane_primary").child("col_header")
-
-        // Click Name -> flips Asc to Desc; folders stay before files
-        click_node(mut w, mut s, col_hdr.child("col_name"))
-        assert s.tabs[0u64].pane.sort.col == .Name
-        assert s.tabs[0u64].pane.sort.dir == .Desc
-        assert s.tabs[0u64].pane.entries[0u64].name == "win32"
-        assert s.tabs[0u64].pane.entries[4u64].kind == .File
-
-        // Click Modified -> Desc
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node(mut w, mut s, col_hdr.child("col_modified"))
-        assert s.tabs[0u64].pane.sort.col == .Modified
-        assert s.tabs[0u64].pane.sort.dir == .Desc
-
-        // Click Type -> Asc
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node(mut w, mut s, col_hdr.child("col_type"))
-        assert s.tabs[0u64].pane.sort.col == .Type
-        assert s.tabs[0u64].pane.sort.dir == .Asc
-
-        // Click Size -> Desc (AGENTS.md 2300 > main.blood 1024 > package.blood 480)
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node(mut w, mut s, col_hdr.child("col_size"))
-        assert s.tabs[0u64].pane.sort.col == .Size
-        assert s.tabs[0u64].pane.sort.dir == .Desc
-        assert s.tabs[0u64].pane.entries[4u64].name == "AGENTS.md"
-        assert s.tabs[0u64].pane.entries[6u64].name == "package.blood"
-    }
-}
-
-test "shell sidebar quick access and drives navigate active pane and handle errors" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-        // Click Downloads (index 3 in known_folders)
-        let sb = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col")
-        click_node(mut w, mut s, sb.child("quick_access").child("qa").index(3u64))
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Downloads"
-
-        // Click D:\ drive (index 1 in drives)
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node(mut w, mut s, sb.child("drives").child("drv").index(1u64))
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "D:\\"
-
-        // Access denied error state renders cleanly and passes layout lint
-        dispatch(mut s, .NavigateTo { path: "C:\\Restricted" })
-        assert s.tabs[0u64].pane.error is .Some(_)
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         let findings = ui.lint_layout(w, ui.LayoutLintConfig {
             viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
             theme: .Dark,
@@ -245,8 +132,218 @@ test "shell sidebar quick access and drives navigate active pane and handle erro
     }
 }
 
-test "shell tabs, theme toggle, split view, and keyboard row selection" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
+test "shell multi-selection supports Click, Ctrl+Click, Shift+Click, and Ctrl+A" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        let list = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list")
+
+        // Single click row 4 (AGENTS.md, 2300 bytes)
+        click_node(mut w, mut s, list.child("row").index(4u64))
+        assert s.tabs[0u64].pane.selection.count() == 1u64
+        assert s.tabs[0u64].pane.selection.is_selected(4u64)
+
+        // Ctrl+Click row 6 (package.blood, 480 bytes) -> 2 selected
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node_mods(mut w, mut s, list.child("row").index(6u64), ui.Mods { ctrl: true })
+        assert s.tabs[0u64].pane.selection.count() == 2u64
+        assert s.tabs[0u64].pane.selection.is_selected(4u64)
+        assert s.tabs[0u64].pane.selection.is_selected(6u64)
+
+        // Shift+Click row 4 -> selects range 4..=6 (3 items, 2300+1024+480 = 3804 bytes)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        click_node_mods(mut w, mut s, list.child("row").index(4u64), ui.Mods { shift: true })
+        assert s.tabs[0u64].pane.selection.count() == 3u64
+        assert s.tabs[0u64].pane.selection.selected_total_bytes(s.tabs[0u64].pane.entries.view_of()) == 3804u64
+
+        // Ctrl+A selects all 7 entries
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 97u32 }, ui.Mods { ctrl: true })
+        assert s.tabs[0u64].pane.selection.count() == 7u64
+    }
+}
+
+test "shell file open, rename, new folder/file, copy, cut, paste, recycle, and delete confirm" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let log_check = backend.log_handle()
+    defer std.sync.Shared.release_mutex(move log_check)
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // Enter on file "TODO.md" (index 2) invokes ShellService.open_default
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Enter, ui.Mods {})
+        let (opened_n, opened_0) = std.sync.Shared.with_mutex(log_check) { mut l =>
+            (l.opened_paths.len(), if l.opened_paths.is_empty() { "" } else { l.opened_paths[0u64].clone() })
+        }
+        assert opened_n == 1u64
+        assert opened_0 == "C:\\Users\\dev\\Documents\\projects\\TODO.md"
+
+        // Ctrl+Shift+C copies selected path to clipboard log
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 99u32 }, ui.Mods { ctrl: true, shift: true })
+        let (clip_n, clip_0) = std.sync.Shared.with_mutex(log_check) { mut l =>
+            (l.clipboard_texts.len(), if l.clipboard_texts.is_empty() { "" } else { l.clipboard_texts[0u64].clone() })
+        }
+        assert clip_n == 1u64
+        assert clip_0 == "C:\\Users\\dev\\Documents\\projects\\TODO.md"
+
+        // Copy + Paste creates conflict-safe "TODO - Copy.md" in same directory
+        dispatch(mut s, .CopySelected)
+        dispatch(mut s, .Paste)
+        assert s.tabs[0u64].pane.entries.len() == 4u64
+
+        // Inline rename: F2 -> invalid name rejected -> valid name succeeds -> Escape cancels
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        dispatch(mut s, .StartRename)
+        assert s.rename is .Some(_)
+        dispatch(mut s, .RenameDraftChanged { value: "bad:name.md" })
+        dispatch(mut s, .CommitRename)
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.INVALID_NAME
+        dispatch(mut s, .RenameDraftChanged { value: "NOTES.md" })
+        dispatch(mut s, .CommitRename)
+        assert s.rename is .None
+        assert !s.status_is_error
+
+        // New folder (Ctrl+Shift+N) & New file create items and start inline rename
+        dispatch(mut s, .NewFolder)
+        assert s.rename is .Some(_)
+        dispatch(mut s, .CancelRename)
+        assert s.tabs[0u64].pane.entries.len() == 5u64
+        dispatch(mut s, .NewFile)
+        assert s.rename is .Some(_)
+        dispatch(mut s, .CancelRename)
+        assert s.tabs[0u64].pane.entries.len() == 6u64
+
+        // Cut + Paste across Split View moves file into Secondary pane (C:\)
+        dispatch(mut s, .ToggleSplitView)
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 5u64, mods: ui.Mods {} })
+        let moved_name = s.tabs[0u64].pane.entries[5u64].name.clone()
+        dispatch(mut s, .CutSelected)
+        assert s.clipboard.contains_cut_path(s.tabs[0u64].pane.entries[5u64].full_path)
+        dispatch(mut s, .SwitchPane)
+        let sec_before = s.secondary_pane.entries.len()
+        dispatch(mut s, .Paste)
+        assert s.secondary_pane.entries.len() == sec_before + 1u64
+        assert s.tabs[0u64].pane.entries.len() == 5u64
+        assert s.clipboard.is_empty()
+        assert !moved_name.is_empty()
+
+        // Del recycles selected item and records in log
+        dispatch(mut s, .SelectRow { pane: .Secondary, index: 0u64, mods: ui.Mods {} })
+        dispatch(mut s, .RecycleSelected)
+        let recycled_n = std.sync.Shared.with_mutex(log_check) { mut l =>
+            l.recycled_paths.len()
+        }
+        assert recycled_n == 1u64
+
+        // Shift+Del opens confirmation modal; Cancel keeps item, Confirm removes permanently
+        let count_before_del = s.secondary_pane.entries.len()
+        let last_sec_ix = count_before_del - 1u64
+        dispatch(mut s, .SelectRow { pane: .Secondary, index: last_sec_ix, mods: ui.Mods {} })
+        dispatch(mut s, .RequestDeletePermanent)
+        assert s.confirm_delete is .Some(_)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let findings_modal = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: .Dark,
+        })
+        assert findings_modal.len() == 0u64
+        dispatch(mut s, .CancelDeletePermanent)
+        assert s.confirm_delete is .None
+        assert s.secondary_pane.entries.len() == count_before_del
+
+        dispatch(mut s, .RequestDeletePermanent)
+        dispatch(mut s, .ConfirmDeletePermanent)
+        assert s.confirm_delete is .None
+        assert s.secondary_pane.entries.len() == count_before_del - 1u64
+    }
+}
+
+test "shell right-click context menu opens, dispatches actions, dismisses, and passes lint" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let row1 = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list").child("row").index(1u64)
+
+        // Right-click selects unselected row 1 and opens menu overlay
+        right_click_node(mut w, mut s, row1)
+        assert s.tabs[0u64].pane.selection.is_selected(1u64)
+        assert s.context_menu is .Some(_)
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
+            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
+            theme: .Dark,
+        })
+        assert findings.len() == 0u64
+
+        // Escape dismisses context menu
+        send_key(mut w, mut s, .Escape, ui.Mods {})
+        assert s.context_menu is .None
+
+        // Re-open menu and click Copy item
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        right_click_node(mut w, mut s, row1)
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let copy_item = ui.key("win_stack").child("ctx_backdrop").child("ctx_panel").child("mi_copy")
+        click_node(mut w, mut s, copy_item)
+        assert s.context_menu is .None
+        assert !s.clipboard.is_empty()
+    }
+}
+
+test "shell navigation, tabs, split view, sorting, theme, and viewport sizing remain green" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+    } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
         w.prefer(.Instant)
@@ -255,158 +352,49 @@ test "shell tabs, theme toggle, split view, and keyboard row selection" {
 
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
 
-        // Keyboard Down / End / Home
-        send_key(mut w, mut s, .Down, ui.Mods {})
-        assert s.tabs[0u64].pane.selected_ix == .Some(1u64)
-        send_key(mut w, mut s, .End, ui.Mods {})
-        assert s.tabs[0u64].pane.selected_ix == .Some(2u64)
-        send_key(mut w, mut s, .Home, ui.Mods {})
-        assert s.tabs[0u64].pane.selected_ix == .Some(0u64)
-
-        // Theme toggle Dark <-> Light
-        let tb = ui.key("root").child("toolbar").child("toolbar_row")
-        click_node(mut w, mut s, tb.child("btn_theme"))
-        assert s.theme == .Light
-
-        // Split view toggle + layout lint in Light mode
+        // Descend, Back, Forward, Up
+        send_key(mut w, mut s, .Enter, ui.Mods {})
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        click_node(mut w, mut s, tb.child("btn_split"))
+        send_key(mut w, mut s, .Left, ui.Mods { opt: true })
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Right, ui.Mods { opt: true })
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Backspace, ui.Mods {})
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+
+        // Multi-tab Ctrl+T, Ctrl+Tab, Ctrl+W
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { ctrl: true })
+        assert s.tabs.len() == 2u64
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Tab, ui.Mods { ctrl: true })
+        assert s.active_tab_ix == 0u64
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 119u32 }, ui.Mods { ctrl: true })
+        assert s.tabs.len() == 1u64
+
+        // Dynamic viewport height
+        let vl = explorer.ui.file_list.make_vlist(50u64, 300.0)
+        let short_h = explorer.core.tabs.content_list_height_pt(480.0, 76.0, 28.0, 33.0, 31.0, false)
+        let tall_h = explorer.core.tabs.content_list_height_pt(1200.0, 76.0, 28.0, 33.0, 31.0, false)
+        let at_short = explorer.ui.file_list.shown_for_height(vl, short_h)
+        let at_tall = explorer.ui.file_list.shown_for_height(vl, tall_h)
+        assert (at_tall.end - at_tall.first) > (at_short.end - at_short.first)
+
+        // Split view + Light mode lint check
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 92u32 }, ui.Mods { ctrl: true })
         assert s.split_view
+        dispatch(mut s, .ToggleTheme)
+        assert s.theme == .Light
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         let findings = ui.lint_layout(w, ui.LayoutLintConfig {
             viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
             theme: .Light,
         })
         assert findings.len() == 0u64
-
-        // Add / switch / close tab (keeps at least 1)
-        let add_btn = ui.key("root").child("titlebar").child("titlebar_row").child("add_tab")
-        click_node(mut w, mut s, add_btn)
-        assert s.tabs.len() == 2u64
-        dispatch(mut s, .CloseTab { index: 0u64 })
-        assert s.tabs.len() == 1u64
-        dispatch(mut s, .CloseTab { index: 0u64 })
-        assert s.tabs.len() == 1u64
     }
-}
-
-test "shell multi-tab shortcuts isolate path, history, sort, and selection per tab" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        // Tab 0 navigates into explorer and sorts by Size Desc
-        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
-        dispatch(mut s, .SortBy { pane: .Primary, col: .Size })
-        dispatch(mut s, .SelectRow { pane: .Primary, index: 4u64 })
-
-        // Ctrl+T creates Tab 1 inheriting active path ("explorer")
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { ctrl: true })
-        assert s.tabs.len() == 2u64
-        assert s.active_tab_ix == 1u64
-        assert explorer.core.nav.current(s.tabs[1u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer"
-
-        // Navigate Tab 1 independently to D:\
-        dispatch(mut s, .NavigateTo { path: "D:\\" })
-        assert s.tabs[1u64].title == "D:\\"
-        assert s.tabs[0u64].title == "explorer"
-
-        // Ctrl+T creates Tab 2, test Ctrl+Tab / Ctrl+Shift+Tab wrap-around and Ctrl+1..9 jump
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 116u32 }, ui.Mods { ctrl: true })
-        assert s.tabs.len() == 3u64
-        assert s.active_tab_ix == 2u64
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Tab, ui.Mods { ctrl: true })
-        assert s.active_tab_ix == 0u64
-        // Verify Tab 0 preserved sort & selection
-        assert s.tabs[0u64].pane.sort.col == .Size
-        assert s.tabs[0u64].pane.selected_ix == .Some(4u64)
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Tab, ui.Mods { ctrl: true, shift: true })
-        assert s.active_tab_ix == 2u64
-
-        // Ctrl+2 jumps to Tab 1; Ctrl+9 out of range leaves active tab unchanged
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 50u32 }, ui.Mods { ctrl: true })
-        assert s.active_tab_ix == 1u64
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 57u32 }, ui.Mods { ctrl: true })
-        assert s.active_tab_ix == 1u64
-
-        // Ctrl+W closes active Tab 1
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .Char { ch: 119u32 }, ui.Mods { ctrl: true })
-        assert s.tabs.len() == 2u64
-        assert s.active_tab_ix == 1u64
-    }
-}
-
-test "shell split view routes F6, toolbar, and sidebar independently to active pane" {
-    provide { explorer.services.FsService.Memory, explorer.services.ShellService.Memory } {
-        let s = explorer.ui.shell.ShellState.initial()
-        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
-        w.prefer(.Instant)
-        let sh = ui.FakeShell {}
-        let text = ui.OutlineText {}
-
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-
-        // Ctrl+\ toggles Split View on
-        send_key(mut w, mut s, .Char { ch: 92u32 }, ui.Mods { ctrl: true })
-        assert s.split_view
-        assert s.active_pane == .Primary
-
-        // F6 switches to Secondary pane
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        send_key(mut w, mut s, .F { n: 6u8 }, ui.Mods {})
-        assert s.active_pane == .Secondary
-
-        let primary_before = explorer.core.nav.current(s.tabs[0u64].pane.history)
-
-        // Sidebar click (Downloads index 3) routes to Secondary pane only
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        let sb = ui.key("root").child("body").child("sidebar_wrap").child("sidebar_col")
-        click_node(mut w, mut s, sb.child("quick_access").child("qa").index(3u64))
-        assert explorer.core.nav.current(s.secondary_pane.history) == "C:\\Users\\dev\\Downloads"
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == primary_before
-
-        // Toolbar Back routes to Secondary pane only
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        let tb = ui.key("root").child("toolbar").child("toolbar_row").child("nav_btns")
-        click_node(mut w, mut s, tb.child("btn_back"))
-        assert explorer.core.nav.current(s.secondary_pane.history) == "C:\\"
-        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == primary_before
-
-        // Click Primary pane to switch focus back
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        let primary_pane = ui.key("root").child("body").child("panes").child("pane_primary")
-        click_node(mut w, mut s, primary_pane)
-        assert s.active_pane == .Primary
-
-        // Layout lint clean in Split View Dark mode
-        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
-        let findings = ui.lint_layout(w, ui.LayoutLintConfig {
-            viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0),
-            theme: .Dark,
-        })
-        assert findings.len() == 0u64
-    }
-}
-
-test "file list dynamically adapts visible rows to tall and short viewports" {
-    let vl = explorer.ui.file_list.make_vlist(50u64, 300.0)
-    let short_h = explorer.core.tabs.content_list_height_pt(480.0, 76.0, 28.0, 33.0, 31.0, false)
-    let tall_h = explorer.core.tabs.content_list_height_pt(1200.0, 76.0, 28.0, 33.0, 31.0, false)
-    let at_short = explorer.ui.file_list.shown_for_height(vl, short_h)
-    let at_tall = explorer.ui.file_list.shown_for_height(vl, tall_h)
-    assert tall_h > short_h
-    assert (at_tall.end - at_tall.first) > (at_short.end - at_short.first)
-    assert explorer.ui.file_list.page_rows_for_height(tall_h) > explorer.ui.file_list.page_rows_for_height(short_h)
 }

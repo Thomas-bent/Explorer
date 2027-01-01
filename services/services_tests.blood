@@ -55,6 +55,61 @@ test "memory fs custom tree works via MemoryWith" {
     }
 }
 
+test "memory backend executes create, rename, copy, move, recycle, delete, and logs" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let log_a = backend.log_handle()
+
+    provide {
+        FsService.MemoryShared(move fs_a),
+        ShellService.MemoryShared(move fs_b, move log_a),
+    } {
+        let base = "C:\\Users\\dev\\Documents\\Empty"
+        let folder = "$base\\Work"
+        let file = "$folder\\notes.txt"
+        FsService.create_dir(folder)?
+        FsService.create_file(file)?
+        assert FsService.list_dir(folder)?.len() == 1
+
+        // Rename file
+        let renamed = "$folder\\plan.txt"
+        FsService.rename_entry(file, renamed)?
+        assert FsService.list_dir(folder)?[0].name == "plan.txt"
+
+        // Copy folder recursively
+        let copied_dir = "$base\\Work - Copy"
+        FsService.copy_entry(folder, copied_dir)?
+        assert FsService.list_dir(copied_dir)?[0].name == "plan.txt"
+
+        // Move folder to D:\Backups
+        let moved_dir = "D:\\Backups\\Work"
+        FsService.move_entry(copied_dir, moved_dir)?
+        assert FsService.exists(moved_dir)
+        assert !FsService.exists(copied_dir)
+
+        // Open default + clipboard logging
+        ShellService.open_default(renamed)?
+        ShellService.copy_text_to_clipboard(renamed)?
+
+        // Recycle removes from memory tree and logs
+        ShellService.recycle_entries([renamed])?
+        assert FsService.list_dir(folder)?.is_empty()
+
+        // Permanent delete removes directory tree
+        FsService.delete_permanent(moved_dir)?
+        assert !FsService.exists(moved_dir)
+    }
+
+    let (opened, recycled, clips) = std.sync.Shared.with_mutex(backend.log) { mut l =>
+        (l.opened_paths.len(), l.recycled_paths.len(), l.clipboard_texts.len())
+    }
+    assert opened == 1
+    assert recycled == 1
+    assert clips == 1
+}
+
 test "live win32 services enumerate drives and C root" {
     provide { std.Unsafe, explorer.win32.WinFsSys, FsService.Live, ShellService.Live } {
         let drives = ShellService.list_drives()
@@ -67,5 +122,34 @@ test "live win32 services enumerate drives and C root" {
         assert !folders.is_empty()
         let start = ShellService.initial_dir()
         assert FsService.exists(start)
+    }
+}
+
+test "live win32 file ops roundtrip in isolated temp dir" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, FsService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-ops-")?
+        defer tmp.close()?
+        let root = tmp.path().clone()
+        let sub = explorer.core.nav.join_path(root, "alpha")
+        let f1 = explorer.core.nav.join_path(sub, "one.txt")
+        let f2 = explorer.core.nav.join_path(sub, "two.txt")
+        let sub_copy = explorer.core.nav.join_path(root, "alpha-copy")
+        let sub_moved = explorer.core.nav.join_path(root, "alpha-moved")
+
+        FsService.create_dir(sub)?
+        FsService.create_file(f1)?
+        FsService.rename_entry(f1, f2)?
+        assert FsService.list_dir(sub)?[0].name == "two.txt"
+
+        FsService.copy_entry(sub, sub_copy)?
+        assert FsService.list_dir(sub_copy)?[0].name == "two.txt"
+
+        FsService.move_entry(sub_copy, sub_moved)?
+        assert FsService.exists(sub_moved)
+        assert !FsService.exists(sub_copy)
+
+        FsService.delete_permanent(sub_moved)?
+        FsService.delete_permanent(sub)?
+        assert !FsService.exists(sub)
     }
 }

@@ -1,9 +1,15 @@
 namespace explorer.services
 
-/// Service boundary for directory listing and existence checks.
+/// Service boundary for directory listing, inspection, and filesystem mutations.
 pub service FsService {
     fn list_dir(path: str) -> Vec<explorer.core.model.FileEntry> fails { explorer.core.model.FsError }
     fn exists(path: str) -> bool
+    fn create_dir(path: str) fails { explorer.core.model.FsError }
+    fn create_file(path: str) fails { explorer.core.model.FsError }
+    fn rename_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError }
+    fn copy_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError }
+    fn move_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError }
+    fn delete_permanent(path: str) fails { explorer.core.model.FsError }
 }
 
 /// Live Windows filesystem layer backed by `explorer.win32`.
@@ -14,5 +20,29 @@ pub layer FsService.Live: FsService needs { explorer.win32.WinFsSys } {
 
     fn exists(path: str) -> bool {
         explorer.win32.exists(path)
+    }
+
+    fn create_dir(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.create_dir(path)?
+    }
+
+    fn create_file(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.create_file(path)?
+    }
+
+    fn rename_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.rename_entry(from_path, to_path)?
+    }
+
+    fn copy_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.copy_entry(from_path, to_path)?
+    }
+
+    fn move_entry(from_path: str, to_path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.move_entry(from_path, to_path)?
+    }
+
+    fn delete_permanent(path: str) fails { explorer.core.model.FsError } {
+        explorer.win32.delete_permanent(path)?
     }
 }

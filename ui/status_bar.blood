@@ -7,6 +7,8 @@ pub fn draw_status_bar<Msg>(
     theme: explorer.ui.tokens.ThemeMode,
     item_count: u64,
     selected_label: str,
+    feedback_text: str,
+    feedback_is_error: bool,
     free_space_text: str,
 ) {
     let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
@@ -14,6 +16,11 @@ pub fn draw_status_bar<Msg>(
     let meta_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_tabular()))
     let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
     let theme_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
+    let fb_st = if feedback_is_error {
+        v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_caption_medium()))
+    } else {
+        v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
+    }
 
     v.col("status_bar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.STATUS_BAR_H), style: chrome_st }) { mut v =>
         v.rect("status_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
@@ -29,6 +36,10 @@ pub fn draw_status_bar<Msg>(
             v.text("items_count", "${item_count} ${explorer.core.strings.STATUS_ITEMS}", meta_st)
             v.rect("sep_sel", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
             v.text("selected_count", selected_label, meta_st)
+            if !feedback_text.is_empty() {
+                v.rect("sep_fb", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
+                v.text("feedback", feedback_text, fb_st)
+            }
             v.rect("status_spacer", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
             v.text("free_space", free_space_text, meta_st)
             v.rect("sep_mode", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })

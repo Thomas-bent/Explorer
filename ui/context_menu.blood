@@ -1,0 +1,244 @@
+/// Flat Graphite Steel context menu overlay and permanent-delete confirmation dialog.
+namespace explorer.ui.context_menu
+
+/// What was right-clicked when opening the context menu.
+@derive(Copy, Eq, Show)
+pub enum ContextMenuTarget {
+    Row { pane: explorer.core.tabs.ActivePane, index: u64 }
+    Background { pane: explorer.core.tabs.ActivePane }
+}
+
+/// Active context menu overlay state.
+@derive(Copy, Eq, Show)
+pub struct ContextMenuState {
+    pub target: ContextMenuTarget
+    pub paste_enabled: bool
+    pub anchor_x: f32
+    pub anchor_y: f32
+}
+
+/// Actions dispatched by context menu items.
+@derive(Copy)
+pub struct MenuCallbacks<Msg> {
+    pub on_open: Msg
+    pub on_rename: Msg
+    pub on_copy: Msg
+    pub on_cut: Msg
+    pub on_paste: Msg
+    pub on_copy_path: Msg
+    pub on_new_folder: Msg
+    pub on_new_file: Msg
+    pub on_recycle: Msg
+    pub on_delete_permanent: Msg
+}
+
+priv struct ItemRowSpec {
+    key: str
+    label: str
+    shortcut: str
+    enabled: bool
+    danger: bool
+}
+
+priv fn draw_menu_item<Msg>(
+    mut v: ui.View<Msg>,
+    spec: ItemRowSpec,
+    item_st: ui.StyleId,
+    item_dis_st: ui.StyleId,
+    text_st: ui.StyleId,
+    danger_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    move msg: Msg,
+) {
+    let row_st = if spec.enabled { item_st } else { item_dis_st }
+    let lbl_st = if !spec.enabled { muted_st } else if spec.danger { danger_st } else { text_st }
+    v.row(
+        spec.key,
+        ui.Box {
+            w: .Fill,
+            h: ui.Sizing.fixed(explorer.ui.tokens.CONTEXT_MENU_ROW_H),
+            gap: explorer.ui.tokens.SPACE_2,
+            align: .Center,
+            style: row_st,
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+        },
+    ) { mut v =>
+        if spec.enabled {
+            v.on_click(move msg)
+        }
+        v.text("lbl", spec.label, lbl_st)
+        v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+        if !spec.shortcut.is_empty() {
+            v.text("kbd", spec.shortcut, muted_st)
+        }
+    }
+}
+
+priv fn draw_menu_divider<Msg>(mut v: ui.View<Msg>, key: str, hairline_st: ui.StyleId) {
+    v.row(
+        key,
+        ui.Box {
+            w: .Fill,
+            h: ui.Sizing.fixed(9.0),
+            align: .Center,
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_1, 0.0),
+        },
+    ) { mut v =>
+        v.rect("rule", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+    }
+}
+
+/// Renders the flat Graphite Steel right-click context menu overlay.
+pub fn draw_context_menu<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    menu: ContextMenuState,
+    vp: ui.Size,
+    move cbs: MenuCallbacks<Msg>,
+    on_dismiss: |bool| -> Msg,
+) {
+    let backdrop_st = v.style(explorer.ui.tokens.style_menu_backdrop())
+    let panel_st = v.style(explorer.ui.tokens.style_menu_panel(p))
+    let item_st = v.style(explorer.ui.tokens.style_menu_item(p))
+    let item_dis_st = v.style(explorer.ui.tokens.style_menu_item_disabled())
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let text_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let danger_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
+
+    let is_row = menu.target is .Row { .. }
+    let est_h: f32 = if is_row { 356.0 } else { 116.0 }
+    let max_x = vp.w - explorer.ui.tokens.CONTEXT_MENU_W - explorer.ui.tokens.SPACE_2
+    let max_y = vp.h - est_h - explorer.ui.tokens.SPACE_2
+    let x = if menu.anchor_x < explorer.ui.tokens.SPACE_2 {
+        explorer.ui.tokens.SPACE_2
+    } else if max_x > explorer.ui.tokens.SPACE_2 && menu.anchor_x > max_x {
+        max_x
+    } else {
+        menu.anchor_x
+    }
+    let y = if menu.anchor_y < explorer.ui.tokens.SPACE_2 {
+        explorer.ui.tokens.SPACE_2
+    } else if max_y > explorer.ui.tokens.SPACE_2 && menu.anchor_y > max_y {
+        max_y
+    } else {
+        menu.anchor_y
+    }
+
+    v.col(
+        "ctx_backdrop",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: backdrop_st,
+            pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+        },
+    ) { mut v =>
+        v.on_click(on_dismiss(false))
+        v.key(.Escape, ui.Mods {}, on_dismiss(true))
+        v.col(
+            "ctx_panel",
+            ui.Box {
+                w: ui.Sizing.fixed(explorer.ui.tokens.CONTEXT_MENU_W),
+                h: .Hug,
+                style: panel_st,
+                pad: ui.Insets.all(explorer.ui.tokens.SPACE_1),
+            },
+        ) { mut v =>
+            if is_row {
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_open", label: explorer.core.strings.OPEN, shortcut: "Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_rename", label: explorer.core.strings.RENAME, shortcut: "F2", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_rename)
+                draw_menu_divider(mut v, "div_1", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_copy", label: explorer.core.strings.COPY, shortcut: "Ctrl+C", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_cut", label: explorer.core.strings.CUT, shortcut: "Ctrl+X", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_cut)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_copy_path", label: explorer.core.strings.COPY_PATH, shortcut: "Ctrl+Shift+C", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_copy_path)
+                draw_menu_divider(mut v, "div_2", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+                draw_menu_divider(mut v, "div_3", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_recycle", label: explorer.core.strings.MOVE_TO_RECYCLE_BIN, shortcut: "Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_recycle)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_delete_perm", label: explorer.core.strings.DELETE_PERMANENTLY, shortcut: "Shift+Del", enabled: true, danger: true }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_delete_permanent)
+            } else {
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_paste", label: explorer.core.strings.PASTE, shortcut: "Ctrl+V", enabled: menu.paste_enabled, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_paste)
+                draw_menu_divider(mut v, "div_bg", hairline_st)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_folder", label: explorer.core.strings.NEW_FOLDER, shortcut: "Ctrl+Shift+N", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_folder)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_new_file", label: explorer.core.strings.NEW_FILE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_new_file)
+            }
+        }
+    }
+}
+
+/// Renders the flat Graphite Steel permanent-delete confirmation modal overlay.
+pub fn draw_confirm_delete<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    summary: str,
+    on_action: |bool| -> Msg,
+) {
+    let scrim_st = v.style(explorer.ui.tokens.style_modal_scrim())
+    let panel_st = v.style(explorer.ui.tokens.style_menu_panel(p))
+    let title_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_body_medium()))
+    let body_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let cancel_st = v.style(explorer.ui.tokens.style_control_bordered(p))
+    let cancel_txt_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let danger_st = v.style(explorer.ui.tokens.style_danger_button(p))
+    let danger_txt_st = v.style(explorer.ui.tokens.style_white_text(explorer.ui.tokens.font_meta_medium()))
+
+    v.col(
+        "confirm_scrim",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+            style: scrim_st,
+        },
+    ) { mut v =>
+        v.key(.Escape, ui.Mods {}, on_action(false))
+        v.key(.Enter, ui.Mods {}, on_action(true))
+        v.col(
+            "confirm_panel",
+            ui.Box {
+                w: ui.Sizing.fixed(explorer.ui.tokens.CONFIRM_DIALOG_W),
+                h: .Hug,
+                gap: explorer.ui.tokens.SPACE_3,
+                style: panel_st,
+                pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+            },
+        ) { mut v =>
+            v.text("confirm_title", explorer.core.strings.CONFIRM_DELETE_TITLE, title_st)
+            v.text_box("confirm_summary", summary, .Fill, .Hug, body_st)
+            v.row("confirm_actions", ui.Box { w: .Fill, h: .Hug, gap: explorer.ui.tokens.SPACE_2, justify: .End, align: .Center }) { mut v =>
+                v.row(
+                    "btn_cancel",
+                    ui.Box {
+                        w: .Hug,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        align: .Center,
+                        justify: .Center,
+                        style: cancel_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                    },
+                ) { mut v =>
+                    v.on_click(on_action(false))
+                    v.text("lbl", explorer.core.strings.CANCEL, cancel_txt_st)
+                }
+                v.row(
+                    "btn_delete",
+                    ui.Box {
+                        w: .Hug,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        align: .Center,
+                        justify: .Center,
+                        style: danger_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                    },
+                ) { mut v =>
+                    v.on_click(on_action(true))
+                    v.text("lbl", explorer.core.strings.DELETE, danger_txt_st)
+                }
+            }
+        }
+    }
+}
