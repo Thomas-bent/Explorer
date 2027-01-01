@@ -234,3 +234,27 @@ test "memory chrome service records titlebar hit rect calls" {
     }
     assert count == 1
 }
+
+test "memory shell service file clipboard roundtrip simulates external copy and cut clear" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide { ShellService.MemoryShared(move fs_a, move log_a) } {
+        assert ShellService.get_clipboard_files().is_empty()
+
+        backend.set_external_clipboard_files(.Copy, ["C:/Users/dev/notes.md"])
+        let ext = ShellService.get_clipboard_files()
+        assert ext.mode == .Copy
+        assert ext.paths.len() == 1
+        assert ext.paths[0] == "C:\\Users\\dev\\notes.md"
+
+        ShellService.set_clipboard_files(.Cut, ["C:\\Users\\dev\\Desktop\\shortcuts.txt"])?
+        let cut = ShellService.get_clipboard_files()
+        assert cut.mode == .Cut
+        assert cut.contains_cut_path("c:/users/dev/desktop/shortcuts.txt")
+
+        ShellService.clear_clipboard_files()
+        assert ShellService.get_clipboard_files().is_empty()
+    }
+}

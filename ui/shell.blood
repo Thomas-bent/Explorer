@@ -32,6 +32,25 @@ pub struct ConfirmDeleteState {
     pub summary: str
 }
 
+pub struct DropTarget {
+    pub dir: str
+    pub label: str
+}
+
+pub struct DragState {
+    pub origin_pane: explorer.core.tabs.ActivePane
+    pub origin_index: u64
+    pub origin_mods: ui.Mods
+    pub start_x: f32
+    pub start_y: f32
+    pub cur_x: f32
+    pub cur_y: f32
+    pub paths: Vec<str>
+    pub active: bool
+    pub copy_mode: bool
+    pub drop_target: Option<DropTarget>
+}
+
 pub struct ShellState {
     pub theme: explorer.ui.tokens.ThemeMode = .Dark
     pub tabs: Vec<TabItem>
@@ -62,6 +81,8 @@ pub struct ShellState {
     pub status_is_error: bool = false
     pub host_handle: u64 = 0u64
     pub win_width_pt: f32 = explorer.ui.tokens.WINDOW_DEFAULT_W
+    pub win_height_pt: f32 = explorer.ui.tokens.WINDOW_DEFAULT_H
+    pub drag: Option<DragState> = .None
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
@@ -84,6 +105,9 @@ pub enum ShellMsg {
     NavRefresh
     SortBy { pane: explorer.core.tabs.ActivePane, col: explorer.core.model.SortColumn }
     SelectRow { pane: explorer.core.tabs.ActivePane, index: u64, mods: ui.Mods }
+    RowPointerDown { pane: explorer.core.tabs.ActivePane, index: u64, mods: ui.Mods, x: f32, y: f32 }
+    DragStep { kind: u8, x: f32, y: f32, copy_mode: bool }
+    CancelDrag
     SelectAll
     OpenRow { pane: explorer.core.tabs.ActivePane, index: u64 }
     OpenSelected
@@ -303,6 +327,8 @@ pub fn ShellState.initial() -> ShellState needs { explorer.services.FsService, e
         status_is_error: false,
         host_handle: 0u64,
         win_width_pt: explorer.ui.tokens.WINDOW_DEFAULT_W,
+        win_height_pt: explorer.ui.tokens.WINDOW_DEFAULT_H,
+        drag: .None,
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
 }
@@ -702,8 +728,15 @@ priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<Sh
     }
 }
 
-priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService } {
-    if s.clipboard.is_empty() { return }
+priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService, explorer.services.ShellService } {
+    let os_clip = explorer.services.ShellService.get_clipboard_files()
+    let clip = if !os_clip.is_empty() {
+        move os_clip
+    } else if !s.clipboard.is_empty() {
+        s.clipboard.clone()
+    } else {
+        return
+    }
     let dest_dir = active_path_of(s)
     let existing = if s.split_view && s.active_pane == .Secondary {
         existing_entry_names(s.secondary_pane.entries.view_of())
@@ -712,10 +745,10 @@ priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService
     } else {
         []
     }
-    let is_cut = s.clipboard.mode == .Cut
+    let is_cut = clip.mode == .Cut
     let count: u64 = 0u64
     let last_err: Option<explorer.core.model.FsError> = .None
-    for src in s.clipboard.paths {
+    for src in clip.paths {
         let base = explorer.core.nav.folder_name(src)
         let src_parent = explorer.core.nav.parent_path(src) ?? ""
         let same_dir = explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(src_parent), dest_dir) == .Equal
@@ -745,12 +778,263 @@ priv fn paste_into_active(mut s: ShellState) needs { explorer.services.FsService
     }
     if is_cut && last_err is .None {
         s.clipboard = explorer.core.selection.FileClipboard.empty()
+        explorer.services.ShellService.clear_clipboard_files()
     }
     refresh_visible_panes(mut s)
     if last_err is .Some(err) {
         set_feedback(mut s, fs_error_message(err), true)
     } else if count > 0u64 {
-        set_feedback(mut s, explorer.core.strings.COPIED, false)
+        set_feedback(mut s, if is_cut { explorer.core.strings.MOVED_STATUS } else { explorer.core.strings.COPIED }, false)
+    }
+}
+
+priv fn hit_test_drop_target(s: ShellState, x: f32, y: f32, origin_pane: explorer.core.tabs.ActivePane) -> Option<DropTarget> {
+    // 1. Breadcrumb segments in the 40 px navigation toolbar.
+    if y >= explorer.ui.tokens.TITLEBAR_H && y < explorer.ui.tokens.TOP_CHROME_H {
+        let crumbs = explorer.core.nav.breadcrumbs(active_path_of(s))
+        let cx = explorer.ui.tokens.TOOLBAR_CRUMB_START_X
+        for i in 0..crumbs.len() {
+            if i > 0u64 {
+                cx = cx + explorer.ui.tokens.SPACE_1 + explorer.ui.tokens.TOOLBAR_CRUMB_SEP_W + explorer.ui.tokens.SPACE_1
+            }
+            let cw = explorer.ui.tokens.crumb_width_pt(crumbs[i].label)
+            if x >= cx && x <= cx + cw {
+                return .Some(DropTarget { dir: crumbs[i].path.clone(), label: crumbs[i].label.clone() })
+            }
+            cx = cx + cw
+        }
+        return .None
+    }
+
+    if y < explorer.ui.tokens.TOP_CHROME_H || y >= s.win_height_pt - explorer.ui.tokens.STATUS_BAR_H {
+        return .None
+    }
+
+    // 2. Sidebar Quick Access and Drives.
+    if x >= 0.0 && x < explorer.ui.tokens.SIDEBAR_W - explorer.ui.tokens.HAIRLINE_W {
+        let qa_y0 = explorer.ui.tokens.TOP_CHROME_H + explorer.ui.tokens.SPACE_3 + 24.0 + explorer.ui.tokens.SPACE_1
+        let n_qa = s.known_folders.len()
+        for i in 0..n_qa {
+            let iy = qa_y0 + i.to_f32() * (explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_1)
+            if y >= iy && y <= iy + explorer.ui.tokens.CONTROL_H {
+                return .Some(DropTarget {
+                    dir: s.known_folders[i].path.clone(),
+                    label: s.known_folders[i].label.clone(),
+                })
+            }
+        }
+        let qa_h = if n_qa == 0u64 {
+            24.0
+        } else {
+            24.0 + n_qa.to_f32() * (explorer.ui.tokens.CONTROL_H + explorer.ui.tokens.SPACE_1)
+        }
+        let drv_y0 = explorer.ui.tokens.TOP_CHROME_H
+            + explorer.ui.tokens.SPACE_3
+            + qa_h
+            + explorer.ui.tokens.SPACE_2
+            + explorer.ui.tokens.SPACE_2
+            + explorer.ui.tokens.SPACE_2
+            + 24.0
+            + explorer.ui.tokens.SPACE_1
+        for i in 0..s.drives.len() {
+            let dy = drv_y0 + i.to_f32() * (explorer.ui.tokens.DRIVE_ROW_H + explorer.ui.tokens.SPACE_1)
+            if y >= dy && y <= dy + explorer.ui.tokens.DRIVE_ROW_H {
+                let lbl = if s.drives[i].label.is_empty() { s.drives[i].root_path.clone() } else { s.drives[i].root_path.clone() }
+                return .Some(DropTarget {
+                    dir: s.drives[i].root_path.clone(),
+                    label: lbl,
+                })
+            }
+        }
+        return .None
+    }
+
+    // 3. Details panes (folder row or other pane background in Split View).
+    if x >= explorer.ui.tokens.SIDEBAR_W && x < s.win_width_pt {
+        let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W
+        let pane_side: explorer.core.tabs.ActivePane = if s.split_view {
+            let mid = explorer.ui.tokens.SIDEBAR_W + (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5
+            if x < mid { .Primary } else { .Secondary }
+        } else {
+            .Primary
+        }
+        let pane_path = match pane_side {
+            .Primary => if s.tabs.len() > 0u64 { explorer.core.nav.current(s.tabs[active_tab_index(s)].pane.history) } else { "" }
+            .Secondary => explorer.core.nav.current(s.secondary_pane.history)
+        }
+        let header_extra = if s.split_view {
+            explorer.ui.tokens.PANE_HEADER_H + explorer.ui.tokens.HAIRLINE_W + 2.0
+        } else {
+            0.0
+        }
+        let list_top = explorer.ui.tokens.TOP_CHROME_H + header_extra + explorer.ui.tokens.TABLE_HEADER_H + explorer.ui.tokens.HAIRLINE_W
+        if y >= list_top {
+            let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
+                .Primary => if s.tabs.len() > 0u64 {
+                    let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[active_tab_index(s)].pane.entries.view_of())
+                    e
+                } else { [] }
+                .Secondary => {
+                    let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+                    e
+                }
+            }
+            let scroll_off: f32 = if active_side(s) == pane_side && search_active(s) {
+                ui.engine.points(s.search_vlist.offset())
+            } else {
+                match pane_side {
+                    .Primary => if s.tabs.len() > 0u64 { ui.engine.points(s.tabs[active_tab_index(s)].pane.vlist.offset()) } else { 0.0 }
+                    .Secondary => ui.engine.points(s.secondary_pane.vlist.offset())
+                }
+            }
+            let row_f = (y - list_top + scroll_off) / explorer.ui.tokens.FILE_ROW_H
+            if row_f >= 0.0 {
+                let row_ix = row_f.to_u64()
+                if row_ix < entries.len() && entries[row_ix].kind == .Folder {
+                    return .Some(DropTarget {
+                        dir: entries[row_ix].full_path.clone(),
+                        label: entries[row_ix].name.clone(),
+                    })
+                }
+            }
+        }
+        if s.split_view && pane_side != origin_pane && !pane_path.is_empty() {
+            return .Some(DropTarget {
+                dir: pane_path.clone(),
+                label: explorer.core.nav.folder_name(pane_path),
+            })
+        }
+    }
+    .None
+}
+
+priv fn execute_drop(
+    mut s: ShellState,
+    paths: [str],
+    target_dir: str,
+    copy_mode: bool,
+) needs { explorer.services.FsService } {
+    if !explorer.core.selection.can_drop_paths_onto_dir(paths, target_dir, copy_mode) {
+        set_feedback(mut s, explorer.core.strings.DROP_INVALID_TARGET, true)
+        return
+    }
+    let existing: Vec<str> = match try explorer.services.FsService.list_dir(explorer.core.nav.normalize_path(target_dir)) {
+        .Ok(entries) => existing_entry_names(entries.view_of())
+        .Err(err) => {
+            set_feedback(mut s, fs_error_message(err), true)
+            return
+        }
+    }
+    let count: u64 = 0u64
+    let last_err: Option<explorer.core.model.FsError> = .None
+    for src in paths {
+        let base = explorer.core.nav.folder_name(src)
+        let src_parent = explorer.core.nav.parent_path(src) ?? ""
+        let same_dir = explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(src_parent), explorer.core.nav.normalize_path(target_dir)) == .Equal
+        if !copy_mode && same_dir {
+            continue
+        }
+        let target_name = if copy_mode {
+            explorer.core.selection.next_copy_name(base, existing.view_of())
+        } else {
+            explorer.core.selection.next_copy_name(base, existing.view_of())
+        }
+        let dest = explorer.core.nav.join_path(target_dir, target_name)
+        let res = if copy_mode {
+            try explorer.services.FsService.copy_entry(src, dest)
+        } else {
+            try explorer.services.FsService.move_entry(src, dest)
+        }
+        match res {
+            .Ok(()) => {
+                existing.push(target_name)
+                count += 1u64
+            }
+            .Err(err) => last_err = .Some(move err)
+        }
+    }
+    refresh_visible_panes(mut s)
+    if last_err is .Some(err) {
+        set_feedback(mut s, fs_error_message(err), true)
+    } else if count > 0u64 {
+        let verb = if copy_mode { explorer.core.strings.COPIED } else { explorer.core.strings.MOVED_STATUS }
+        set_feedback(mut s, "${verb} ${count}", false)
+    }
+}
+
+priv fn selected_paths_in_pane(s: ShellState, pane: explorer.core.tabs.ActivePane) -> Vec<str> {
+    match pane {
+        .Primary => {
+            if s.tabs.len() == 0u64 { [] } else {
+                let ix = active_tab_index(s)
+                let (e, _) = effective_entries_for_pane(s, .Primary, s.tabs[ix].pane.entries.view_of())
+                s.tabs[ix].pane.selection.selected_paths(e.view_of())
+            }
+        }
+        .Secondary => {
+            let (e, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
+            s.secondary_pane.selection.selected_paths(e.view_of())
+        }
+    }
+}
+
+priv fn draw_drag_badge(
+    mut v: ui.View<ShellMsg>,
+    p: explorer.ui.tokens.Palette,
+    drag: DragState,
+    vp: ui.Size,
+) {
+    let overlay_st = v.style(explorer.ui.tokens.style_drag_overlay())
+    let badge_st = v.style(explorer.ui.tokens.style_drag_badge(p))
+    let txt_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta_medium()))
+    let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta_medium()))
+
+    let n = drag.paths.len()
+    let (label, use_err): (str, bool) = match drag.drop_target {
+        .Some(t) => {
+            if !explorer.core.selection.can_drop_paths_onto_dir(drag.paths.view_of(), t.dir, drag.copy_mode) {
+                (explorer.core.strings.DROP_INVALID_TARGET, true)
+            } else {
+                let verb = if drag.copy_mode { explorer.core.strings.DROP_COPY_TO } else { explorer.core.strings.DROP_MOVE_TO }
+                ("${verb} ${t.label} (${n})", false)
+            }
+        }
+        .None => {
+            let verb = if drag.copy_mode { explorer.core.strings.DROP_COPY_TO } else { explorer.core.strings.DROP_MOVE_TO }
+            ("${verb} (${n})", false)
+        }
+    }
+
+    let max_x = vp.w - explorer.ui.tokens.DRAG_BADGE_W - explorer.ui.tokens.SPACE_2
+    let max_y = vp.h - explorer.ui.tokens.DRAG_BADGE_H - explorer.ui.tokens.SPACE_2
+    let rx = drag.cur_x + 12.0
+    let ry = drag.cur_y + 12.0
+    let x = if rx < explorer.ui.tokens.SPACE_2 { explorer.ui.tokens.SPACE_2 } else if max_x > explorer.ui.tokens.SPACE_2 && rx > max_x { max_x } else { rx }
+    let y = if ry < explorer.ui.tokens.SPACE_2 { explorer.ui.tokens.SPACE_2 } else if max_y > explorer.ui.tokens.SPACE_2 && ry > max_y { max_y } else { ry }
+
+    v.col(
+        "drag_overlay",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: overlay_st,
+            pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 },
+        },
+    ) { mut v =>
+        v.row(
+            "drag_badge",
+            ui.Box {
+                w: ui.Sizing.fixed(explorer.ui.tokens.DRAG_BADGE_W),
+                h: ui.Sizing.fixed(explorer.ui.tokens.DRAG_BADGE_H),
+                gap: explorer.ui.tokens.SPACE_2,
+                align: .Center,
+                style: badge_st,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+            },
+        ) { mut v =>
+            explorer.ui.icons.icon(mut v, "ico", .Folder, if use_err { p.negative } else { p.accent_ink })
+            v.text_box("lbl", label, .Fill, .Hug, if use_err { err_st } else { txt_st })
+        }
     }
 }
 
@@ -918,8 +1202,30 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
         .None => ""
     }
 
+    let drag_active = match s.drag {
+        .Some(d) => d.active
+        .None => false
+    }
+    let pointer_down = s.drag is .Some(_)
+    let drop_target_dir: Option<str> = match s.drag {
+        .Some(d) => {
+            if d.active {
+                match d.drop_target {
+                    .Some(t) => .Some(t.dir.clone())
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+            if drag_active {
+                v.key(.Escape, ui.Mods {}, .CancelDrag)
+            }
             if !modal_open(s) {
                 // On Windows, physical Ctrl (VK_CONTROL) arrives as `cmd: true` (`UI_MOD_CMD`).
                 v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .AddTab)
@@ -989,6 +1295,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 },
                 s.path_draft,
                 s.search_query,
+                drop_target_dir,
                 .NavBack,
                 .NavForward,
                 .NavUp,
@@ -1015,6 +1322,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     s.drives.view_of(),
                     s.watch_active,
                     s.watch_refresh_count,
+                    drop_target_dir,
                     |path| ShellMsg.NavigateTo { path: path.clone() },
                 )
 
@@ -1037,6 +1345,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 rename_index: primary_rename_ix,
                                 rename_draft: primary_rename_draft,
                                 list_view_h,
+                                pointer_down,
+                                drop_target_dir: drop_target_dir.clone(),
                             },
                             s.tabs[ix].pane.selection,
                             s.clipboard,
@@ -1045,7 +1355,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             p,
                             .FocusPane { pane: .Primary },
                             |col| ShellMsg.SortBy { pane: .Primary, col },
-                            |row_ix, mods| ShellMsg.SelectRow { pane: .Primary, index: row_ix, mods },
+                            |row_ix, mods, x, y| ShellMsg.RowPointerDown { pane: .Primary, index: row_ix, mods, x, y },
+                            |kind, x, y, copy_mode| ShellMsg.DragStep { kind, x, y, copy_mode },
                             |row_ix| ShellMsg.OpenRow { pane: .Primary, index: row_ix },
                             |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Primary, index: row_ix, x, y },
                             |x, y| ShellMsg.OpenBgMenu { pane: .Primary, x, y },
@@ -1074,6 +1385,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 rename_index: secondary_rename_ix,
                                 rename_draft: secondary_rename_draft,
                                 list_view_h,
+                                pointer_down,
+                                drop_target_dir: drop_target_dir.clone(),
                             },
                             s.secondary_pane.selection,
                             s.clipboard,
@@ -1082,7 +1395,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                             p,
                             .FocusPane { pane: .Secondary },
                             |col| ShellMsg.SortBy { pane: .Secondary, col },
-                            |row_ix, mods| ShellMsg.SelectRow { pane: .Secondary, index: row_ix, mods },
+                            |row_ix, mods, x, y| ShellMsg.RowPointerDown { pane: .Secondary, index: row_ix, mods, x, y },
+                            |kind, x, y, copy_mode| ShellMsg.DragStep { kind, x, y, copy_mode },
                             |row_ix| ShellMsg.OpenRow { pane: .Secondary, index: row_ix },
                             |row_ix, x, y| ShellMsg.OpenRowMenu { pane: .Secondary, index: row_ix, x, y },
                             |x, y| ShellMsg.OpenBgMenu { pane: .Secondary, x, y },
@@ -1147,6 +1461,10 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 |index| ShellMsg.PaletteExecute { index },
                 |_k| .DismissPalette,
             )
+        }
+
+        if s.drag is .Some(d) && d.active {
+            draw_drag_badge(mut v, p, d, vp)
         }
     }
 }
@@ -1370,6 +1688,109 @@ pub fn on(
                 cmds.focus(active_pane_id(s))
             }
         }
+        .RowPointerDown { pane, index, mods, x, y } => {
+            let was_search_focused = s.search_focused
+            s.active_pane = pane
+            s.rename = .None
+            s.context_menu = .None
+            s.search_focused = false
+            let entries = active_effective_entries(s)
+            if index < entries.len() {
+                match pane {
+                    .Primary => {
+                        if s.tabs.len() > 0u64 {
+                            let ix = active_tab_index(s)
+                            if mods.cmd {
+                                s.tabs[ix].pane.selection.toggle(index)
+                            } else if mods.shift {
+                                s.tabs[ix].pane.selection.range_to(index)
+                            } else if !s.tabs[ix].pane.selection.is_selected(index) {
+                                s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(index)
+                            }
+                        }
+                    }
+                    .Secondary => {
+                        if mods.cmd {
+                            s.secondary_pane.selection.toggle(index)
+                        } else if mods.shift {
+                            s.secondary_pane.selection.range_to(index)
+                        } else if !s.secondary_pane.selection.is_selected(index) {
+                            s.secondary_pane.selection = explorer.core.selection.SelectionState.single(index)
+                        }
+                    }
+                }
+                let paths = selected_paths_in_pane(s, pane)
+                if !paths.is_empty() {
+                    s.drag = .Some(DragState {
+                        origin_pane: pane,
+                        origin_index: index,
+                        origin_mods: mods,
+                        start_x: x,
+                        start_y: y,
+                        cur_x: x,
+                        cur_y: y,
+                        paths,
+                        active: false,
+                        copy_mode: mods.cmd,
+                        drop_target: .None,
+                    })
+                }
+            }
+            if was_search_focused {
+                cmds.focus(active_pane_id(s))
+            }
+        }
+        .DragStep { kind, x, y, copy_mode } => {
+            if kind == 2u8 {
+                s.drag = .None
+            } else if std.mem.replace(mut s.drag, .None) is .Some(d) {
+                let dx = x - d.start_x
+                let dy = y - d.start_y
+                let dist_sq = dx * dx + dy * dy
+                let thresh = explorer.ui.tokens.DRAG_THRESHOLD_PT
+                let now_active = d.active || dist_sq >= thresh * thresh
+                if kind == 0u8 {
+                    let target: Option<DropTarget> = if now_active {
+                        hit_test_drop_target(s, x, y, d.origin_pane)
+                    } else {
+                        .None
+                    }
+                    s.drag = .Some(DragState {
+                        cur_x: x,
+                        cur_y: y,
+                        active: now_active,
+                        copy_mode,
+                        drop_target: target,
+                        ..d
+                    })
+                } else {
+                    // Release (kind == 1u8).
+                    if now_active {
+                        let target = hit_test_drop_target(s, x, y, d.origin_pane)
+                        if target is .Some(t) {
+                            execute_drop(mut s, d.paths.view_of(), t.dir, copy_mode)
+                        }
+                    } else if !d.origin_mods.cmd && !d.origin_mods.shift {
+                        // Simple click on an already-selected multi-select item collapses selection.
+                        match d.origin_pane {
+                            .Primary => {
+                                if s.tabs.len() > 0u64 {
+                                    let ix = active_tab_index(s)
+                                    s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(d.origin_index)
+                                }
+                            }
+                            .Secondary => {
+                                s.secondary_pane.selection = explorer.core.selection.SelectionState.single(d.origin_index)
+                            }
+                        }
+                    }
+                    s.drag = .None
+                }
+            }
+        }
+        .CancelDrag => {
+            s.drag = .None
+        }
         .SelectAll => {
             let count = active_effective_entries(s).len()
             if s.split_view && s.active_pane == .Secondary {
@@ -1558,16 +1979,22 @@ pub fn on(
             s.context_menu = .None
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
-                s.clipboard = explorer.core.selection.FileClipboard.set(.Copy, move paths)
-                set_feedback(mut s, explorer.core.strings.COPIED, false)
+                s.clipboard = explorer.core.selection.FileClipboard.set(.Copy, paths.clone())
+                match try explorer.services.ShellService.set_clipboard_files(.Copy, paths.view_of()) {
+                    .Ok(()) => set_feedback(mut s, explorer.core.strings.COPIED, false)
+                    .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+                }
             }
         }
         .CutSelected => {
             s.context_menu = .None
             let paths = selected_paths_in_active(s)
             if !paths.is_empty() {
-                s.clipboard = explorer.core.selection.FileClipboard.set(.Cut, move paths)
-                set_feedback(mut s, explorer.core.strings.CUT_STATUS, false)
+                s.clipboard = explorer.core.selection.FileClipboard.set(.Cut, paths.clone())
+                match try explorer.services.ShellService.set_clipboard_files(.Cut, paths.view_of()) {
+                    .Ok(()) => set_feedback(mut s, explorer.core.strings.CUT_STATUS, false)
+                    .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+                }
             }
         }
         .Paste => {
@@ -1661,18 +2088,20 @@ pub fn on(
                     }
                 }
             }
+            let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Row { pane, index },
-                paste_enabled: !s.clipboard.is_empty(),
+                paste_enabled: can_paste,
                 anchor_x: x,
                 anchor_y: y,
             })
         }
         .OpenBgMenu { pane, x, y } => {
             s.active_pane = pane
+            let can_paste = !explorer.services.ShellService.get_clipboard_files().is_empty() || !s.clipboard.is_empty()
             s.context_menu = .Some(explorer.ui.context_menu.ContextMenuState {
                 target: .Background { pane },
-                paste_enabled: !s.clipboard.is_empty(),
+                paste_enabled: can_paste,
                 anchor_x: x,
                 anchor_y: y,
             })

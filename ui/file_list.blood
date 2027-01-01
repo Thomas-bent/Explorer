@@ -136,6 +136,8 @@ pub struct PaneViewData {
     pub rename_index: Option<u64>
     pub rename_draft: str
     pub list_view_h: f32
+    pub pointer_down: bool
+    pub drop_target_dir: Option<str>
 }
 
 /// Renders one Details pane (optional split header, sortable column header, and virtualized rows).
@@ -150,7 +152,8 @@ pub fn draw_pane<Msg>(
     p: explorer.ui.tokens.Palette,
     move on_focus: Msg,
     on_sort: |explorer.core.model.SortColumn| -> Msg,
-    on_select: |u64, ui.Mods| -> Msg,
+    on_row_down: |u64, ui.Mods, f32, f32| -> Msg,
+    on_drag_step: |u8, f32, f32, bool| -> Msg,
     on_open: |u64| -> Msg,
     on_row_menu: |u64, f32, f32| -> Msg,
     on_bg_menu: |f32, f32| -> Msg,
@@ -159,6 +162,7 @@ pub fn draw_pane<Msg>(
     on_rename_done: |bool| -> Msg,
 ) {
     let bg_st = v.style(explorer.ui.tokens.style_bg(p))
+    let pane_drop_st = v.style(explorer.ui.tokens.style_drop_target_row(p))
     let surface_st = v.style(explorer.ui.tokens.style_surface(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
     let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
@@ -181,9 +185,13 @@ pub fn draw_pane<Msg>(
     let size_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right_regular()))
 
     let wheel_mask = ui.InputMask.of(.Wheel)
-    let click_mask = ui.InputMask.of(.Down)
+    let row_mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)
+    let pane_is_drop = match data.drop_target_dir {
+        .Some(td) => explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(td), explorer.core.nav.normalize_path(data.pane_path)) == .Equal
+        .None => false
+    }
 
-    v.col(key, ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: if pane_is_drop { pane_drop_st } else { bg_st } }) { mut v =>
         v.on_click(move on_focus)
         v.on_right_click(on_bg_menu(260.0, 140.0))
 
@@ -275,7 +283,13 @@ pub fn draw_pane<Msg>(
                     let is_cut = clipboard.contains_cut_path(entry.full_path)
                     let is_renaming = data.rename_index == .Some(i)
                     let is_folder = entry.kind == .Folder
-                    let r_st = if is_cut {
+                    let row_is_drop = is_folder && match data.drop_target_dir {
+                        .Some(td) => explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(td), explorer.core.nav.normalize_path(entry.full_path)) == .Equal
+                        .None => false
+                    }
+                    let r_st = if row_is_drop {
+                        pane_drop_st
+                    } else if is_cut {
                         if is_sel { row_cut_sel_st } else { row_cut_st }
                     } else if is_sel {
                         row_sel_st
@@ -332,17 +346,38 @@ pub fn draw_pane<Msg>(
                         }
                     }
                     if !is_renaming {
-                        v.on_input_masked(click_mask) { move ev =>
+                        v.on_input_masked(row_mask) { move ev =>
                             match ev.kind {
                                 .Down { button: .Left, clicks } => {
                                     if clicks >= 2u32 {
                                         ui.Reply.Send(on_open(i))
                                     } else {
-                                        ui.Reply.Send(on_select(i, ev.mods))
+                                        ui.Reply.Send(on_row_down(i, ev.mods, ev.rect.x + ev.x, ev.rect.y + ev.y))
                                     }
                                 }
                                 .Down { button: .Right, .. } => {
                                     ui.Reply.Send(on_row_menu(i, ev.rect.x + ev.x, ev.rect.y + ev.y))
+                                }
+                                .Move => {
+                                    if data.pointer_down {
+                                        ui.Reply.Send(on_drag_step(0u8, ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.cmd))
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                }
+                                .Up { button: .Left } => {
+                                    if data.pointer_down {
+                                        ui.Reply.Send(on_drag_step(1u8, ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.cmd))
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
+                                }
+                                .Cancel => {
+                                    if data.pointer_down {
+                                        ui.Reply.Send(on_drag_step(2u8, 0.0, 0.0, false))
+                                    } else {
+                                        ui.Reply.Pass
+                                    }
                                 }
                                 _ => ui.Reply.Pass,
                             }

@@ -86,6 +86,13 @@ pub const COL_SIZE_W: f32 = 96.0
 pub const CONTEXT_MENU_W: f32 = 228.0
 pub const CONTEXT_MENU_ROW_H: f32 = 32.0
 pub const CONFIRM_DIALOG_W: f32 = 360.0
+pub const DRAG_THRESHOLD_PT: f32 = 6.0
+pub const DRIVE_ROW_H: f32 = 52.0
+pub const TOOLBAR_CRUMB_X0: f32 = 140.0
+pub const TOOLBAR_CRUMB_START_X: f32 = 168.0
+pub const TOOLBAR_CRUMB_SEP_W: f32 = 16.0
+pub const DRAG_BADGE_W: f32 = 260.0
+pub const DRAG_BADGE_H: f32 = 28.0
 
 /// Typography sizes (pt).
 pub const FONT_TITLE_PT: f32 = 12.0
@@ -487,6 +494,55 @@ pub fn style_keycap(p: Palette) -> ui.Style {
 
 pub fn style_idle_dot(p: Palette) -> ui.Style {
     ui.Style { bg: .Some(p.text3), radius: STATUS_DOT_SIZE * 0.5 }
+}
+
+pub fn style_drop_target(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+        border_w: HAIRLINE_W,
+        border: .Some(p.accent),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_drop_target_row(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+        border_w: HAIRLINE_W,
+        border: .Some(p.accent),
+    }
+}
+
+pub fn style_drag_badge(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        border_w: HAIRLINE_W,
+        border: .Some(p.accent),
+        radius: RADIUS_CONTROL,
+    }
+}
+
+pub fn style_drag_overlay() -> ui.Style {
+    ui.Style {
+        overlay: true,
+        blocks_input: false,
+    }
+}
+
+/// Deterministic breadcrumb pill width shared between rendering and drag-drop hit-testing.
+pub fn crumb_width_pt(label: str) -> f32 {
+    let w = label.len().to_f32() * 7.5 + 16.0
+    if w < 36.0 {
+        36.0
+    } else if w > 180.0 {
+        180.0
+    } else {
+        w
+    }
 }
 
 /// Computes per-tab width clamped so all tabs and the `+` button stay left of the caption buttons.

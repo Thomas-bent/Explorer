@@ -97,3 +97,9 @@ pub const PALETTE_TOGGLE_TREE: str = "Toggle subfolder search"
 pub const PALETTE_JUMP_TO: str = "Jump to"
 pub const WATCH_ACTIVE: str = "Live"
 pub const WATCH_PAUSED: str = "Idle"
+
+// Drag-and-drop feedback labels
+pub const DROP_MOVE_TO: str = "Move to"
+pub const DROP_COPY_TO: str = "Copy to"
+pub const MOVED_STATUS: str = "Moved"
+pub const DROP_INVALID_TARGET: str = "Cannot drop folder into itself"

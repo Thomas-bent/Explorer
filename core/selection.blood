@@ -326,3 +326,53 @@ pub fn next_new_name(base: str, ext: str, existing_names: [str]) -> str {
     }
     first
 }
+
+/// Validates whether `src_paths` may be dropped onto `target_dir`.
+/// Rejects empty inputs, dropping a folder onto itself or any descendant
+/// (case-insensitive normalized Windows paths), and no-op same-folder moves.
+pub fn can_drop_paths_onto_dir(src_paths: [str], target_dir: str, is_copy: bool) -> bool {
+    if src_paths.is_empty() {
+        return false
+    }
+    let dst = explorer.core.nav.normalize_path(target_dir)
+    if dst.is_empty() {
+        return false
+    }
+    let all_same_parent = true
+    for raw_src in src_paths {
+        let src = explorer.core.nav.normalize_path(raw_src)
+        if src.is_empty() {
+            return false
+        }
+        if explorer.core.listing.cmp_ascii_ci(src, dst) == .Equal {
+            return false
+        }
+        let src_prefix_len = src.len()
+        while src_prefix_len > 0 && src.byte(src_prefix_len - 1) == '\\' {
+            src_prefix_len -= 1
+        }
+        if src_prefix_len == 0 {
+            return false
+        }
+        if dst.len() > src_prefix_len
+            && explorer.core.listing.cmp_ascii_ci(dst[0..src_prefix_len], src[0..src_prefix_len]) == .Equal
+            && dst.byte(src_prefix_len) == '\\'
+        {
+            return false
+        }
+        match explorer.core.nav.parent_path(src) {
+            .Some(parent) => {
+                if explorer.core.listing.cmp_ascii_ci(parent, dst) != .Equal {
+                    all_same_parent = false
+                }
+            },
+            .None => {
+                all_same_parent = false
+            },
+        }
+    }
+    if !is_copy && all_same_parent {
+        return false
+    }
+    true
+}
