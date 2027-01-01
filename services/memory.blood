@@ -771,3 +771,64 @@ pub layer WatchService.MemoryShared(
         std.sync.Shared.with_mutex(watch) { mut w => mem_unwatch_slot(mut w, slot) }
     }
 }
+
+/// Recorded titlebar hit-rect update for headless UI tests.
+@derive(Eq, Show)
+pub struct TitlebarCall {
+    pub host: u64
+    pub height_pt: f32
+    pub rects_xywh: Vec<f32>
+}
+
+/// Deterministic in-memory chrome service log.
+pub struct MemoryChromeLog {
+    pub calls: Vec<TitlebarCall>
+}
+
+priv fn empty_chrome_log() -> MemoryChromeLog {
+    MemoryChromeLog { calls: [] }
+}
+
+priv fn release_mem_chrome(move h: std.sync.Shared<std.sync.Mutex<MemoryChromeLog>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn record_chrome_call(
+    mut log: MemoryChromeLog,
+    host: u64,
+    height_pt: f32,
+    rects_xywh: [f32],
+) -> bool {
+    let copied: Vec<f32> = Vec.with_capacity(rects_xywh.len())
+    for v in rects_xywh {
+        copied.push(v)
+    }
+    log.calls.push(TitlebarCall {
+        host,
+        height_pt,
+        rects_xywh: move copied,
+    })
+    true
+}
+
+/// Default deterministic in-memory `WindowChromeService`.
+pub layer WindowChromeService.Memory: WindowChromeService {
+    let log: std.sync.Mutex<MemoryChromeLog> = std.sync.Mutex.new(empty_chrome_log())
+
+    fn set_titlebar_hit_rects(host: u64, height_pt: f32, rects_xywh: [f32]) -> bool {
+        log.with { mut l => record_chrome_call(mut l, host, height_pt, rects_xywh) }
+    }
+}
+
+/// Shared stateful in-memory `WindowChromeService` allowing tests to assert cutout updates.
+pub layer WindowChromeService.MemoryShared(
+    move chrome: std.sync.Shared<std.sync.Mutex<MemoryChromeLog>>,
+): WindowChromeService {
+    defer release_mem_chrome(move chrome)
+
+    fn set_titlebar_hit_rects(host: u64, height_pt: f32, rects_xywh: [f32]) -> bool {
+        std.sync.Shared.with_mutex(chrome) { mut l =>
+            record_chrome_call(mut l, host, height_pt, rects_xywh)
+        }
+    }
+}

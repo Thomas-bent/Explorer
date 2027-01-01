@@ -32,6 +32,7 @@ priv fn draw_tab<Msg>(
     mut v: ui.View<Msg>,
     index: u64,
     title: str,
+    tab_w: f32,
     active: bool,
     can_close: bool,
     p: explorer.ui.tokens.Palette,
@@ -47,11 +48,13 @@ priv fn draw_tab<Msg>(
     let st = if active { tab_active_st } else { tab_st }
     let label_st = if active { text_st } else { text2_st }
     let icon_color = if active { p.accent_ink } else { p.text3 }
+    let show_close = can_close && tab_w >= 116.0
+    let show_label = tab_w >= 84.0
     v.col_at(
         "tab",
         index,
         ui.Box {
-            w: ui.Sizing.fixed(explorer.ui.tokens.TAB_MIN_W + 28.0),
+            w: ui.Sizing.fixed(tab_w),
             h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H),
             style: st,
         },
@@ -67,8 +70,10 @@ priv fn draw_tab<Msg>(
             },
         ) { mut v =>
             explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
-            v.text_box("title", title, .Fill, .Hug, label_st)
-            if can_close {
+            if show_label {
+                v.text_box("title", title, .Fill, .Hug, label_st)
+            }
+            if show_close {
                 let csz = explorer.ui.tokens.TAB_CLOSE_SIZE
                 v.row(
                     "close",
@@ -98,6 +103,7 @@ pub fn draw_titlebar<Msg>(
     p: explorer.ui.tokens.Palette,
     tabs: [explorer.ui.shell.TabItem],
     active_tab_ix: u64,
+    win_w: f32,
     caption_inset_right: f32,
     on_select: |u64| -> Msg,
     on_close: |u64| -> Msg,
@@ -114,6 +120,7 @@ pub fn draw_titlebar<Msg>(
     let tab_text2_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
     let accent_bar_st = v.style(explorer.ui.tokens.style_accent_bar(p))
     let can_close = tabs.len() > 1u64
+    let tab_w = explorer.ui.tokens.tab_width_for_viewport(tabs.len(), win_w, caption_inset_right)
 
     v.col("titlebar", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.TITLEBAR_H), style: chrome_st }) { mut v =>
         v.row(
@@ -125,7 +132,15 @@ pub fn draw_titlebar<Msg>(
                 pad: ui.Insets { left: explorer.ui.tokens.SPACE_3, right: 0.0, top: 0.0, bottom: 0.0 },
             },
         ) { mut v =>
-            v.row("brand", ui.Box { w: .Hug, h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+            v.row(
+                "brand",
+                ui.Box {
+                    w: ui.Sizing.fixed(explorer.ui.tokens.TITLEBAR_BRAND_W),
+                    h: ui.Sizing.fixed(explorer.ui.tokens.TAB_H),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                },
+            ) { mut v =>
                 explorer.ui.icons.icon(mut v, "mark", .AppMark, p.accent_ink)
                 v.text("app_title", explorer.core.strings.APP_TITLE, brand_st)
             }
@@ -138,6 +153,7 @@ pub fn draw_titlebar<Msg>(
                         mut v,
                         i,
                         tabs[i].title,
+                        tab_w,
                         i == active_tab_ix,
                         can_close,
                         p,

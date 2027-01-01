@@ -66,7 +66,11 @@ pub const CONTROL_H: f32 = 28.0
 pub const TAB_H: f32 = 28.0
 pub const TAB_MIN_W: f32 = 128.0
 pub const TAB_MAX_W: f32 = 200.0
+pub const TAB_DEFAULT_W: f32 = 156.0
+pub const TAB_COMPACT_MIN_W: f32 = 48.0
 pub const TAB_CLOSE_SIZE: f32 = 20.0
+pub const TITLEBAR_BRAND_W: f32 = 132.0
+pub const TITLEBAR_TAB_START_X: f32 = 161.0
 pub const ICON_BOX: f32 = 16.0
 pub const ICON_SIZE: f32 = 14.0
 pub const ICON_STROKE_W: f32 = 1.5
@@ -483,4 +487,26 @@ pub fn style_keycap(p: Palette) -> ui.Style {
 
 pub fn style_idle_dot(p: Palette) -> ui.Style {
     ui.Style { bg: .Some(p.text3), radius: STATUS_DOT_SIZE * 0.5 }
+}
+
+/// Computes per-tab width clamped so all tabs and the `+` button stay left of the caption buttons.
+pub fn tab_width_for_viewport(tab_count: u64, win_w: f32, caption_inset_right: f32) -> f32 {
+    if tab_count == 0u64 {
+        return TAB_DEFAULT_W
+    }
+    let max_x = win_w - caption_inset_right
+    let avail = max_x - TITLEBAR_TAB_START_X - (CONTROL_H + SPACE_2)
+    if avail <= 0.0 {
+        return TAB_COMPACT_MIN_W
+    }
+    let n = tab_count.to_f32()
+    let gaps = if tab_count > 1u64 { (n - 1.0) * SPACE_1 } else { 0.0 }
+    let ideal = (avail - gaps) / n
+    if ideal > TAB_DEFAULT_W {
+        TAB_DEFAULT_W
+    } else if ideal < TAB_COMPACT_MIN_W {
+        TAB_COMPACT_MIN_W
+    } else {
+        ideal
+    }
 }
