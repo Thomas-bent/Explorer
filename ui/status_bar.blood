@@ -9,11 +9,13 @@ pub fn draw_status_bar<Msg>(
     selected_label: str,
     feedback_text: str,
     feedback_is_error: bool,
+    git_status_text: str,
     free_space_text: str,
 ) {
     let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
     let meta_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_tabular()))
+    let git_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_mono_preview()))
     let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
     let theme_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
     let fb_st = if feedback_is_error {
@@ -41,6 +43,10 @@ pub fn draw_status_bar<Msg>(
                 v.text("feedback", feedback_text, fb_st)
             }
             v.rect("status_spacer", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+            if !git_status_text.is_empty() {
+                v.text("git_status", git_status_text, git_st)
+                v.rect("sep_git", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
+            }
             v.text("free_space", free_space_text, meta_st)
             v.rect("sep_mode", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
             v.text("chrome_mode", explorer.core.strings.UNIFIED_TITLEBAR, muted_st)

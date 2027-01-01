@@ -1,0 +1,104 @@
+namespace explorer.services
+
+/// Service boundary for Git working-tree badges and bounded recursive folder sizes.
+pub service DevService {
+    fn git_status_for_dir(dir_path: str) -> explorer.core.dev_info.GitDirStatus
+    fn folder_size(dir_path: str, max_entries: u64) -> explorer.core.dev_info.FolderSizeResult
+}
+
+priv fn find_git_root_live(start_dir: str) -> Option<(str, str)> needs { explorer.win32.WinFsSys } {
+    let cur = explorer.core.nav.normalize_path(start_dir)
+    let steps: u64 = 0
+    while steps < 64 && !cur.is_empty() {
+        steps += 1
+        let head_path = explorer.core.nav.join_path(
+            explorer.core.nav.join_path(cur, ".git"),
+            "HEAD",
+        )
+        if explorer.win32.read_file_head(head_path, 256u64) is .Some(head_bytes) {
+            if (try std.text.from_utf8_slice(head_bytes.view_of())) is .Ok(head_text) {
+                return .Some((cur, explorer.core.dev_info.parse_git_head_branch(head_text)))
+            }
+            return .Some((cur, "HEAD"))
+        }
+        let .Some(parent) = explorer.core.nav.parent_path(cur) else {
+            break
+        }
+        cur = parent
+    }
+    .None
+}
+
+priv fn live_git_status(dir_path: str) -> explorer.core.dev_info.GitDirStatus needs { explorer.win32.WinFsSys } {
+    if explorer.core.archive.is_archive_path(dir_path) {
+        return explorer.core.dev_info.GitDirStatus.none()
+    }
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    let .Some((repo_root, branch)) = find_git_root_live(norm) else {
+        return explorer.core.dev_info.GitDirStatus.none()
+    }
+    let porcelain = explorer.win32.run_git_status(repo_root) ?? ""
+    let (badges, dirty_count) = explorer.core.dev_info.parse_git_porcelain_for_dir(
+        porcelain,
+        repo_root,
+        norm,
+    )
+    explorer.core.dev_info.GitDirStatus {
+        in_repo: true,
+        repo_root,
+        branch,
+        badges,
+        dirty_count,
+    }
+}
+
+priv fn live_folder_size(
+    dir_path: str,
+    max_entries: u64,
+) -> explorer.core.dev_info.FolderSizeResult needs { explorer.win32.WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return explorer.core.dev_info.FolderSizeResult { bytes: 0, files: 0, truncated: false }
+    }
+    let limit = if max_entries == 0 { 25000u64 } else { max_entries }
+    let queue: Vec<str> = [norm]
+    let q_idx: u64 = 0
+    let seen: u64 = 0
+    let bytes: u64 = 0
+    let files: u64 = 0
+    let truncated = false
+
+    while q_idx < queue.len() {
+        let cur = queue[q_idx].clone()
+        q_idx += 1
+        let listed = try explorer.win32.list_dir(cur)
+        let .Ok(entries) = listed else {
+            continue
+        }
+        for e in entries {
+            seen += 1
+            if seen > limit {
+                truncated = true
+                return explorer.core.dev_info.FolderSizeResult { bytes, files, truncated }
+            }
+            if e.kind == .Folder {
+                queue.push(e.full_path.clone())
+            } else {
+                files += 1
+                bytes += e.size_bytes
+            }
+        }
+    }
+    explorer.core.dev_info.FolderSizeResult { bytes, files, truncated }
+}
+
+/// Live Windows dev-info layer (`git status` via `CREATE_NO_WINDOW` + recursive folder sizes).
+pub layer DevService.Live: DevService needs { explorer.win32.WinFsSys } {
+    fn git_status_for_dir(dir_path: str) -> explorer.core.dev_info.GitDirStatus {
+        live_git_status(dir_path)
+    }
+
+    fn folder_size(dir_path: str, max_entries: u64) -> explorer.core.dev_info.FolderSizeResult {
+        live_folder_size(dir_path, max_entries)
+    }
+}

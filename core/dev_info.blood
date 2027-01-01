@@ -1,0 +1,252 @@
+namespace explorer.core.dev_info
+
+/// Git working-tree status badge for a file or aggregated subfolder.
+@derive(Copy, Eq, Show)
+pub enum GitBadge {
+    Clean
+    Untracked
+    Added
+    Renamed
+    Modified
+    Deleted
+    Conflicted
+}
+
+/// Short 1-character badge code for compact mono display.
+pub fn GitBadge.code(b: GitBadge) -> str {
+    match b {
+        .Clean => "",
+        .Untracked => "?",
+        .Added => "A",
+        .Renamed => "R",
+        .Modified => "M",
+        .Deleted => "D",
+        .Conflicted => "!",
+    }
+}
+
+/// Aggregation priority: `Clean < Untracked < Added < Renamed < Modified < Deleted < Conflicted`.
+pub fn GitBadge.priority(b: GitBadge) -> u8 {
+    match b {
+        .Clean => 0u8,
+        .Untracked => 1u8,
+        .Added => 2u8,
+        .Renamed => 3u8,
+        .Modified => 4u8,
+        .Deleted => 5u8,
+        .Conflicted => 6u8,
+    }
+}
+
+priv fn to_ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+/// Git repository status scoped to a single displayed directory.
+@derive(Eq, Show)
+pub struct GitDirStatus {
+    pub in_repo: bool
+    pub repo_root: str
+    pub branch: str
+    pub badges: Map<str, GitBadge>
+    pub dirty_count: u64
+}
+
+pub fn GitDirStatus.none() -> GitDirStatus {
+    GitDirStatus {
+        in_repo: false,
+        repo_root: "",
+        branch: "",
+        badges: Map.new(),
+        dirty_count: 0,
+    }
+}
+
+/// Case-insensitive badge lookup for an immediate child name in the directory.
+pub fn GitDirStatus.badge_for(s: GitDirStatus, name: str) -> GitBadge {
+    if !s.in_repo || name.is_empty() {
+        return .Clean
+    }
+    let key = to_ascii_lower_str(name)
+    s.badges.get_cloned(key) ?? .Clean
+}
+
+/// Parses `.git/HEAD` content into a short branch name or 7-char detached SHA.
+pub fn parse_git_head_branch(head_text: str) -> str {
+    let trimmed = head_text.trim()
+    if trimmed.is_empty() {
+        return "HEAD"
+    }
+    let ref_prefix = "ref: refs/heads/"
+    if trimmed.starts_with(ref_prefix) {
+        let name = trimmed[ref_prefix.len()..trimmed.len()].trim()
+        if name.is_empty() {
+            "HEAD"
+        } else {
+            name.clone()
+        }
+    } else if trimmed.starts_with("ref: ") {
+        let rest = trimmed[5..trimmed.len()].trim()
+        if rest.is_empty() { "HEAD" } else { rest.clone() }
+    } else if trimmed.len() >= 7 {
+        trimmed[0..7].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+priv fn classify_porcelain_xy(x: u8, y: u8) -> GitBadge {
+    if x == '?' && y == '?' {
+        return .Untracked
+    }
+    if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+        return .Conflicted
+    }
+    if x == 'R' || y == 'R' {
+        return .Renamed
+    }
+    if x == 'D' || y == 'D' {
+        return .Deleted
+    }
+    if x == 'M' || y == 'M' {
+        return .Modified
+    }
+    if x == 'A' || y == 'A' {
+        return .Added
+    }
+    if x == '!' && y == '!' {
+        return .Clean
+    }
+    .Modified
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        t[1..(t.len() - 1)].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_porcelain_path(raw: str) -> str {
+    let arrow = try raw.find(" -> ")
+    match arrow {
+        .Ok(idx) => strip_quotes(raw[(idx + 4)..raw.len()]),
+        .Err(_) => strip_quotes(raw),
+    }
+}
+
+priv fn rel_dir_forward(repo_root: str, active_dir: str) -> Option<str> {
+    let root = explorer.core.nav.normalize_path(repo_root)
+    let dir = explorer.core.nav.normalize_path(active_dir)
+    if root.is_empty() || dir.is_empty() {
+        return .None
+    }
+    if explorer.core.listing.cmp_ascii_ci(root, dir) == .Equal {
+        return .Some("")
+    }
+    let root_trim = root.len()
+    while root_trim > 0 && root.byte(root_trim - 1) == '\\' {
+        root_trim -= 1
+    }
+    if dir.len() <= root_trim
+        || explorer.core.listing.cmp_ascii_ci(dir[0..root_trim], root[0..root_trim]) != .Equal
+        || dir.byte(root_trim) != '\\'
+    {
+        return .None
+    }
+    let tail = dir[(root_trim + 1)..dir.len()]
+    .Some(explorer.core.archive.normalize_inner_path(tail))
+}
+
+priv fn update_badge_max(mut map: Map<str, GitBadge>, key: str, badge: GitBadge) {
+    if badge == .Clean || key.is_empty() {
+        return
+    }
+    match map.get_cloned(key) {
+        .Some(prev) => {
+            if badge.priority() > prev.priority() {
+                map.insert(key.clone(), badge)
+            }
+        },
+        .None => map.insert(key.clone(), badge),
+    }
+}
+
+/// Parses `git status --porcelain=v1 -uall` output into immediate-child badges
+/// for `active_dir` (aggregating nested subfolder changes by highest priority)
+/// and returns `(badges_map, dirty_count)`.
+pub fn parse_git_porcelain_for_dir(
+    porcelain_v1: str,
+    repo_root: str,
+    active_dir: str,
+) -> (Map<str, GitBadge>, u64) {
+    let badges: Map<str, GitBadge> = Map.new()
+    let .Some(active_rel) = rel_dir_forward(repo_root, active_dir) else {
+        return (move badges, 0)
+    }
+    let prefix = if active_rel.is_empty() { "" } else { "$active_rel/" }
+    let dirty: u64 = 0
+
+    for line in porcelain_v1.lines() {
+        if line.len() < 4 || line.byte(2) != ' ' {
+            continue
+        }
+        let badge = classify_porcelain_xy(line.byte(0), line.byte(1))
+        if badge == .Clean {
+            continue
+        }
+        dirty += 1
+        let raw_path = parse_porcelain_path(line[3..line.len()])
+        let entry_rel = explorer.core.archive.normalize_inner_path(raw_path)
+        if entry_rel.is_empty() {
+            continue
+        }
+        let rest: str = if prefix.is_empty() {
+            entry_rel
+        } else if entry_rel.len() > prefix.len()
+            && explorer.core.listing.cmp_ascii_ci(entry_rel[0..prefix.len()], prefix) == .Equal
+        {
+            entry_rel[prefix.len()..entry_rel.len()].clone()
+        } else {
+            continue
+        }
+        if rest.is_empty() {
+            continue
+        }
+        let child_name = match (try rest.find("/")) {
+            .Ok(idx) => rest[0..idx].clone(),
+            .Err(_) => rest,
+        }
+        update_badge_max(mut badges, to_ascii_lower_str(child_name), badge)
+    }
+    (move badges, dirty)
+}
+
+/// Result of an on-demand bounded recursive folder size calculation.
+@derive(Copy, Eq, Show)
+pub struct FolderSizeResult {
+    pub bytes: u64
+    pub files: u64
+    pub truncated: bool
+}
+
+/// Formats a computed folder size for the Details table `Size` column.
+pub fn format_folder_size(r: FolderSizeResult) -> str {
+    let base = explorer.core.listing.format_size_bytes(r.bytes)
+    if r.truncated {
+        ">$base"
+    } else {
+        base
+    }
+}

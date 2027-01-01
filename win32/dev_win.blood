@@ -1,0 +1,17 @@
+namespace explorer.win32
+
+/// Runs hidden-console `git status --porcelain=v1 -uall --no-optional-locks`
+/// rooted at `repo_root` with a 1.5 s timeout and 256 KiB output cap.
+pub fn run_git_status(repo_root: str) -> Option<str> needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(repo_root)
+    if norm.is_empty() {
+        return .None
+    }
+    let repo_b = std.bytes.of_str(norm)
+    let buf: Vec<u8> = Vec.filled(262144u64, 0u8)
+    let out_len: u64 = 0
+    if WinFsSys.run_git_status_raw(repo_b.view_of(), mut buf.items.slice_mut(0, buf.len()), mut out_len) != 0 {
+        return .None
+    }
+    try std.text.from_utf8_slice(buf.view_of()[0..out_len])
+}

@@ -404,6 +404,10 @@ pub fn style_negative_text(p: Palette, font: ui.Font) -> ui.Style {
     ui.Style { color: .Some(p.negative), font }
 }
 
+pub fn style_positive_text(p: Palette, font: ui.Font) -> ui.Style {
+    ui.Style { color: .Some(p.positive), font }
+}
+
 pub fn style_cut_row(p: Palette) -> ui.Style {
     ui.Style {
         bg: .Some(p.bg),

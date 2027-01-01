@@ -3,6 +3,17 @@
 /// clickable sortable columns, double-click open, right-click context menu, and wheel scroll.
 namespace explorer.ui.file_list
 
+/// Lowercases ASCII bytes for case-insensitive Windows path map keys.
+pub fn lower_key(raw: str) -> str {
+    let norm = explorer.core.nav.normalize_path(raw)
+    let bytes = std.bytes.of_str(norm)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        out.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.bytes.to_str(out.view_of()) ?? norm
+}
+
 /// Constructs a fixed-height `ui.VList` sized for `count` rows at `FILE_ROW_H`.
 pub fn make_vlist(count: u64, view_h: f32) -> ui.VList {
     let row_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
@@ -208,6 +219,8 @@ pub fn draw_pane<Msg>(
     data: PaneViewData,
     selection: explorer.core.selection.SelectionState,
     clipboard: explorer.core.selection.FileClipboard,
+    git_status: explorer.core.dev_info.GitDirStatus,
+    folder_sizes: Map<str, explorer.core.dev_info.FolderSizeResult>,
     error: Option<explorer.core.model.FsError>,
     vlist: ui.VList,
     p: explorer.ui.tokens.Palette,
@@ -251,6 +264,10 @@ pub fn draw_pane<Msg>(
     let mod_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular()))
     let type_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_meta()))
     let size_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta_tabular_right_regular()))
+    let git_mod_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_mono_preview()))
+    let git_add_st = v.style(explorer.ui.tokens.style_positive_text(p, explorer.ui.tokens.font_mono_preview()))
+    let git_del_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_mono_preview()))
+    let git_untrk_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_mono_preview()))
 
     let wheel_mask = ui.InputMask.of(.Wheel)
     let row_mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)
@@ -385,7 +402,19 @@ pub fn draw_pane<Msg>(
                     let ico_color = if is_folder { p.accent_ink } else { p.text3 }
                     let mod_str = explorer.core.listing.format_timestamp(entry.modified_unix_s)
                     let type_str = explorer.core.listing.entry_type_label(entry)
-                    let size_str = explorer.core.listing.format_bytes(entry)
+                    let size_str = if is_folder {
+                        match folder_sizes.get_cloned(lower_key(entry.full_path)) {
+                            .Some(fr) => explorer.core.dev_info.format_folder_size(fr)
+                            .None => explorer.core.listing.format_bytes(entry)
+                        }
+                    } else {
+                        explorer.core.listing.format_bytes(entry)
+                    }
+                    let git_badge: explorer.core.dev_info.GitBadge = if git_status.in_repo {
+                        git_status.badge_for(entry.name)
+                    } else {
+                        .Clean
+                    }
 
                     v.row_at(
                         "row",
@@ -417,6 +446,15 @@ pub fn draw_pane<Msg>(
                                     v.text("rel_dir", data.rel_dirs[i], type_st)
                                 }
                                 v.rect("name_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                                if git_badge != .Clean {
+                                    let b_st = match git_badge {
+                                        .Modified | .Renamed => git_mod_st
+                                        .Added => git_add_st
+                                        .Deleted | .Conflicted => git_del_st
+                                        _ => git_untrk_st
+                                    }
+                                    v.text("git_badge", git_badge.code(), b_st)
+                                }
                             }
                         }
                         if !data.compact_cols {
