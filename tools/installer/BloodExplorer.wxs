@@ -41,6 +41,14 @@
                        Value="1"
                        KeyPath="yes" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveRegistryKey Id="RemoveDirShellMenu"
+                           Root="HKCU"
+                           Key="Software\Classes\Directory\shell\BloodExplorer"
+                           Action="removeOnUninstall" />
+        <RemoveRegistryKey Id="RemoveDirBgShellMenu"
+                           Root="HKCU"
+                           Key="Software\Classes\Directory\Background\shell\BloodExplorer"
+                           Action="removeOnUninstall" />
       </Component>
 
       <Component Id="LicenseFile" Guid="C1D4F920-2B7A-4E63-8A5D-9F0C3E1B6234">

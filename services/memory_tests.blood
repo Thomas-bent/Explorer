@@ -336,6 +336,18 @@ pub fn MemoryBackend.external_drag_calls(b: MemoryBackend) -> Vec<Vec<str>> {
     }
 }
 
+pub fn MemoryBackend.set_available_update(b: MemoryBackend, info: explorer.core.update.UpdateInfo) {
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.completed_update = .Some(info.clone())
+    }
+}
+
+pub fn MemoryBackend.update_checks_count(b: MemoryBackend) -> u64 {
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.update_checks.len()
+    }
+}
+
 pub fn MemoryBackend.close(move b: MemoryBackend) {
     let MemoryBackend { fs, log, watch, chrome, config, jobs } = move b
     release_mem_fs(move fs)

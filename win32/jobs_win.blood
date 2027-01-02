@@ -430,3 +430,28 @@ pub fn job_take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> nee
         ok,
     })
 }
+
+/// Starts a non-blocking WinHTTP GitHub Releases check (Slot E).
+pub fn job_start_update_check(current_version: str) needs { WinFsSys } {
+    let vb = std.bytes.of_str(current_version)
+    WinFsSys.start_update_check_raw(vb.view_of())
+}
+
+/// Polls Slot E for the completed update JSON payload (`None` when still pending or none).
+/// Returns `.Some("")` on silent offline/error completion so callers can stop polling cleanly.
+pub fn job_take_completed_update_json() -> Option<str> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = WinFsSys.take_completed_update_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc == 2 {
+        buf = Vec.filled(out_len + 64u64, 0u8)
+        rc = WinFsSys.take_completed_update_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    }
+    if rc != 0 {
+        return .None
+    }
+    if out_len == 0u64 {
+        return .Some("")
+    }
+    .Some(std.text.from_utf8_slice(buf.view_of()[0..out_len]) ?? "")
+}

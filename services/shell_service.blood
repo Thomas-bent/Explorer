@@ -22,6 +22,8 @@ pub service ShellService {
     fn has_external_drop() -> bool
     fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)>
     fn start_external_drag(paths: [str]) -> u32
+    fn is_shell_menu_registered() -> bool
+    fn set_shell_menu_registered(enable: bool) fails { explorer.core.model.FsError }
 }
 
 /// Live Windows shell layer backed by `explorer.win32`.
@@ -95,5 +97,13 @@ pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys, explo
 
     fn start_external_drag(paths: [str]) -> u32 {
         explorer.win32.start_external_drag(paths)
+    }
+
+    fn is_shell_menu_registered() -> bool {
+        explorer.win32.is_shell_menu_registered()
+    }
+
+    fn set_shell_menu_registered(enable: bool) fails { explorer.core.model.FsError } {
+        explorer.win32.set_shell_menu_registered(enable)?
     }
 }

@@ -756,5 +756,11 @@ test "memory shell service queues external OLE drops and logs drag-out effect" {
         assert ShellService.start_external_drag(["C:/Users/dev/notes.md"]) == 2u32
         assert backend.external_drag_calls().len() == 1u64
         ShellService.revoke_drop_target(99u64)
+
+        assert !ShellService.is_shell_menu_registered()
+        ShellService.set_shell_menu_registered(true)?
+        assert ShellService.is_shell_menu_registered()
+        ShellService.set_shell_menu_registered(false)?
+        assert !ShellService.is_shell_menu_registered()
     }
 }

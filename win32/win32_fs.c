@@ -10,6 +10,7 @@
 #include <wingdi.h>
 #include <wincodec.h>
 #include <ole2.h>
+#include <winhttp.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -4607,4 +4608,248 @@ uint32_t explorer_win_start_external_drag(const uint8_t *packed, size_t packed_l
         if ((effect & DROPEFFECT_COPY) != 0) return 1u;
     }
     return 0u;
+}
+
+// =============================================================================
+// Zero-UAC HKCU Windows Context Menu (advapi32)
+// =============================================================================
+
+static const wchar_t *EXPLORER_DIR_SHELL_KEY = L"Software\\Classes\\Directory\\shell\\BloodExplorer";
+static const wchar_t *EXPLORER_DIR_BG_SHELL_KEY = L"Software\\Classes\\Directory\\Background\\shell\\BloodExplorer";
+
+int32_t explorer_win_is_shell_menu_registered(void) {
+    HKEY hkey = NULL;
+    LONG rc = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Classes\\Directory\\shell\\BloodExplorer\\command",
+        0,
+        KEY_READ,
+        &hkey
+    );
+    if (rc == ERROR_SUCCESS && hkey) {
+        RegCloseKey(hkey);
+        return 1;
+    }
+    return 0;
+}
+
+static int32_t write_shell_menu_key_w(const wchar_t *base_key, const wchar_t *exe_path) {
+    HKEY hbase = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, base_key, 0, NULL, 0, KEY_WRITE, NULL, &hbase, NULL) != ERROR_SUCCESS) {
+        return 1;
+    }
+    const wchar_t *label = L"Open in Blood-Explorer";
+    LONG r1 = RegSetValueExW(hbase, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1u) * sizeof(wchar_t)));
+
+    size_t elen = wcslen(exe_path);
+    wchar_t *icon_val = (wchar_t *)malloc((elen + 4u) * sizeof(wchar_t));
+    LONG r2 = ERROR_NOT_ENOUGH_MEMORY;
+    if (icon_val) {
+        memcpy(icon_val, exe_path, elen * sizeof(wchar_t));
+        memcpy(icon_val + elen, L",0", 3u * sizeof(wchar_t));
+        r2 = RegSetValueExW(hbase, L"Icon", 0, REG_SZ, (const BYTE *)icon_val, (DWORD)((wcslen(icon_val) + 1u) * sizeof(wchar_t)));
+        free(icon_val);
+    }
+    RegCloseKey(hbase);
+    if (r1 != ERROR_SUCCESS || r2 != ERROR_SUCCESS) return 1;
+
+    size_t bkl = wcslen(base_key);
+    wchar_t *cmd_key = (wchar_t *)malloc((bkl + 10u) * sizeof(wchar_t));
+    if (!cmd_key) return 1;
+    memcpy(cmd_key, base_key, bkl * sizeof(wchar_t));
+    memcpy(cmd_key + bkl, L"\\command", 9u * sizeof(wchar_t));
+
+    HKEY hcmd = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, cmd_key, 0, NULL, 0, KEY_WRITE, NULL, &hcmd, NULL);
+    free(cmd_key);
+    if (rc != ERROR_SUCCESS) return 1;
+
+    wchar_t *cmd_val = (wchar_t *)malloc((elen + 10u) * sizeof(wchar_t));
+    LONG r3 = ERROR_NOT_ENOUGH_MEMORY;
+    if (cmd_val) {
+        cmd_val[0] = L'"';
+        memcpy(cmd_val + 1, exe_path, elen * sizeof(wchar_t));
+        memcpy(cmd_val + 1 + elen, L"\" \"%V\"", 7u * sizeof(wchar_t));
+        r3 = RegSetValueExW(hcmd, NULL, 0, REG_SZ, (const BYTE *)cmd_val, (DWORD)((wcslen(cmd_val) + 1u) * sizeof(wchar_t)));
+        free(cmd_val);
+    }
+    RegCloseKey(hcmd);
+    return (r3 == ERROR_SUCCESS) ? 0 : 1;
+}
+
+static int32_t delete_tree_ok_if_missing(const wchar_t *subkey) {
+    LONG rc = RegDeleteTreeW(HKEY_CURRENT_USER, subkey);
+    return (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) ? 0 : 1;
+}
+
+int32_t explorer_win_set_shell_menu(int32_t enable) {
+    if (!enable) {
+        int32_t a = delete_tree_ok_if_missing(EXPLORER_DIR_SHELL_KEY);
+        int32_t b = delete_tree_ok_if_missing(EXPLORER_DIR_BG_SHELL_KEY);
+        return (a == 0 && b == 0) ? 0 : 1;
+    }
+    wchar_t exe[MAX_PATH];
+    DWORD got = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (got == 0 || got >= MAX_PATH) return 1;
+    exe[got] = L'\0';
+    if (write_shell_menu_key_w(EXPLORER_DIR_SHELL_KEY, exe) != 0) return 1;
+    if (write_shell_menu_key_w(EXPLORER_DIR_BG_SHELL_KEY, exe) != 0) return 1;
+    return 0;
+}
+
+// =============================================================================
+// Slot E: Non-blocking WinHTTP GitHub Release Update Check (winhttp)
+// =============================================================================
+
+static SRWLOCK g_upd_lock = SRWLOCK_INIT;
+static int g_upd_running = 0;
+static int g_upd_done = 0;
+static uint8_t *g_upd_json = NULL;
+static size_t g_upd_json_len = 0;
+
+static DWORD WINAPI update_worker_proc(LPVOID param) {
+    wchar_t *ua = (wchar_t *)param;
+    HINTERNET hSession = NULL;
+    HINTERNET hConnect = NULL;
+    HINTERNET hRequest = NULL;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    const size_t max_bytes = 512u * 1024u;
+
+    hSession = WinHttpOpen(
+        ua ? ua : L"Blood-Explorer/0.9.0",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!hSession) goto done;
+    WinHttpSetTimeouts(hSession, 4000, 4000, 4000, 4000);
+
+    hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) goto done;
+
+    hRequest = WinHttpOpenRequest(
+        hConnect,
+        L"GET",
+        L"/repos/Thomas-bent/Explorer/releases/latest",
+        NULL,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE
+    );
+    if (!hRequest) goto done;
+
+    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto done;
+    if (!WinHttpReceiveResponse(hRequest, NULL)) goto done;
+
+    DWORD status = 0;
+    DWORD status_sz = sizeof(status);
+    if (!WinHttpQueryHeaders(
+            hRequest,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &status,
+            &status_sz,
+            WINHTTP_NO_HEADER_INDEX) || status != 200u) {
+        goto done;
+    }
+
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
+        if (len >= max_bytes) break;
+        size_t want = (size_t)avail;
+        if (want > max_bytes - len) want = max_bytes - len;
+        if (len + want > cap) {
+            size_t next_cap = (cap == 0) ? 16384u : cap * 2u;
+            if (next_cap < len + want) next_cap = len + want;
+            if (next_cap > max_bytes) next_cap = max_bytes;
+            uint8_t *nb = (uint8_t *)realloc(buf, next_cap);
+            if (!nb) break;
+            buf = nb;
+            cap = next_cap;
+        }
+        DWORD read_n = 0;
+        if (!WinHttpReadData(hRequest, buf + len, (DWORD)want, &read_n) || read_n == 0) break;
+        len += (size_t)read_n;
+    }
+
+done:
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    if (hSession) WinHttpCloseHandle(hSession);
+    free(ua);
+
+    AcquireSRWLockExclusive(&g_upd_lock);
+    free(g_upd_json);
+    g_upd_json = buf;
+    g_upd_json_len = len;
+    g_upd_running = 0;
+    g_upd_done = 1;
+    ReleaseSRWLockExclusive(&g_upd_lock);
+    return 0;
+}
+
+void explorer_win_start_update_check(const uint8_t *ver_utf8, size_t ver_len) {
+    AcquireSRWLockExclusive(&g_upd_lock);
+    if (g_upd_running) {
+        ReleaseSRWLockExclusive(&g_upd_lock);
+        return;
+    }
+    g_upd_running = 1;
+    g_upd_done = 0;
+    free(g_upd_json);
+    g_upd_json = NULL;
+    g_upd_json_len = 0;
+    ReleaseSRWLockExclusive(&g_upd_lock);
+
+    const wchar_t *prefix = L"Blood-Explorer/";
+    size_t plen = wcslen(prefix);
+    wchar_t *wver = (ver_utf8 && ver_len > 0) ? utf8_to_wide_alloc(ver_utf8, ver_len, 0) : NULL;
+    size_t vlen = wver ? wcslen(wver) : 0u;
+    wchar_t *ua = (wchar_t *)malloc((plen + vlen + 1u) * sizeof(wchar_t));
+    if (ua) {
+        memcpy(ua, prefix, plen * sizeof(wchar_t));
+        if (wver && vlen > 0) memcpy(ua + plen, wver, vlen * sizeof(wchar_t));
+        ua[plen + vlen] = L'\0';
+    }
+    free(wver);
+
+    HANDLE ht = CreateThread(NULL, 0, update_worker_proc, ua, 0, NULL);
+    if (!ht) {
+        free(ua);
+        AcquireSRWLockExclusive(&g_upd_lock);
+        g_upd_running = 0;
+        g_upd_done = 1;
+        ReleaseSRWLockExclusive(&g_upd_lock);
+        return;
+    }
+    CloseHandle(ht);
+}
+
+// Returns 0 if finished & JSON copied (empty *out_len means silent fail/offline),
+// 1 if still pending or no check started, 2 if buffer too small (*out_len = required).
+int32_t explorer_win_take_completed_update(uint8_t *out_buf, size_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0ULL;
+    AcquireSRWLockExclusive(&g_upd_lock);
+    if (!g_upd_done) {
+        ReleaseSRWLockExclusive(&g_upd_lock);
+        return 1;
+    }
+    if (out_len) *out_len = (uint64_t)g_upd_json_len;
+    if (g_upd_json_len > 0 && (!out_buf || out_cap < g_upd_json_len)) {
+        ReleaseSRWLockExclusive(&g_upd_lock);
+        return 2;
+    }
+    if (g_upd_json_len > 0 && g_upd_json) {
+        memcpy(out_buf, g_upd_json, g_upd_json_len);
+    }
+    free(g_upd_json);
+    g_upd_json = NULL;
+    g_upd_json_len = 0;
+    g_upd_done = 0;
+    ReleaseSRWLockExclusive(&g_upd_lock);
+    return 0;
 }
