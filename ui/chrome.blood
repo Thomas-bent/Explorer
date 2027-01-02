@@ -1,6 +1,27 @@
 /// Unified Titlebar (36 px) with integrated tabs and Navigation Toolbar (40 px) = 76 px top chrome.
 namespace explorer.ui.chrome
 
+priv fn truncate_crumb_label(label: str, box_w: f32) -> str {
+    let max_chars_f = (box_w - 16.0) / 8.0
+    let max_chars: u64 = if max_chars_f < 6.0 { 6u64 } else { max_chars_f.to_u64() }
+    let bytes = std.bytes.of_str(label)
+    if bytes.len() <= max_chars {
+        return label.clone()
+    }
+    let keep = if max_chars > 3u64 { max_chars - 3u64 } else { 1u64 }
+    while keep > 1u64 && (bytes[keep] & 0xC0u8) == 0x80u8 {
+        keep -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(keep + 3u64)
+    for i in 0u64..keep {
+        out.push(bytes[i])
+    }
+    out.push(46u8)
+    out.push(46u8)
+    out.push(46u8)
+    std.bytes.to_str(out.view_of()) ?? label.clone()
+}
+
 priv fn draw_icon_button<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -71,7 +92,8 @@ priv fn draw_tab<Msg>(
         ) { mut v =>
             explorer.ui.icons.icon(mut v, "ico", .Folder, icon_color)
             if show_label {
-                v.text_box("title", title, .Fill, .Hug, label_st)
+                let title_avail = tab_w - if show_close { 44.0 } else { 22.0 }
+                v.text_box("title", truncate_crumb_label(title, title_avail), .Fill, .Hug, label_st)
             }
             if show_close {
                 let csz = explorer.ui.tokens.TAB_CLOSE_SIZE
@@ -201,6 +223,7 @@ pub fn draw_toolbar<Msg>(
     p: explorer.ui.tokens.Palette,
     theme: explorer.ui.tokens.ThemeMode,
     current_path: str,
+    win_w: f32,
     flags: ToolbarFlags,
     path_draft: str,
     search_query: str,
@@ -312,7 +335,8 @@ pub fn draw_toolbar<Msg>(
                     v.on_key(.Escape, ui.Mods {}, move on_cancel_path)
                 }
             } else {
-                let crumbs = explorer.core.nav.breadcrumbs(current_path)
+                let crumbs = explorer.ui.tokens.visible_breadcrumbs(current_path, win_w)
+                let avail_w = explorer.ui.tokens.breadcrumb_avail_w(win_w)
                 v.row(
                     "breadcrumb",
                     ui.Box {
@@ -336,7 +360,12 @@ pub fn draw_toolbar<Msg>(
                             .Some(td) => explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(td), explorer.core.nav.normalize_path(crumb.path)) == .Equal
                             .None => false
                         }
-                        let cw = explorer.ui.tokens.crumb_width_pt(crumb.label)
+                        let raw_cw = if crumb.is_ellipsis {
+                            explorer.ui.tokens.TOOLBAR_CRUMB_ELLIPSIS_W
+                        } else {
+                            explorer.ui.tokens.crumb_width_pt(crumb.label)
+                        }
+                        let cw = if raw_cw > avail_w { avail_w } else { raw_cw }
                         v.row(
                             "crumb_${i}",
                             ui.Box {
@@ -349,7 +378,12 @@ pub fn draw_toolbar<Msg>(
                             },
                         ) { mut v =>
                             v.on_click(on_navigate(crumb.path))
-                            v.text("lbl", crumb.label, path_st)
+                            let display_lbl = if crumb.is_ellipsis {
+                                crumb.label.clone()
+                            } else {
+                                truncate_crumb_label(crumb.label, cw)
+                            }
+                            v.text("lbl", display_lbl, path_st)
                         }
                     }
                     v.rect("bc_edit_area", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H - 4.0) })

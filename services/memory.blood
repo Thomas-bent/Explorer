@@ -138,6 +138,7 @@ priv fn sample_memory_fs() -> MemoryFsData {
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Downloads", [
         mem_file("C:\\Users\\dev\\Downloads", "archive.zip", 10485760, 1735650000),
         mem_file("C:\\Users\\dev\\Downloads", "bundle.zip", 2048, 1735660000),
+        mem_file("C:\\Users\\dev\\Downloads", "DSC00168.ARW", 24956108, 1735665000),
         mem_file("C:\\Users\\dev\\Downloads", "installer.exe", 52428800, 1735640000),
     ])
     let d = memory_fs_with_dir(move d, "C:\\Users\\dev\\Documents\\projects", [
@@ -1025,6 +1026,11 @@ priv fn mem_load_preview(
         return explorer.core.preview.PreviewData.from_entry(entry, move kind)
     }
     if explorer.core.preview.is_image_extension(entry.extension) {
+        let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension) {
+            raw_format_label(entry.extension)
+        } else {
+            "PNG"
+        }
         return explorer.core.preview.PreviewData.from_entry(
             entry,
             .Image {
@@ -1033,7 +1039,7 @@ priv fn mem_load_preview(
                 tex_w: 16u32,
                 tex_h: 16u32,
                 rgba: sample_image_rgba_16(),
-                format: "PNG",
+                format: fmt_label,
             },
         )
     }
@@ -1059,12 +1065,41 @@ priv fn mem_load_preview(
     )
 }
 
+priv fn mem_load_thumbnail(
+    entry: explorer.core.model.FileEntry,
+    max_dim: u32,
+) -> explorer.core.preview.PreviewData {
+    if entry.kind == .Folder || !explorer.core.preview.is_image_extension(entry.extension) || max_dim == 0u32 {
+        return explorer.core.preview.PreviewData.from_entry(entry, .Empty)
+    }
+    let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension) {
+        raw_format_label(entry.extension)
+    } else {
+        "PNG"
+    }
+    explorer.core.preview.PreviewData.from_entry(
+        entry,
+        .Image {
+            width: 16u32,
+            height: 16u32,
+            tex_w: 16u32,
+            tex_h: 16u32,
+            rgba: sample_image_rgba_16(),
+            format: fmt_label,
+        },
+    )
+}
+
 /// Default deterministic in-memory `PreviewService`.
 pub layer PreviewService.Memory: PreviewService {
     let state: std.sync.Mutex<MemoryFsData> = std.sync.Mutex.new(sample_memory_fs())
 
     fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
         state.with { mut d => mem_load_preview(d, entry) }
+    }
+
+    fn load_thumbnail(entry: explorer.core.model.FileEntry, max_dim: u32) -> explorer.core.preview.PreviewData {
+        mem_load_thumbnail(entry, max_dim)
     }
 }
 
@@ -1076,6 +1111,10 @@ pub layer PreviewService.MemoryShared(
 
     fn load_preview(entry: explorer.core.model.FileEntry) -> explorer.core.preview.PreviewData {
         std.sync.Shared.with_mutex(fs) { mut d => mem_load_preview(d, entry) }
+    }
+
+    fn load_thumbnail(entry: explorer.core.model.FileEntry, max_dim: u32) -> explorer.core.preview.PreviewData {
+        mem_load_thumbnail(entry, max_dim)
     }
 }
 

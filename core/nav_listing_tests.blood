@@ -173,3 +173,55 @@ test "formatting helpers produce deterministic tabular output" {
     let ratio = explorer.core.listing.drive_used_ratio(drive)
     assert ratio > 0.74 && ratio < 0.76
 }
+
+test "collapse_breadcrumbs fits, collapses leading segments, and preserves active crumb" {
+    let empty_crumbs: Vec<explorer.core.model.Breadcrumb> = []
+    let empty_widths: Vec<f32> = []
+    assert explorer.core.nav.collapse_breadcrumbs(empty_crumbs, empty_widths, 100.0, 12.0, 20.0).is_empty()
+
+    let long_path = "C:\\Users\\thoma\\Documents\\Benutzerdefinierte Office-Vorlagen"
+    let crumbs = explorer.core.nav.breadcrumbs(long_path)
+    assert crumbs.len() == 5u64
+    let widths: Vec<f32> = [20.0, 42.0, 46.0, 74.0, 210.0]
+    // Total = 20+42+46+74+210 + 4*12 = 440.0
+
+    let full = explorer.core.nav.collapse_breadcrumbs(crumbs, widths, 500.0, 12.0, 20.0)
+    assert full.len() == 5u64
+    assert !full[0u64].is_ellipsis
+    assert full[4u64].label == "Benutzerdefinierte Office-Vorlagen"
+
+    // Only "...", "Documents", "Benutzerdefinierte Office-Vorlagen" fit:
+    // 20 + 12 + 74 + 12 + 210 = 328 <= 340
+    // Adding "thoma": 328 + 12 + 46 = 386 > 340
+    let mid = explorer.core.nav.collapse_breadcrumbs(crumbs, widths, 340.0, 12.0, 20.0)
+    assert mid.len() == 3u64
+    assert mid[0u64].is_ellipsis
+    assert mid[0u64].label == "..."
+    assert mid[0u64].path == "C:\\Users\\thoma"
+    assert mid[1u64].label == "Documents"
+    assert mid[2u64].label == "Benutzerdefinierte Office-Vorlagen"
+
+    // Ultra-narrow width still returns ["...", active folder]
+    let tiny = explorer.core.nav.collapse_breadcrumbs(crumbs, widths, 10.0, 12.0, 20.0)
+    assert tiny.len() == 2u64
+    assert tiny[0u64].is_ellipsis
+    assert tiny[0u64].path == "C:\\Users\\thoma\\Documents"
+    assert tiny[1u64].label == "Benutzerdefinierte Office-Vorlagen"
+
+    // Single crumb never collapses even when narrower than avail_w
+    let root = explorer.core.nav.breadcrumbs("C:\\")
+    let root_w: Vec<f32> = [30.0]
+    let single = explorer.core.nav.collapse_breadcrumbs(root, root_w, 5.0, 12.0, 20.0)
+    assert single.len() == 1u64
+    assert !single[0u64].is_ellipsis
+}
+
+test "entry_type_label classifies camera RAW and HEIC extensions" {
+    assert explorer.core.listing.entry_type_label(mk_entry("DSC00168.ARW", .File, 100, 0)) == "Sony RAW image"
+    assert explorer.core.listing.entry_type_label(mk_entry("IMG_0001.CR2", .File, 100, 0)) == "Canon RAW image"
+    assert explorer.core.listing.entry_type_label(mk_entry("IMG_0002.CR3", .File, 100, 0)) == "Canon RAW image"
+    assert explorer.core.listing.entry_type_label(mk_entry("DSC_0001.NEF", .File, 100, 0)) == "Nikon RAW image"
+    assert explorer.core.listing.entry_type_label(mk_entry("raw.dng", .File, 100, 0)) == "DNG RAW image"
+    assert explorer.core.listing.entry_type_label(mk_entry("photo.heic", .File, 100, 0)) == "HEIC image"
+    assert explorer.core.listing.entry_type_label(mk_entry("shot.orf", .File, 100, 0)) == "RAW image"
+}

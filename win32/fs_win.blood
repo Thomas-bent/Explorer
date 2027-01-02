@@ -46,6 +46,19 @@ pub extern service WinFsSys {
     fn show_properties_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_show_properties"
     fn reveal_in_explorer_raw(path: [u8], mut out_err: u32) -> i32 = "explorer_win_reveal_in_explorer"
     fn read_file_head_raw(path: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_read_file_head"
+    fn read_file_range_raw(
+        path: [u8],
+        offset: u64,
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 = "explorer_win_read_file_range"
+    fn shell_thumbnail_raw(
+        path: [u8],
+        max_dim: u32,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_rgba: [u8],
+    ) -> i32 = "explorer_win_shell_thumbnail"
     fn write_file_bytes_raw(path: [u8], data: [u8], mut out_err: u32) -> i32 = "explorer_win_write_file_bytes"
     fn run_git_status_raw(repo: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_run_git_status"
 }

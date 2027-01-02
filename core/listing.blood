@@ -42,6 +42,29 @@ pub fn entry_type_label(entry: explorer.core.model.FileEntry) -> str {
     if entry.extension.is_empty() {
         return explorer.core.strings.FILE_TYPE
     }
+    if cmp_ascii_ci(entry.extension, "arw") == .Equal {
+        return "Sony RAW image"
+    }
+    if cmp_ascii_ci(entry.extension, "cr2") == .Equal || cmp_ascii_ci(entry.extension, "cr3") == .Equal {
+        return "Canon RAW image"
+    }
+    if cmp_ascii_ci(entry.extension, "nef") == .Equal || cmp_ascii_ci(entry.extension, "nrw") == .Equal {
+        return "Nikon RAW image"
+    }
+    if cmp_ascii_ci(entry.extension, "dng") == .Equal {
+        return "DNG RAW image"
+    }
+    if cmp_ascii_ci(entry.extension, "heic") == .Equal || cmp_ascii_ci(entry.extension, "heif") == .Equal {
+        return "HEIC image"
+    }
+    if cmp_ascii_ci(entry.extension, "orf") == .Equal
+        || cmp_ascii_ci(entry.extension, "raf") == .Equal
+        || cmp_ascii_ci(entry.extension, "rw2") == .Equal
+        || cmp_ascii_ci(entry.extension, "pef") == .Equal
+        || cmp_ascii_ci(entry.extension, "srw") == .Equal
+    {
+        return "RAW image"
+    }
     let buf = std.bytes.Bytes.with_capacity(entry.extension.len())
     for i in 0..entry.extension.len() {
         buf.push_byte(to_ascii_upper(entry.extension.byte(i)))

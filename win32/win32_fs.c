@@ -5,6 +5,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <wingdi.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -1639,4 +1642,231 @@ int32_t explorer_win_run_git_status(
     }
     if (out_len) *out_len = (uint64_t)total;
     return 0;
+}
+
+// Reads up to out_cap bytes starting at byte `offset` in path_utf8.
+// Returns 0 on success (*out_len = bytes read), 1 on failure.
+int32_t explorer_win_read_file_range(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    uint64_t offset,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!path_utf8 || path_len == 0 || !out_buf || out_cap == 0 || offset > 0x7FFFFFFFFFFFFFFFULL) {
+        return 1;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        return 1;
+    }
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HANDLE h = CreateFileW(
+        wpath,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
+        CloseHandle(h);
+        SetThreadErrorMode(old_mode, NULL);
+        return 1;
+    }
+    size_t total = 0;
+    BOOL ok = TRUE;
+    while (total < out_cap) {
+        size_t rem = out_cap - total;
+        DWORD chunk = (rem > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (DWORD)rem;
+        DWORD got = 0;
+        ok = ReadFile(h, out_buf + total, chunk, &got, NULL);
+        if (!ok || got == 0) {
+            break;
+        }
+        total += (size_t)got;
+    }
+    CloseHandle(h);
+    SetThreadErrorMode(old_mode, NULL);
+    if (!ok) {
+        return 1;
+    }
+    if (out_len) *out_len = (uint64_t)total;
+    return 0;
+}
+
+static const IID EXPLORER_IID_IShellItemImageFactory = {
+    0xbcc18b79u, 0xba16u, 0x442fu,
+    { 0x80u, 0xc4u, 0x8au, 0x59u, 0xc3u, 0x0cu, 0x46u, 0x3bu }
+};
+
+// Extracts a top-down RGBA8 thumbnail via Windows Shell `IShellItemImageFactory`.
+// Tries SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK first (skipping generic icons),
+// then falls back without SIIGBF_THUMBNAILONLY for RAW codecs that require it.
+// Returns 0 on success with *out_w, *out_h, and RGBA8 bytes written to out_rgba; 1 on failure.
+int32_t explorer_win_shell_thumbnail(
+    const uint8_t *path_utf8,
+    size_t path_len,
+    uint32_t max_dim,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint8_t *out_rgba,
+    size_t out_cap
+) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!path_utf8 || path_len == 0 || max_dim == 0 || !out_w || !out_h || !out_rgba || out_cap == 0) {
+        return 1;
+    }
+    if (max_dim > 1024u) {
+        max_dim = 1024u;
+    }
+    wchar_t *wpath = utf8_to_wide_alloc(path_utf8, path_len, 0);
+    if (!wpath) {
+        return 1;
+    }
+
+    int32_t rc = 1;
+    IShellItemImageFactory *factory = NULL;
+    HBITMAP hbmp = NULL;
+    uint8_t *tmp_bgra = NULL;
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+
+    HRESULT hr = SHCreateItemFromParsingName(
+        wpath,
+        NULL,
+        &EXPLORER_IID_IShellItemImageFactory,
+        (void **)&factory
+    );
+    free(wpath);
+    wpath = NULL;
+    if (FAILED(hr) || !factory) {
+        goto cleanup;
+    }
+
+    SIZE sz;
+    sz.cx = (LONG)max_dim;
+    sz.cy = (LONG)max_dim;
+    hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
+    if (FAILED(hr) || !hbmp) {
+        hbmp = NULL;
+        hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_THUMBNAILONLY, &hbmp);
+    }
+    if (FAILED(hr) || !hbmp) {
+        hbmp = NULL;
+        hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_BIGGERSIZEOK, &hbmp);
+    }
+    if (FAILED(hr) || !hbmp) {
+        hbmp = NULL;
+        goto cleanup;
+    }
+
+    BITMAP bm;
+    memset(&bm, 0, sizeof(bm));
+    if (GetObjectW(hbmp, sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight == 0) {
+        goto cleanup;
+    }
+    uint32_t src_w = (uint32_t)bm.bmWidth;
+    uint32_t src_h = (uint32_t)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
+    if (src_w == 0 || src_h == 0 || src_w > 4096u || src_h > 4096u) {
+        goto cleanup;
+    }
+
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = (LONG)src_w;
+    bi.bmiHeader.biHeight = -(LONG)src_h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    size_t src_bytes = (size_t)src_w * (size_t)src_h * 4u;
+    uint32_t dst_w = src_w;
+    uint32_t dst_h = src_h;
+    int need_scale = (src_w > max_dim || src_h > max_dim || src_bytes > out_cap);
+    uint8_t *dib_dst = out_rgba;
+    if (need_scale) {
+        double sx = (double)max_dim / (double)src_w;
+        double sy = (double)max_dim / (double)src_h;
+        double scale = (sx < sy) ? sx : sy;
+        if (scale > 1.0) scale = 1.0;
+        dst_w = (uint32_t)((double)src_w * scale);
+        dst_h = (uint32_t)((double)src_h * scale);
+        if (dst_w < 1u) dst_w = 1u;
+        if (dst_h < 1u) dst_h = 1u;
+        if ((uint64_t)dst_w * (uint64_t)dst_h * 4ULL > (uint64_t)out_cap) {
+            goto cleanup;
+        }
+        tmp_bgra = (uint8_t *)malloc(src_bytes);
+        if (!tmp_bgra) {
+            goto cleanup;
+        }
+        dib_dst = tmp_bgra;
+    }
+
+    HDC hdc = GetDC(NULL);
+    if (!hdc) {
+        goto cleanup;
+    }
+    int lines = GetDIBits(hdc, hbmp, 0, src_h, dib_dst, &bi, DIB_RGB_COLORS);
+    ReleaseDC(NULL, hdc);
+    if (lines != (int)src_h) {
+        goto cleanup;
+    }
+
+    size_t dst_count = (size_t)dst_w * (size_t)dst_h;
+    int any_alpha = 0;
+    if (need_scale) {
+        for (uint32_t y = 0; y < dst_h; y++) {
+            uint32_t sy = (uint32_t)(((uint64_t)y * (uint64_t)src_h) / (uint64_t)dst_h);
+            for (uint32_t x = 0; x < dst_w; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * (uint64_t)src_w) / (uint64_t)dst_w);
+                const uint8_t *sp = tmp_bgra + ((size_t)sy * (size_t)src_w + (size_t)sx) * 4u;
+                uint8_t *dp = out_rgba + ((size_t)y * (size_t)dst_w + (size_t)x) * 4u;
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
+                dp[3] = sp[3];
+                if (sp[3] != 0) any_alpha = 1;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < dst_count; i++) {
+            uint8_t *p = out_rgba + i * 4u;
+            uint8_t b = p[0];
+            uint8_t r = p[2];
+            p[0] = r;
+            p[2] = b;
+            if (p[3] != 0) any_alpha = 1;
+        }
+    }
+    if (!any_alpha) {
+        for (size_t i = 0; i < dst_count; i++) {
+            out_rgba[i * 4u + 3u] = 255u;
+        }
+    }
+
+    *out_w = dst_w;
+    *out_h = dst_h;
+    rc = 0;
+
+cleanup:
+    if (tmp_bgra) free(tmp_bgra);
+    if (hbmp) DeleteObject(hbmp);
+    if (factory) factory->lpVtbl->Release(factory);
+    if (need_uninit) CoUninitialize();
+    return rc;
 }

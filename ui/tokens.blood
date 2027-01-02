@@ -102,6 +102,8 @@ pub const DRIVE_ROW_H: f32 = 52.0
 pub const TOOLBAR_CRUMB_X0: f32 = 140.0
 pub const TOOLBAR_CRUMB_START_X: f32 = 168.0
 pub const TOOLBAR_CRUMB_SEP_W: f32 = 16.0
+pub const TOOLBAR_CRUMB_ELLIPSIS_W: f32 = 28.0
+pub const TOOLBAR_FIXED_NON_CRUMB_W: f32 = 840.0
 pub const DRAG_BADGE_W: f32 = 260.0
 pub const DRAG_BADGE_H: f32 = 28.0
 
@@ -673,11 +675,33 @@ pub fn crumb_width_pt(label: str) -> f32 {
     let w = label.len().to_f32() * 7.5 + 16.0
     if w < 36.0 {
         36.0
-    } else if w > 180.0 {
-        180.0
+    } else if w > 220.0 {
+        220.0
     } else {
         w
     }
+}
+
+/// Available logical width for breadcrumb segments inside the toolbar at `win_w`.
+pub fn breadcrumb_avail_w(win_w: f32) -> f32 {
+    let avail = win_w - TOOLBAR_FIXED_NON_CRUMB_W
+    if avail < 64.0 { 64.0 } else { avail }
+}
+
+/// Collapsed breadcrumb segments shared between `draw_toolbar` and drag-drop hit-testing.
+pub fn visible_breadcrumbs(path: str, win_w: f32) -> Vec<explorer.core.nav.VisibleCrumb> {
+    let raw = explorer.core.nav.breadcrumbs(path)
+    let widths: Vec<f32> = Vec.with_capacity(raw.len())
+    for c in raw {
+        widths.push(crumb_width_pt(c.label))
+    }
+    explorer.core.nav.collapse_breadcrumbs(
+        raw.view_of(),
+        widths.view_of(),
+        breadcrumb_avail_w(win_w),
+        TOOLBAR_CRUMB_SEP_W + SPACE_1 * 2.0,
+        TOOLBAR_CRUMB_ELLIPSIS_W,
+    )
 }
 
 /// Computes per-tab width clamped so all tabs and the `+` button stay left of the caption buttons.

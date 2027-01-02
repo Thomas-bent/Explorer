@@ -48,6 +48,59 @@ pub fn read_file_head(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { WinF
     .Some(move buf)
 }
 
+/// Reads at most `max_bytes` starting at byte `offset` from `path` safely.
+pub fn read_file_range(path: str, offset: u64, max_bytes: u64) -> Option<Vec<u8>> needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || max_bytes == 0 {
+        return .None
+    }
+    let path_b = std.bytes.of_str(norm)
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let out_len: u64 = 0
+    let rc = WinFsSys.read_file_range_raw(
+        path_b.view_of(),
+        offset,
+        mut buf.items.slice_mut(0, buf.len()),
+        mut out_len,
+    )
+    if rc != 0 {
+        return .None
+    }
+    buf.truncate(out_len)
+    .Some(move buf)
+}
+
+/// Extracts an RGBA8 thumbnail up to `max_dim` via Windows Shell `IShellItemImageFactory`.
+/// Returns `.Some((w, h, rgba))` guaranteeing `rgba.len() == w * h * 4`, or `.None` on failure.
+pub fn shell_thumbnail(path: str, max_dim: u32) -> Option<(u32, u32, Vec<u8>)> needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || max_dim == 0u32 {
+        return .None
+    }
+    let dim = if max_dim > 1024u32 { 1024u32 } else { max_dim }
+    let cap = dim.to_u64() * dim.to_u64() * 4u64
+    let path_b = std.bytes.of_str(norm)
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let out_w: u32 = 0u32
+    let out_h: u32 = 0u32
+    let rc = WinFsSys.shell_thumbnail_raw(
+        path_b.view_of(),
+        dim,
+        mut out_w,
+        mut out_h,
+        mut buf.items.slice_mut(0, buf.len()),
+    )
+    if rc != 0 || out_w == 0u32 || out_h == 0u32 {
+        return .None
+    }
+    let needed = out_w.to_u64() * out_h.to_u64() * 4u64
+    if needed > buf.len() {
+        return .None
+    }
+    buf.truncate(needed)
+    .Some((out_w, out_h, move buf))
+}
+
 /// Writes raw bytes to `path`, creating missing parent directories recursively.
 pub fn write_file_bytes(path: str, data: [u8]) needs { WinFsSys } fails { explorer.core.model.FsError } {
     let norm = explorer.core.nav.normalize_path(path)
