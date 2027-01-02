@@ -68,6 +68,7 @@ pub fn main() -> u8 {
         explorer.services.PreviewService.Live,
         explorer.services.ArchiveService.Live,
         explorer.services.DevService.Live,
+        explorer.services.JobService.Live,
         ui.WindowHost,
     } {
         let boot_cfg = explorer.services.ConfigService.load_config()
@@ -96,6 +97,10 @@ pub fn main() -> u8 {
         boot_cmds.after(std.time.millis(350), .WatchTick)
         if state.view_mode == .Grid {
             boot_cmds.after(std.time.millis(16), .ThumbTick)
+        }
+        if explorer.ui.shell.has_active_jobs(state) {
+            state.job_tick_scheduled = true
+            boot_cmds.after(std.time.millis(50), .JobTick)
         }
         ui.dispatch_enqueue(mut scene, move boot_cmds)
         let ev = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })

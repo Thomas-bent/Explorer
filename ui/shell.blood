@@ -9,6 +9,7 @@ pub struct PaneState {
     pub sort: explorer.core.model.SortSpec
     pub selection: explorer.core.selection.SelectionState
     pub git_status: explorer.core.dev_info.GitDirStatus
+    pub pending_git_job_id: u64
     pub folder_sizes: Map<str, explorer.core.dev_info.FolderSizeResult>
     pub error: Option<explorer.core.model.FsError>
     pub vlist: ui.VList
@@ -115,6 +116,17 @@ pub struct ShellState {
     pub thumbs: Vec<ThumbCacheEntry>
     pub thumbs_to_release: Vec<ui.ImageId>
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
+    pub undo: explorer.core.undo.UndoStack
+    pub active_job: Option<explorer.core.jobs.JobProgress> = .None
+    pub job_tick_scheduled: bool = false
+    pub pending_file_job_id: u64 = 0u64
+    pub pending_file_job_kind: Option<explorer.core.jobs.JobKind> = .None
+    pub pending_file_job_pairs: Vec<(str, str)>
+    pub pending_file_job_from_cut_clipboard: bool = false
+    pub pending_folder_sizes_job_id: u64 = 0u64
+    pub pending_folder_sizes_dir: str = ""
+    pub pending_folder_sizes_pane: explorer.core.tabs.ActivePane = .Primary
+    pub pending_folder_sizes_tab_id: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -197,6 +209,10 @@ pub enum ShellMsg {
     DismissPalette
     WatchTick
     ThumbTick
+    JobTick
+    CancelActiveJob
+    Undo
+    Redo
     Noop
 }
 
@@ -265,14 +281,15 @@ priv fn path_exists_for_restore(path: str) -> bool needs { explorer.services.FsS
 priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let norm = explorer.core.nav.normalize_path(path)
     pane.folder_sizes = Map.new()
-    pane.git_status = if explorer.core.archive.is_archive_path(norm) {
-        explorer.core.dev_info.GitDirStatus.none()
+    pane.git_status = explorer.core.dev_info.GitDirStatus.none()
+    pane.pending_git_job_id = if explorer.core.archive.is_archive_path(norm) {
+        0u64
     } else {
-        explorer.services.DevService.git_status_for_dir(norm)
+        explorer.services.JobService.start_git_status(norm)
     }
     match try list_path_entries(norm, show_hidden) {
         .Ok(list) => {
@@ -296,34 +313,381 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) ne
     }
 }
 
-priv fn compute_folder_sizes_for_pane(mut pane: PaneState) needs { explorer.services.DevService } {
-    let next: Map<str, explorer.core.dev_info.FolderSizeResult> = Map.new()
-    for e in pane.entries {
-        if e.kind == .Folder && !explorer.core.archive.is_archive_path(e.full_path) {
-            let res = explorer.services.DevService.folder_size(e.full_path, 25000u64)
-            next.insert(explorer.ui.file_list.lower_key(e.full_path), res)
+/// Returns true while any background file, folder-size, or Git status job is pending.
+pub fn has_active_jobs(s: ShellState) -> bool {
+    if s.pending_file_job_id != 0u64 || s.pending_folder_sizes_job_id != 0u64 || s.secondary_pane.pending_git_job_id != 0u64 {
+        return true
+    }
+    for t in s.tabs {
+        if t.pane.pending_git_job_id != 0u64 {
+            return true
         }
     }
-    pane.folder_sizes = move next
+    false
+}
+
+priv fn entry_exists_in_parent(path: str) -> bool needs { explorer.services.FsService } {
+    let norm = explorer.core.nav.normalize_path(path)
+    let .Some(parent) = explorer.core.nav.parent_path(norm) else {
+        return explorer.services.FsService.exists(norm)
+    }
+    let name = explorer.core.nav.folder_name(norm)
+    match try explorer.services.FsService.list_dir(parent) {
+        .Ok(list) => {
+            for e in list {
+                if explorer.core.listing.cmp_ascii_ci(e.name, name) == .Equal {
+                    return true
+                }
+            }
+            false
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn start_folder_sizes_for_active(mut s: ShellState) needs { explorer.services.JobService } {
+    let dir = explorer.core.nav.normalize_path(active_path_of(s))
+    if explorer.core.archive.is_archive_path(dir) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
+    let side = active_side(s)
+    let entries = active_effective_entries(s)
+    let folder_paths: Vec<str> = []
+    for e in entries {
+        if e.kind == .Folder && !explorer.core.archive.is_archive_path(e.full_path) {
+            folder_paths.push(e.full_path.clone())
+        }
+    }
+    if folder_paths.is_empty() {
+        set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
+        return
+    }
+    if s.pending_folder_sizes_job_id != 0u64 {
+        explorer.services.JobService.cancel_job(s.pending_folder_sizes_job_id)
+        s.pending_folder_sizes_job_id = 0u64
+        s.pending_folder_sizes_dir = ""
+    }
+    let jid = explorer.services.JobService.start_folder_sizes(dir, folder_paths.view_of(), 25000u64)
+    if jid != 0u64 {
+        s.pending_folder_sizes_job_id = jid
+        s.pending_folder_sizes_dir = dir
+        s.pending_folder_sizes_pane = side
+        s.pending_folder_sizes_tab_id = if side == .Primary && s.tabs.len() > 0u64 {
+            s.tabs[active_tab_index(s)].id
+        } else {
+            0u64
+        }
+        s.active_job = explorer.services.JobService.poll_active_progress()
+    }
+}
+
+priv fn drain_completed_git_jobs(mut s: ShellState) needs { explorer.services.JobService } {
+    while explorer.services.JobService.take_completed_git() is .Some(gd) {
+        let gd_dir = explorer.core.nav.normalize_path(gd.dir_path)
+        for i in 0u64..s.tabs.len() {
+            if s.tabs[i].pane.pending_git_job_id == gd.job_id {
+                let cur = explorer.core.nav.normalize_path(explorer.core.nav.current(s.tabs[i].pane.history))
+                if explorer.core.listing.cmp_ascii_ci(cur, gd_dir) == .Equal {
+                    s.tabs[i].pane.git_status = gd.status.clone()
+                }
+                s.tabs[i].pane.pending_git_job_id = 0u64
+            }
+        }
+        if s.secondary_pane.pending_git_job_id == gd.job_id {
+            let cur = explorer.core.nav.normalize_path(explorer.core.nav.current(s.secondary_pane.history))
+            if explorer.core.listing.cmp_ascii_ci(cur, gd_dir) == .Equal {
+                s.secondary_pane.git_status = gd.status.clone()
+            }
+            s.secondary_pane.pending_git_job_id = 0u64
+        }
+    }
+}
+
+priv fn drain_completed_folder_sizes(mut s: ShellState) needs { explorer.services.JobService } {
+    while explorer.services.JobService.take_completed_folder_sizes() is .Some(fsd) {
+        if fsd.job_id != s.pending_folder_sizes_job_id {
+            continue
+        }
+        s.pending_folder_sizes_job_id = 0u64
+        let target_dir = explorer.core.nav.normalize_path(fsd.dir_path)
+        s.pending_folder_sizes_dir = ""
+        let next: Map<str, explorer.core.dev_info.FolderSizeResult> = Map.new()
+        for item in fsd.items {
+            next.insert(explorer.ui.file_list.lower_key(item.path), item.result)
+        }
+        if s.pending_folder_sizes_pane == .Secondary {
+            let cur = explorer.core.nav.normalize_path(explorer.core.nav.current(s.secondary_pane.history))
+            if explorer.core.listing.cmp_ascii_ci(cur, target_dir) == .Equal {
+                s.secondary_pane.folder_sizes = move next
+                set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
+            }
+        } else {
+            for i in 0u64..s.tabs.len() {
+                if s.tabs[i].id == s.pending_folder_sizes_tab_id {
+                    let cur = explorer.core.nav.normalize_path(explorer.core.nav.current(s.tabs[i].pane.history))
+                    if explorer.core.listing.cmp_ascii_ci(cur, target_dir) == .Equal {
+                        s.tabs[i].pane.folder_sizes = move next
+                        set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn drain_completed_file_op(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.SearchService,
+    explorer.services.ArchiveService,
+    explorer.services.JobService,
+} {
+    if explorer.services.JobService.take_completed_file_op() is .Some(prog) {
+        if s.pending_file_job_id == 0u64 || prog.job_id != s.pending_file_job_id {
+            return
+        }
+        let kind = s.pending_file_job_kind ?? prog.kind
+        let pairs = s.pending_file_job_pairs.clone()
+        let clear_cut = s.pending_file_job_from_cut_clipboard
+        s.pending_file_job_id = 0u64
+        s.pending_file_job_kind = .None
+        s.pending_file_job_pairs = []
+        s.pending_file_job_from_cut_clipboard = false
+        if prog.cancelled {
+            set_feedback(mut s, explorer.core.strings.JOB_CANCELLED, false)
+        } else if prog.error_code != 0u32 {
+            let err = explorer.core.model.FsError { kind: .IoError, path: "", code: prog.error_code }
+            set_feedback(mut s, fs_error_message(err), true)
+        } else {
+            if kind == .Move && !pairs.is_empty() {
+                s.undo.push(.MoveBatch { pairs })
+            }
+            if clear_cut {
+                s.clipboard = explorer.core.selection.FileClipboard.empty()
+                explorer.services.ShellService.clear_clipboard_files()
+            }
+            let ok_msg = match kind {
+                .Copy => explorer.core.strings.COPIED,
+                .Move => explorer.core.strings.MOVED_STATUS,
+                .DeletePermanent => explorer.core.strings.PERMANENTLY_DELETED,
+                _ => "",
+            }
+            set_feedback(mut s, ok_msg, false)
+        }
+        refresh_visible_panes(mut s)
+        if s.search_mode == .RecursiveTree && search_active(s) {
+            run_recursive_search(mut s)
+        }
+    }
+}
+
+priv fn perform_undo(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.SearchService,
+    explorer.services.ArchiveService,
+    explorer.services.JobService,
+} {
+    if !s.undo.can_undo() {
+        set_feedback(mut s, explorer.core.strings.NOTHING_TO_UNDO, false)
+        return
+    }
+    let .Some(op) = s.undo.pop_undo() else {
+        set_feedback(mut s, explorer.core.strings.NOTHING_TO_UNDO, false)
+        return
+    }
+    match move op {
+        .Rename { from_path, to_path } => {
+            if entry_exists_in_parent(from_path) {
+                s.undo.push_undo_only(.Rename { from_path, to_path })
+                set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                return
+            }
+            match try explorer.services.FsService.rename_entry(to_path, from_path) {
+                .Ok(()) => {
+                    s.undo.push_redo(.Rename { from_path, to_path })
+                    refresh_visible_panes(mut s)
+                    if s.search_mode == .RecursiveTree && search_active(s) {
+                        run_recursive_search(mut s)
+                    }
+                    set_feedback(mut s, explorer.core.strings.UNDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_undo_only(.Rename { from_path, to_path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+        .MoveBatch { pairs } => {
+            for (src, _) in pairs {
+                if entry_exists_in_parent(src) {
+                    s.undo.push_undo_only(.MoveBatch { pairs })
+                    set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                    return
+                }
+            }
+            let last_err: Option<explorer.core.model.FsError> = .None
+            for (src, dst) in pairs {
+                match try explorer.services.FsService.move_entry(dst, src) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        last_err = .Some(move err)
+                        break
+                    }
+                }
+            }
+            if last_err is .Some(err) {
+                set_feedback(mut s, fs_error_message(err), true)
+            } else {
+                s.undo.push_redo(.MoveBatch { pairs })
+                set_feedback(mut s, explorer.core.strings.UNDONE_STATUS, false)
+            }
+            refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            }
+        }
+        .CreateDir { path } => {
+            match try explorer.services.FsService.delete_permanent(path) {
+                .Ok(()) => {
+                    s.undo.push_redo(.CreateDir { path })
+                    refresh_visible_panes(mut s)
+                    set_feedback(mut s, explorer.core.strings.UNDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_undo_only(.CreateDir { path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+        .CreateFile { path } => {
+            match try explorer.services.FsService.delete_permanent(path) {
+                .Ok(()) => {
+                    s.undo.push_redo(.CreateFile { path })
+                    refresh_visible_panes(mut s)
+                    set_feedback(mut s, explorer.core.strings.UNDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_undo_only(.CreateFile { path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+    }
+}
+
+priv fn perform_redo(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.SearchService,
+    explorer.services.ArchiveService,
+    explorer.services.JobService,
+} {
+    if !s.undo.can_redo() {
+        set_feedback(mut s, explorer.core.strings.NOTHING_TO_REDO, false)
+        return
+    }
+    let .Some(op) = s.undo.pop_redo() else {
+        set_feedback(mut s, explorer.core.strings.NOTHING_TO_REDO, false)
+        return
+    }
+    match move op {
+        .Rename { from_path, to_path } => {
+            if entry_exists_in_parent(to_path) {
+                s.undo.push_redo(.Rename { from_path, to_path })
+                set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                return
+            }
+            match try explorer.services.FsService.rename_entry(from_path, to_path) {
+                .Ok(()) => {
+                    s.undo.push_undo_only(.Rename { from_path, to_path })
+                    refresh_visible_panes(mut s)
+                    if s.search_mode == .RecursiveTree && search_active(s) {
+                        run_recursive_search(mut s)
+                    }
+                    set_feedback(mut s, explorer.core.strings.REDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_redo(.Rename { from_path, to_path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+        .MoveBatch { pairs } => {
+            for (_, dst) in pairs {
+                if entry_exists_in_parent(dst) {
+                    s.undo.push_redo(.MoveBatch { pairs })
+                    set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                    return
+                }
+            }
+            let last_err: Option<explorer.core.model.FsError> = .None
+            for (src, dst) in pairs {
+                match try explorer.services.FsService.move_entry(src, dst) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        last_err = .Some(move err)
+                        break
+                    }
+                }
+            }
+            if last_err is .Some(err) {
+                set_feedback(mut s, fs_error_message(err), true)
+            } else {
+                s.undo.push_undo_only(.MoveBatch { pairs })
+                set_feedback(mut s, explorer.core.strings.REDONE_STATUS, false)
+            }
+            refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
+            }
+        }
+        .CreateDir { path } => {
+            match try explorer.services.FsService.create_dir(path) {
+                .Ok(()) => {
+                    s.undo.push_undo_only(.CreateDir { path })
+                    refresh_visible_panes(mut s)
+                    set_feedback(mut s, explorer.core.strings.REDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_redo(.CreateDir { path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+        .CreateFile { path } => {
+            match try explorer.services.FsService.create_file(path) {
+                .Ok(()) => {
+                    s.undo.push_undo_only(.CreateFile { path })
+                    refresh_visible_panes(mut s)
+                    set_feedback(mut s, explorer.core.strings.REDONE_STATUS, false)
+                }
+                .Err(err) => {
+                    s.undo.push_redo(.CreateFile { path })
+                    set_feedback(mut s, fs_error_message(err), true)
+                }
+            }
+        }
+    }
 }
 
 /// Reloads a pane while preserving selected entry path and `ui.VList` scroll offset.
 priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let cur = explorer.core.nav.current(pane.history)
-    let had_sizes = !pane.folder_sizes.is_empty()
     let prev_anchor = pane.vlist.anchor
     let prev_path: Option<str> = match focused_or_first(pane.selection) {
         .Some(i) => if i < pane.entries.len() { .Some(pane.entries[i].full_path.clone()) } else { .None }
         .None => .None
     }
-    pane.git_status = if explorer.core.archive.is_archive_path(cur) {
-        explorer.core.dev_info.GitDirStatus.none()
+    if explorer.core.archive.is_archive_path(cur) {
+        pane.git_status = explorer.core.dev_info.GitDirStatus.none()
+        pane.pending_git_job_id = 0u64
     } else {
-        explorer.services.DevService.git_status_for_dir(cur)
+        pane.pending_git_job_id = explorer.services.JobService.start_git_status(cur)
     }
     match try list_path_entries(cur, show_hidden) {
         .Ok(list) => {
@@ -341,9 +705,6 @@ priv fn reload_pane_preserve_state(mut pane: PaneState, show_hidden: bool) needs
             pane.vlist = move next_vlist
             pane.entries = move list
             pane.error = .None
-            if had_sizes && !explorer.core.archive.is_archive_path(cur) {
-                compute_folder_sizes_for_pane(mut pane)
-            }
             if prev_path is .Some(target) {
                 if find_entry_index(pane.entries.view_of(), target) is .Some(ni) {
                     pane.selection = explorer.core.selection.SelectionState.single(ni)
@@ -385,7 +746,7 @@ priv fn existing_entry_names(entries: [explorer.core.model.FileEntry]) -> Vec<st
 priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden: bool) -> PaneState needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let norm = explorer.core.nav.normalize_path(path)
     let pane = PaneState {
@@ -394,6 +755,7 @@ priv fn make_pane_at(path: str, sort: explorer.core.model.SortSpec, show_hidden:
         sort,
         selection: explorer.core.selection.SelectionState.empty(),
         git_status: explorer.core.dev_info.GitDirStatus.none(),
+        pending_git_job_id: 0u64,
         folder_sizes: Map.new(),
         error: .None,
         vlist: explorer.ui.file_list.make_vlist(0u64, explorer.ui.tokens.LIST_DEFAULT_VIEW_PT),
@@ -453,7 +815,7 @@ pub fn ShellState.initial() -> ShellState needs {
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
@@ -551,6 +913,17 @@ pub fn ShellState.initial() -> ShellState needs {
         thumbs: [],
         thumbs_to_release: [],
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
+        undo: explorer.core.undo.UndoStack.new(),
+        active_job: .None,
+        job_tick_scheduled: false,
+        pending_file_job_id: 0u64,
+        pending_file_job_kind: .None,
+        pending_file_job_pairs: [],
+        pending_file_job_from_cut_clipboard: false,
+        pending_folder_sizes_job_id: 0u64,
+        pending_folder_sizes_dir: "",
+        pending_folder_sizes_pane: .Primary,
+        pending_folder_sizes_tab_id: 0u64,
     }
     sync_preview(mut state)
     sync_vlists_for_mode(mut state)
@@ -750,7 +1123,7 @@ priv fn selection_summary(pane: PaneState, entries: [explorer.core.model.FileEnt
 priv fn navigate_pane(mut pane: PaneState, raw_path: str, show_hidden: bool) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     explorer.core.nav.push(mut pane.history, norm)
@@ -762,7 +1135,7 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
     explorer.services.WatchService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let norm = explorer.core.nav.normalize_path(raw_path)
     if s.split_view && s.active_pane == .Secondary {
@@ -780,7 +1153,7 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
 priv fn refresh_visible_panes(mut s: ShellState) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
@@ -860,7 +1233,7 @@ priv fn open_row_in_pane(
     explorer.services.WatchService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
         .Primary => {
@@ -957,7 +1330,7 @@ priv fn begin_rename_on_active(mut s: ShellState, mut cmds: ui.Cmds<ShellMsg>) {
 priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<ShellMsg>) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let dir = active_path_of(s)
     if explorer.core.archive.is_archive_path(dir) {
@@ -984,6 +1357,11 @@ priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<Sh
     }
     match created {
         .Ok(()) => {
+            if is_folder {
+                s.undo.push(.CreateDir { path: full.clone() })
+            } else {
+                s.undo.push(.CreateFile { path: full.clone() })
+            }
             reset_search_state(mut s)
             refresh_visible_panes(mut s)
             let side = active_side(s)
@@ -1021,10 +1399,8 @@ priv fn create_new_item(mut s: ShellState, is_folder: bool, mut cmds: ui.Cmds<Sh
 }
 
 priv fn paste_into_active(mut s: ShellState) needs {
-    explorer.services.FsService,
     explorer.services.ShellService,
-    explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let dest_dir = active_path_of(s)
     if explorer.core.archive.is_archive_path(dest_dir) {
@@ -1047,8 +1423,7 @@ priv fn paste_into_active(mut s: ShellState) needs {
         []
     }
     let is_cut = clip.mode == .Cut
-    let count: u64 = 0u64
-    let last_err: Option<explorer.core.model.FsError> = .None
+    let pairs: Vec<(str, str)> = []
     for src in clip.paths {
         let base = explorer.core.nav.folder_name(src)
         let src_parent = explorer.core.nav.parent_path(src) ?? ""
@@ -1062,30 +1437,21 @@ priv fn paste_into_active(mut s: ShellState) needs {
             explorer.core.selection.next_copy_name(base, existing.view_of())
         }
         let dest = explorer.core.nav.join_path(dest_dir, target_name)
-        let res = if is_cut {
-            try explorer.services.FsService.move_entry(src, dest)
-        } else {
-            try explorer.services.FsService.copy_entry(src, dest)
-        }
-        match res {
-            .Ok(()) => {
-                existing.push(target_name)
-                count += 1u64
-            }
-            .Err(err) => {
-                last_err = .Some(move err)
-            }
-        }
+        existing.push(target_name)
+        pairs.push((src.clone(), dest))
     }
-    if is_cut && last_err is .None {
-        s.clipboard = explorer.core.selection.FileClipboard.empty()
-        explorer.services.ShellService.clear_clipboard_files()
+    if pairs.is_empty() {
+        return
     }
-    refresh_visible_panes(mut s)
-    if last_err is .Some(err) {
-        set_feedback(mut s, fs_error_message(err), true)
-    } else if count > 0u64 {
-        set_feedback(mut s, if is_cut { explorer.core.strings.MOVED_STATUS } else { explorer.core.strings.COPIED }, false)
+    let kind: explorer.core.jobs.JobKind = if is_cut { .Move } else { .Copy }
+    let label = if is_cut { explorer.core.strings.JOB_MOVING } else { explorer.core.strings.JOB_COPYING }
+    let jid = explorer.services.JobService.start_file_op(kind, label, pairs.view_of())
+    if jid != 0u64 {
+        s.pending_file_job_id = jid
+        s.pending_file_job_kind = .Some(kind)
+        s.pending_file_job_pairs = move pairs
+        s.pending_file_job_from_cut_clipboard = is_cut
+        s.active_job = explorer.services.JobService.poll_active_progress()
     }
 }
 
@@ -1285,8 +1651,7 @@ priv fn execute_drop(
     copy_mode: bool,
 ) needs {
     explorer.services.FsService,
-    explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     if explorer.core.archive.is_archive_path(target_dir) {
         set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
@@ -1309,8 +1674,7 @@ priv fn execute_drop(
             return
         }
     }
-    let count: u64 = 0u64
-    let last_err: Option<explorer.core.model.FsError> = .None
+    let pairs: Vec<(str, str)> = []
     for src in paths {
         let base = explorer.core.nav.folder_name(src)
         let src_parent = explorer.core.nav.parent_path(src) ?? ""
@@ -1318,31 +1682,23 @@ priv fn execute_drop(
         if !copy_mode && same_dir {
             continue
         }
-        let target_name = if copy_mode {
-            explorer.core.selection.next_copy_name(base, existing.view_of())
-        } else {
-            explorer.core.selection.next_copy_name(base, existing.view_of())
-        }
+        let target_name = explorer.core.selection.next_copy_name(base, existing.view_of())
         let dest = explorer.core.nav.join_path(target_dir, target_name)
-        let res = if copy_mode {
-            try explorer.services.FsService.copy_entry(src, dest)
-        } else {
-            try explorer.services.FsService.move_entry(src, dest)
-        }
-        match res {
-            .Ok(()) => {
-                existing.push(target_name)
-                count += 1u64
-            }
-            .Err(err) => last_err = .Some(move err)
-        }
+        existing.push(target_name)
+        pairs.push((src.clone(), dest))
     }
-    refresh_visible_panes(mut s)
-    if last_err is .Some(err) {
-        set_feedback(mut s, fs_error_message(err), true)
-    } else if count > 0u64 {
-        let verb = if copy_mode { explorer.core.strings.COPIED } else { explorer.core.strings.MOVED_STATUS }
-        set_feedback(mut s, "${verb} ${count}", false)
+    if pairs.is_empty() {
+        return
+    }
+    let kind: explorer.core.jobs.JobKind = if copy_mode { .Copy } else { .Move }
+    let label = if copy_mode { explorer.core.strings.JOB_COPYING } else { explorer.core.strings.JOB_MOVING }
+    let jid = explorer.services.JobService.start_file_op(kind, label, pairs.view_of())
+    if jid != 0u64 {
+        s.pending_file_job_id = jid
+        s.pending_file_job_kind = .Some(kind)
+        s.pending_file_job_pairs = move pairs
+        s.pending_file_job_from_cut_clipboard = false
+        s.active_job = explorer.services.JobService.poll_active_progress()
     }
 }
 
@@ -1793,7 +2149,7 @@ priv fn run_extract(
 ) needs {
     explorer.services.FsService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let dest_dir = if to_subfolder {
         explorer.core.archive.default_extract_folder(arch_file)
@@ -1840,7 +2196,7 @@ priv fn execute_palette_action(
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     match move action {
         .ToggleHidden => {
@@ -1888,17 +2244,13 @@ priv fn execute_palette_action(
         }
         .CalcFolderSizes => {
             s.context_menu = .None
-            if explorer.core.archive.is_archive_path(active_path_of(s)) {
-                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
-            } else {
-                if s.split_view && s.active_pane == .Secondary {
-                    compute_folder_sizes_for_pane(mut s.secondary_pane)
-                } else if s.tabs.len() > 0u64 {
-                    let ix = active_tab_index(s)
-                    compute_folder_sizes_for_pane(mut s.tabs[ix].pane)
-                }
-                set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
-            }
+            start_folder_sizes_for_active(mut s)
+        }
+        .Undo => {
+            perform_undo(mut s)
+        }
+        .Redo => {
+            perform_redo(mut s)
         }
         .ExtractHere => {
             if archive_file_for_extract(s) is .Some(af) {
@@ -2153,6 +2505,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, .CopyPath)
                 v.key(.Char { ch: 120u32 }, ui.Mods { cmd: true }, .CutSelected)
                 v.key(.Char { ch: 118u32 }, ui.Mods { cmd: true }, .Paste)
+                v.key(.Char { ch: 122u32 }, ui.Mods { cmd: true }, .Undo)
+                v.key(.Char { ch: 121u32 }, ui.Mods { cmd: true }, .Redo)
                 v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .NewFolder)
                 v.key(.Char { ch: 117u32 }, ui.Mods { cmd: true, shift: true }, .CalcFolderSizes)
                 v.key(.Delete, ui.Mods {}, .RecycleSelected)
@@ -2368,6 +2722,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 s.status_is_error,
                 git_text,
                 free_text,
+                s.active_job,
+                .CancelActiveJob,
             )
         }
 
@@ -2441,7 +2797,7 @@ pub fn on(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     match move msg {
         .ToggleTheme => {
@@ -3029,6 +3385,7 @@ pub fn on(
                 let to_path = explorer.core.nav.join_path(parent, trimmed)
                 match try explorer.services.FsService.rename_entry(r.from_path, to_path) {
                     .Ok(()) => {
+                        s.undo.push(.Rename { from_path: r.from_path.clone(), to_path: to_path.clone() })
                         refresh_visible_panes(mut s)
                         if s.search_mode == .RecursiveTree && search_active(s) {
                             run_recursive_search(mut s)
@@ -3152,22 +3509,24 @@ pub fn on(
         }
         .ConfirmDeletePermanent => {
             if s.confirm_delete is .Some(confirm) {
-                let last_err: Option<explorer.core.model.FsError> = .None
+                let pairs: Vec<(str, str)> = []
                 for p in confirm.paths {
-                    match try explorer.services.FsService.delete_permanent(p) {
-                        .Ok(()) => ()
-                        .Err(err) => last_err = .Some(move err)
-                    }
+                    pairs.push((p.clone(), ""))
                 }
                 s.confirm_delete = .None
-                refresh_visible_panes(mut s)
-                if s.search_mode == .RecursiveTree && search_active(s) {
-                    run_recursive_search(mut s)
-                }
-                if last_err is .Some(err) {
-                    set_feedback(mut s, fs_error_message(err), true)
-                } else {
-                    set_feedback(mut s, explorer.core.strings.PERMANENTLY_DELETED, false)
+                if !pairs.is_empty() {
+                    let jid = explorer.services.JobService.start_file_op(
+                        .DeletePermanent,
+                        explorer.core.strings.JOB_DELETING,
+                        pairs.view_of(),
+                    )
+                    if jid != 0u64 {
+                        s.pending_file_job_id = jid
+                        s.pending_file_job_kind = .Some(.DeletePermanent)
+                        s.pending_file_job_pairs = []
+                        s.pending_file_job_from_cut_clipboard = false
+                        s.active_job = explorer.services.JobService.poll_active_progress()
+                    }
                 }
             }
         }
@@ -3322,17 +3681,7 @@ pub fn on(
         }
         .CalcFolderSizes => {
             s.context_menu = .None
-            if explorer.core.archive.is_archive_path(active_path_of(s)) {
-                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
-            } else {
-                if s.split_view && s.active_pane == .Secondary {
-                    compute_folder_sizes_for_pane(mut s.secondary_pane)
-                } else if s.tabs.len() > 0u64 {
-                    let ix = active_tab_index(s)
-                    compute_folder_sizes_for_pane(mut s.tabs[ix].pane)
-                }
-                set_feedback(mut s, explorer.core.strings.FOLDER_SIZES_DONE, false)
-            }
+            start_folder_sizes_for_active(mut s)
         }
         .FocusSearch { tree_mode } => {
             s.search_mode = if tree_mode { .RecursiveTree } else { .DirFilter }
@@ -3454,12 +3803,48 @@ pub fn on(
             cmds.after(std.time.millis(350), .WatchTick)
         }
         .ThumbTick => ()
+        .JobTick => {
+            s.job_tick_scheduled = false
+            drain_completed_git_jobs(mut s)
+            drain_completed_folder_sizes(mut s)
+            drain_completed_file_op(mut s)
+            s.active_job = explorer.services.JobService.poll_active_progress()
+        }
+        .CancelActiveJob => {
+            let cancel_id: u64 = match s.active_job {
+                .Some(prog) => prog.job_id,
+                .None => if s.pending_file_job_id != 0u64 { s.pending_file_job_id } else { s.pending_folder_sizes_job_id },
+            }
+            if cancel_id != 0u64 {
+                explorer.services.JobService.cancel_job(cancel_id)
+                if cancel_id == s.pending_folder_sizes_job_id {
+                    s.pending_folder_sizes_job_id = 0u64
+                    s.pending_folder_sizes_dir = ""
+                    set_feedback(mut s, explorer.core.strings.JOB_CANCELLED, false)
+                } else {
+                    drain_completed_file_op(mut s)
+                }
+                s.active_job = explorer.services.JobService.poll_active_progress()
+            }
+        }
+        .Undo => {
+            s.context_menu = .None
+            perform_undo(mut s)
+        }
+        .Redo => {
+            s.context_menu = .None
+            perform_redo(mut s)
+        }
         .Noop => ()
     }
     sync_preview(mut s)
     sync_vlists_for_mode(mut s)
     if sync_thumbnails(mut s) {
         cmds.after(std.time.millis(16), .ThumbTick)
+    }
+    if has_active_jobs(s) && !s.job_tick_scheduled {
+        s.job_tick_scheduled = true
+        cmds.after(std.time.millis(50), .JobTick)
     }
     move cmds
 }

@@ -1338,3 +1338,322 @@ pub layer DevService.MemoryShared(
         std.sync.Shared.with_mutex(fs) { mut d => mem_folder_size(d, dir_path, max_entries) }
     }
 }
+
+/// Pending file operation queued in `MemoryJobState` for deterministic test stepping.
+pub struct PendingFileJob {
+    pub job_id: u64
+    pub kind: explorer.core.jobs.JobKind
+    pub label: str
+    pub pairs: Vec<(str, str)>
+    pub done: u64
+    pub cancelled: bool
+}
+
+/// Pending Git status lookup queued in `MemoryJobState`.
+pub struct PendingGitJob {
+    pub job_id: u64
+    pub dir_path: str
+}
+
+/// Pending folder-size batch queued in `MemoryJobState`.
+pub struct PendingSizeJob {
+    pub job_id: u64
+    pub dir_path: str
+    pub folder_paths: Vec<str>
+    pub max_entries: u64
+    pub done: u64
+    pub cancelled: bool
+}
+
+/// Deterministic in-memory background job state for headless tests.
+pub struct MemoryJobState {
+    pub next_id: u64
+    pub active_file: Option<PendingFileJob>
+    pub completed_file: Option<explorer.core.jobs.JobProgress>
+    pub pending_git: Vec<PendingGitJob>
+    pub completed_git: Vec<explorer.core.jobs.GitJobDone>
+    pub active_size: Option<PendingSizeJob>
+    pub completed_sizes: Option<explorer.core.jobs.FolderSizesJobDone>
+}
+
+priv fn empty_job_state() -> MemoryJobState {
+    MemoryJobState {
+        next_id: 1u64,
+        active_file: .None,
+        completed_file: .None,
+        pending_git: [],
+        completed_git: [],
+        active_size: .None,
+        completed_sizes: .None,
+    }
+}
+
+priv fn release_mem_jobs(move h: std.sync.Shared<std.sync.Mutex<MemoryJobState>>) {
+    std.sync.Shared.release_mutex(move h)
+}
+
+priv fn mem_alloc_job_id(mut st: MemoryJobState) -> u64 {
+    let id = st.next_id
+    st.next_id += 1u64
+    if st.next_id == 0u64 {
+        st.next_id = 1u64
+    }
+    id
+}
+
+priv fn mem_start_file_op(
+    mut st: MemoryJobState,
+    kind: explorer.core.jobs.JobKind,
+    label: str,
+    pairs: [(str, str)],
+) -> u64 {
+    if pairs.is_empty() || st.active_file is .Some(_) {
+        return 0u64
+    }
+    let copied: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    for (s, d) in pairs {
+        let sn = explorer.core.nav.normalize_path(s)
+        let dn = if d.is_empty() { "" } else { explorer.core.nav.normalize_path(d) }
+        copied.push((sn, dn))
+    }
+    let id = mem_alloc_job_id(mut st)
+    st.active_file = .Some(PendingFileJob {
+        job_id: id,
+        kind,
+        label: label.clone(),
+        pairs: move copied,
+        done: 0u64,
+        cancelled: false,
+    })
+    id
+}
+
+priv fn mem_start_git_status(mut st: MemoryJobState, dir_path: str) -> u64 {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return 0u64
+    }
+    let id = mem_alloc_job_id(mut st)
+    st.pending_git.push(PendingGitJob { job_id: id, dir_path: norm })
+    id
+}
+
+priv fn mem_start_folder_sizes(
+    mut st: MemoryJobState,
+    dir_path: str,
+    folder_paths: [str],
+    max_entries: u64,
+) -> u64 {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || folder_paths.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return 0u64
+    }
+    let copied: Vec<str> = Vec.with_capacity(folder_paths.len())
+    for fp in folder_paths {
+        let fn_norm = explorer.core.nav.normalize_path(fp)
+        if !fn_norm.is_empty() {
+            copied.push(fn_norm)
+        }
+    }
+    if copied.is_empty() {
+        return 0u64
+    }
+    let id = mem_alloc_job_id(mut st)
+    st.completed_sizes = .None
+    st.active_size = .Some(PendingSizeJob {
+        job_id: id,
+        dir_path: norm,
+        folder_paths: move copied,
+        max_entries,
+        done: 0u64,
+        cancelled: false,
+    })
+    id
+}
+
+priv fn mem_cancel_job(mut st: MemoryJobState, job_id: u64) {
+    if job_id == 0u64 {
+        return
+    }
+    if st.active_file is .Some(pf) && pf.job_id == job_id {
+        let total = pf.pairs.len()
+        st.completed_file = .Some(explorer.core.jobs.JobProgress {
+            job_id: pf.job_id,
+            kind: pf.kind,
+            label: pf.label.clone(),
+            done: pf.done,
+            total,
+            bytes_done: 0u64,
+            finished: true,
+            cancelled: true,
+            error_code: 0u32,
+        })
+        st.active_file = .None
+    }
+    if st.active_size is .Some(ps) && ps.job_id == job_id {
+        st.active_size = .None
+    }
+    let keep_pending: Vec<PendingGitJob> = []
+    for pg in st.pending_git {
+        if pg.job_id != job_id {
+            keep_pending.push(PendingGitJob {
+                job_id: pg.job_id,
+                dir_path: pg.dir_path.clone(),
+            })
+        }
+    }
+    st.pending_git = move keep_pending
+    let keep_done: Vec<explorer.core.jobs.GitJobDone> = []
+    for cg in st.completed_git {
+        if cg.job_id != job_id {
+            keep_done.push(cg.clone())
+        }
+    }
+    st.completed_git = move keep_done
+}
+
+priv fn mem_poll_active_progress(st: MemoryJobState) -> Option<explorer.core.jobs.JobProgress> {
+    if st.active_file is .Some(pf) {
+        return .Some(explorer.core.jobs.JobProgress {
+            job_id: pf.job_id,
+            kind: pf.kind,
+            label: pf.label.clone(),
+            done: pf.done,
+            total: pf.pairs.len(),
+            bytes_done: 0u64,
+            finished: false,
+            cancelled: pf.cancelled,
+            error_code: 0u32,
+        })
+    }
+    if st.active_size is .Some(ps) {
+        return .Some(explorer.core.jobs.JobProgress {
+            job_id: ps.job_id,
+            kind: .FolderSizes,
+            label: explorer.core.strings.JOB_SIZING,
+            done: ps.done,
+            total: ps.folder_paths.len(),
+            bytes_done: 0u64,
+            finished: false,
+            cancelled: ps.cancelled,
+            error_code: 0u32,
+        })
+    }
+    .None
+}
+
+priv fn mem_take_completed_file_op(mut st: MemoryJobState) -> Option<explorer.core.jobs.JobProgress> {
+    let out = st.completed_file.clone()
+    st.completed_file = .None
+    out
+}
+
+priv fn mem_take_completed_git(mut st: MemoryJobState) -> Option<explorer.core.jobs.GitJobDone> {
+    if st.completed_git.is_empty() {
+        return .None
+    }
+    match (try st.completed_git.remove(0u64)) {
+        .Ok(item) => .Some(move item),
+        .Err(_) => .None,
+    }
+}
+
+priv fn mem_take_completed_folder_sizes(mut st: MemoryJobState) -> Option<explorer.core.jobs.FolderSizesJobDone> {
+    let out = st.completed_sizes.clone()
+    st.completed_sizes = .None
+    out
+}
+
+/// Default standalone in-memory `JobService` for simple headless tests.
+pub layer JobService.Memory: JobService {
+    let state: std.sync.Mutex<MemoryJobState> = std.sync.Mutex.new(empty_job_state())
+
+    fn start_file_op(kind: explorer.core.jobs.JobKind, label: str, pairs: [(str, str)]) -> u64 {
+        state.with { mut st => mem_start_file_op(mut st, kind, label, pairs) }
+    }
+
+    fn start_git_status(dir_path: str) -> u64 {
+        state.with { mut st => mem_start_git_status(mut st, dir_path) }
+    }
+
+    fn start_folder_sizes(dir_path: str, folder_paths: [str], max_entries: u64) -> u64 {
+        state.with { mut st => mem_start_folder_sizes(mut st, dir_path, folder_paths, max_entries) }
+    }
+
+    fn cancel_job(job_id: u64) {
+        state.with { mut st => mem_cancel_job(mut st, job_id) }
+    }
+
+    fn poll_active_progress() -> Option<explorer.core.jobs.JobProgress> {
+        state.with { mut st => mem_poll_active_progress(st) }
+    }
+
+    fn take_completed_file_op() -> Option<explorer.core.jobs.JobProgress> {
+        state.with { mut st => mem_take_completed_file_op(mut st) }
+    }
+
+    fn take_completed_git() -> Option<explorer.core.jobs.GitJobDone> {
+        state.with { mut st => mem_take_completed_git(mut st) }
+    }
+
+    fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
+        state.with { mut st => mem_take_completed_folder_sizes(mut st) }
+    }
+}
+
+/// Shared stateful in-memory `JobService` driven deterministically via `MemoryBackend`.
+pub layer JobService.MemoryShared(
+    move fs: std.sync.Shared<std.sync.Mutex<MemoryFsData>>,
+    move jobs: std.sync.Shared<std.sync.Mutex<MemoryJobState>>,
+): JobService {
+    defer release_mem_fs(move fs)
+    defer release_mem_jobs(move jobs)
+
+    fn start_file_op(kind: explorer.core.jobs.JobKind, label: str, pairs: [(str, str)]) -> u64 {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_start_file_op(mut st, kind, label, pairs)
+        }
+    }
+
+    fn start_git_status(dir_path: str) -> u64 {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_start_git_status(mut st, dir_path)
+        }
+    }
+
+    fn start_folder_sizes(dir_path: str, folder_paths: [str], max_entries: u64) -> u64 {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_start_folder_sizes(mut st, dir_path, folder_paths, max_entries)
+        }
+    }
+
+    fn cancel_job(job_id: u64) {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_cancel_job(mut st, job_id)
+        }
+    }
+
+    fn poll_active_progress() -> Option<explorer.core.jobs.JobProgress> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_poll_active_progress(st)
+        }
+    }
+
+    fn take_completed_file_op() -> Option<explorer.core.jobs.JobProgress> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_take_completed_file_op(mut st)
+        }
+    }
+
+    fn take_completed_git() -> Option<explorer.core.jobs.GitJobDone> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_take_completed_git(mut st)
+        }
+    }
+
+    fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_take_completed_folder_sizes(mut st)
+        }
+    }
+}

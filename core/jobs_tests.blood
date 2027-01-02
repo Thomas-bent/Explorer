@@ -1,0 +1,73 @@
+namespace explorer.core.jobs_tests
+
+test "progress_ratio clamps safely and format_job_status formats calm labels" {
+    assert explorer.core.jobs.progress_ratio(0u64, 0u64) == 0.0
+    assert explorer.core.jobs.progress_ratio(10u64, 4u64) == 1.0
+    let half = explorer.core.jobs.progress_ratio(3u64, 6u64)
+    assert half > 0.49 && half < 0.51
+
+    let copy_p = explorer.core.jobs.JobProgress {
+        job_id: 1u64,
+        kind: .Copy,
+        label: "Copy",
+        done: 3u64,
+        total: 12u64,
+        bytes_done: 1024u64,
+        finished: false,
+        cancelled: false,
+        error_code: 0u32,
+    }
+    assert explorer.core.jobs.format_job_status(copy_p) == "Copying 3/12"
+
+    let move_p = explorer.core.jobs.JobProgress {
+        job_id: 2u64,
+        kind: .Move,
+        label: "Move",
+        done: 1u64,
+        total: 4u64,
+        bytes_done: 0u64,
+        finished: false,
+        cancelled: false,
+        error_code: 0u32,
+    }
+    assert explorer.core.jobs.format_job_status(move_p) == "Moving 1/4"
+
+    let del_p = explorer.core.jobs.JobProgress {
+        job_id: 3u64,
+        kind: .DeletePermanent,
+        label: "Delete",
+        done: 1u64,
+        total: 5u64,
+        bytes_done: 0u64,
+        finished: false,
+        cancelled: false,
+        error_code: 0u32,
+    }
+    assert explorer.core.jobs.format_job_status(del_p) == "Deleting 1/5"
+
+    let sz_p = explorer.core.jobs.JobProgress {
+        job_id: 4u64,
+        kind: .FolderSizes,
+        label: "Sizes",
+        done: 2u64,
+        total: 8u64,
+        bytes_done: 0u64,
+        finished: false,
+        cancelled: false,
+        error_code: 0u32,
+    }
+    assert explorer.core.jobs.format_job_status(sz_p) == "Calculating sizes 2/8"
+
+    let canc_p = explorer.core.jobs.JobProgress {
+        job_id: 5u64,
+        kind: .Copy,
+        label: "Copy",
+        done: 1u64,
+        total: 5u64,
+        bytes_done: 0u64,
+        finished: true,
+        cancelled: true,
+        error_code: 0u32,
+    }
+    assert explorer.core.jobs.format_job_status(canc_p) == "Cancelled"
+}

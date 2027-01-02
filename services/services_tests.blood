@@ -608,3 +608,82 @@ test "live win32 folder_size sums nested files in isolated temp dir" {
         assert !sz.truncated
     }
 }
+
+test "memory job service steps file ops, cancels, completes git and folder sizes" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    provide { FsService.MemoryShared(move fs_a), JobService.MemoryShared(move fs_b, move jobs_a) } {
+        // File copy job with partial step + completion.
+        let src1 = "C:\\Users\\dev\\Documents\\budget.csv"
+        let dst1 = "C:\\Users\\dev\\Documents\\Empty\\budget.csv"
+        let src2 = "C:\\Users\\dev\\Documents\\spec.pdf"
+        let dst2 = "C:\\Users\\dev\\Documents\\Empty\\spec.pdf"
+        let jid = JobService.start_file_op(.Copy, "Copy", [(src1, dst1.clone()), (src2, dst2)])
+        assert jid > 0u64
+        let p0 = JobService.poll_active_progress()
+        assert p0 is .Some(prog) && prog.done == 0u64 && prog.total == 2u64
+
+        let _ = backend.advance_file_job(1u64)
+        let p1 = JobService.poll_active_progress()
+        assert p1 is .Some(prog) && prog.done == 1u64 && prog.total == 2u64
+
+        let _ = backend.complete_file_job()
+        assert JobService.poll_active_progress() == .None
+        let done = JobService.take_completed_file_op()
+        assert done is .Some(prog) && prog.finished && !prog.cancelled && prog.done == 2u64 && prog.error_code == 0u32
+
+        // Cancel a pending delete job.
+        let dj = JobService.start_file_op(.DeletePermanent, "Delete", [(dst1, "")])
+        assert dj > 0u64
+        JobService.cancel_job(dj)
+        let cd = JobService.take_completed_file_op()
+        assert cd is .Some(prog) && prog.finished && prog.cancelled
+
+        // Non-blocking Git status completion.
+        let gj = JobService.start_git_status("C:\\Users\\dev\\Documents\\projects\\explorer")
+        assert gj > 0u64
+        assert JobService.take_completed_git() == .None
+        let _ = backend.complete_next_git_job()
+        let gdone = JobService.take_completed_git()
+        assert gdone is .Some(gd) && gd.job_id == gj && gd.status.in_repo && gd.status.branch == "main"
+
+        // Non-blocking FolderSizes completion.
+        let sj = JobService.start_folder_sizes(
+            "C:\\Users\\dev\\Documents\\projects",
+            ["C:\\Users\\dev\\Documents\\projects\\explorer"],
+            1000u64,
+        )
+        assert sj > 0u64
+        let _ = backend.complete_folder_sizes_job()
+        let sdone = JobService.take_completed_folder_sizes()
+        assert sdone is .Some(sd) && sd.job_id == sj && sd.items.len() == 1u64 && sd.items[0u64].result.bytes == 19496u64
+    }
+}
+
+test "live win32 background copy and folder_sizes workers roundtrip in temp dir" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, FsService.Live, JobService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-jobs-")?
+        defer tmp.close()?
+        let sub = explorer.core.nav.join_path(tmp.path(), "sub")
+        FsService.create_dir(sub)?
+        let src = explorer.core.nav.join_path(sub, "data.txt")
+        let dst = explorer.core.nav.join_path(tmp.path(), "data-copy.txt")
+        explorer.win32.write_file_bytes(src, std.bytes.of_str("hello worker").view_of())?
+
+        let jid = JobService.start_file_op(.Copy, "Copy", [(src, dst.clone())])
+        assert jid > 0u64
+        let _ = explorer.win32.WinFsSys.job_wait_done_raw(2000u32)
+        let completed = JobService.take_completed_file_op()
+        assert completed is .Some(p) && p.finished && !p.cancelled && p.done == 1u64 && p.error_code == 0u32
+        assert explorer.win32.read_file_text(dst) == .Some("hello worker")
+
+        let sj = JobService.start_folder_sizes(tmp.path(), [sub], 1000u64)
+        assert sj > 0u64
+        let _ = explorer.win32.WinFsSys.job_wait_done_raw(2000u32)
+        let sdone = JobService.take_completed_folder_sizes()
+        assert sdone is .Some(sd) && sd.items.len() == 1u64 && sd.items[0u64].result.bytes == 12u64 && sd.items[0u64].result.files == 1u64
+    }
+}

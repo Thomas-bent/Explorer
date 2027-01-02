@@ -8,6 +8,7 @@ pub linear struct MemoryBackend {
     pub watch: std.sync.Shared<std.sync.Mutex<MemoryWatchState>>
     pub chrome: std.sync.Shared<std.sync.Mutex<MemoryChromeLog>>
     pub config: std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>>
+    pub jobs: std.sync.Shared<std.sync.Mutex<MemoryJobState>>
 }
 
 pub fn MemoryBackend.sample() -> MemoryBackend {
@@ -17,6 +18,7 @@ pub fn MemoryBackend.sample() -> MemoryBackend {
         watch: std.sync.Shared.new_mutex(empty_watch_state()),
         chrome: std.sync.Shared.new_mutex(empty_chrome_log()),
         config: std.sync.Shared.new_mutex(explorer.core.config.AppConfig.default()),
+        jobs: std.sync.Shared.new_mutex(empty_job_state()),
     }
 }
 
@@ -40,6 +42,175 @@ pub fn MemoryBackend.config_handle(
     b: MemoryBackend,
 ) -> std.sync.Shared<std.sync.Mutex<explorer.core.config.AppConfig>> {
     std.sync.Shared.share(b.config)
+}
+
+pub fn MemoryBackend.jobs_handle(b: MemoryBackend) -> std.sync.Shared<std.sync.Mutex<MemoryJobState>> {
+    std.sync.Shared.share(b.jobs)
+}
+
+pub fn MemoryBackend.advance_file_job(
+    b: MemoryBackend,
+    max_steps: u64,
+) -> Option<explorer.core.jobs.JobProgress> {
+    let batch: Option<(u64, explorer.core.jobs.JobKind, str, Vec<(str, str)>, u64)> =
+        std.sync.Shared.with_mutex(b.jobs) { mut st =>
+            if st.active_file is .Some(pf) {
+                let total = pf.pairs.len()
+                let rem = if pf.done < total { total - pf.done } else { 0u64 }
+                let take = if max_steps == 0u64 || max_steps > rem { rem } else { max_steps }
+                let slice: Vec<(str, str)> = []
+                for k in 0u64..take {
+                    let (s, d) = pf.pairs[pf.done + k]
+                    slice.push((s.clone(), d.clone()))
+                }
+                .Some((pf.job_id, pf.kind, pf.label.clone(), move slice, pf.done))
+            } else {
+                .None
+            }
+        }
+    let .Some((job_id, kind, label, slice, start_done)) = batch else {
+        return .None
+    }
+    let done = start_done
+    let err_code: u32 = 0u32
+    for (src, dst) in slice {
+        let res: Result<(), explorer.core.model.FsError> = std.sync.Shared.with_mutex(b.fs) { mut d =>
+            match kind {
+                .Copy => try mem_copy_entry(mut d, src, dst),
+                .Move => try mem_move_entry(mut d, src, dst),
+                .DeletePermanent => try mem_delete_permanent(mut d, src),
+                _ => .Ok(()),
+            }
+        }
+        match res {
+            .Ok(_) => done += 1u64,
+            .Err(e) => {
+                err_code = if e.code != 0u32 { e.code } else { 1u32 }
+                break
+            },
+        }
+    }
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        let active_opt = st.active_file
+        if active_opt is .Some(pf) && pf.job_id == job_id {
+            let total = pf.pairs.len()
+            if done >= total || err_code != 0u32 {
+                let prog = explorer.core.jobs.JobProgress {
+                    job_id,
+                    kind,
+                    label,
+                    done,
+                    total,
+                    bytes_done: 0u64,
+                    finished: true,
+                    cancelled: false,
+                    error_code: err_code,
+                }
+                st.completed_file = .Some(prog.clone())
+                st.active_file = .None
+                .Some(prog)
+            } else {
+                let updated = PendingFileJob {
+                    job_id: pf.job_id,
+                    kind: pf.kind,
+                    label: pf.label.clone(),
+                    pairs: pf.pairs.clone(),
+                    done,
+                    cancelled: pf.cancelled,
+                }
+                st.active_file = .Some(move updated)
+                .Some(explorer.core.jobs.JobProgress {
+                    job_id,
+                    kind,
+                    label,
+                    done,
+                    total,
+                    bytes_done: 0u64,
+                    finished: false,
+                    cancelled: false,
+                    error_code: 0u32,
+                })
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn MemoryBackend.complete_file_job(b: MemoryBackend) -> Option<explorer.core.jobs.JobProgress> {
+    b.advance_file_job(0u64)
+}
+
+pub fn MemoryBackend.complete_next_git_job(b: MemoryBackend) -> Option<u64> {
+    let next: Option<PendingGitJob> = std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        if st.pending_git.is_empty() {
+            .None
+        } else {
+            match (try st.pending_git.remove(0u64)) {
+                .Ok(item) => .Some(move item),
+                .Err(_) => .None,
+            }
+        }
+    }
+    let .Some(job) = next else {
+        return .None
+    }
+    let status = mem_git_status(job.dir_path)
+    let id = job.job_id
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.completed_git.push(explorer.core.jobs.GitJobDone {
+            job_id: id,
+            dir_path: job.dir_path,
+            status,
+        })
+    }
+    .Some(id)
+}
+
+pub fn MemoryBackend.complete_all_git_jobs(b: MemoryBackend) {
+    while b.complete_next_git_job() is .Some(_) {}
+}
+
+pub fn MemoryBackend.complete_folder_sizes_job(b: MemoryBackend) -> Option<u64> {
+    let pending: Option<PendingSizeJob> = std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        match st.active_size {
+            .Some(ps) => {
+                let copy = PendingSizeJob {
+                    job_id: ps.job_id,
+                    dir_path: ps.dir_path.clone(),
+                    folder_paths: ps.folder_paths.clone(),
+                    max_entries: ps.max_entries,
+                    done: ps.done,
+                    cancelled: ps.cancelled,
+                }
+                st.active_size = .None
+                .Some(move copy)
+            },
+            .None => .None,
+        }
+    }
+    let .Some(job) = pending else {
+        return .None
+    }
+    let items: Vec<explorer.core.jobs.FolderSizeItem> = []
+    for fp in job.folder_paths {
+        let res = std.sync.Shared.with_mutex(b.fs) { mut d =>
+            mem_folder_size(d, fp, job.max_entries)
+        }
+        items.push(explorer.core.jobs.FolderSizeItem {
+            path: fp.clone(),
+            result: res,
+        })
+    }
+    let id = job.job_id
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.completed_sizes = .Some(explorer.core.jobs.FolderSizesJobDone {
+            job_id: id,
+            dir_path: job.dir_path,
+            items: move items,
+        })
+    }
+    .Some(id)
 }
 
 pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
@@ -83,10 +254,11 @@ pub fn MemoryBackend.revealed_paths(b: MemoryBackend) -> Vec<str> {
 }
 
 pub fn MemoryBackend.close(move b: MemoryBackend) {
-    let MemoryBackend { fs, log, watch, chrome, config } = move b
+    let MemoryBackend { fs, log, watch, chrome, config, jobs } = move b
     release_mem_fs(move fs)
     release_mem_log(move log)
     release_mem_watch(move watch)
     release_mem_chrome(move chrome)
     release_mem_config(move config)
+    release_mem_jobs(move jobs)
 }
