@@ -21,7 +21,7 @@ priv fn route_input_meta(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 0u64, meta)
     let done = false
@@ -58,7 +58,7 @@ priv fn click_node_mods(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -81,7 +81,7 @@ priv fn click_node(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     click_node_mods(mut w, mut s, id, ui.Mods {})
 }
@@ -99,7 +99,7 @@ priv fn right_click_node(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let r = node_rect(w, id)
     let cx = r.x + r.w * 0.5
@@ -124,7 +124,7 @@ priv fn send_key(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     route_input_meta(
         mut w,
@@ -146,7 +146,7 @@ priv fn dispatch(
     explorer.services.ConfigService,
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
-    explorer.services.DevService,
+    explorer.services.JobService,
 } {
     let cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
     let _ = explorer.ui.shell.on(mut s, move msg, move cmds)
@@ -170,7 +170,7 @@ test "shell dual-mode search handles instant dir filter, recursive tree search, 
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -253,7 +253,7 @@ test "shell live watch auto-refreshes pane while preserving selection" {
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         assert s.watch_active
@@ -295,7 +295,7 @@ test "shell command palette opens via Ctrl+K, filters, navigates, toggles split/
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -352,7 +352,7 @@ test "shell multi-selection, file operations, context menu, tabs, and split view
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -426,7 +426,7 @@ test "shell titlebar tabs sync HTCLIENT hit rects, respect caption zone, and lin
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         s.host_handle = 42u64
@@ -517,6 +517,8 @@ test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V past
     let fs_a = backend.fs_handle()
     let fs_b = backend.fs_handle()
     let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -529,7 +531,7 @@ test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V past
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -559,11 +561,16 @@ test "shell system file clipboard syncs Ctrl+C, Ctrl+X, and external Ctrl+V past
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         send_key(mut w, mut s, .Char { ch: 118u32 }, ui.Mods { cmd: true })
+        assert s.active_job is .Some(pj) && !pj.finished
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "README.txt")
 
         // Simulate external Windows Explorer Cut of notes.md; pasting moves it and clears OS clipboard.
         backend.set_external_clipboard_files(.Cut, ["C:\\Users\\dev\\notes.md"])
         dispatch(mut s, .Paste)
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
         assert !fs_has_entry("C:\\Users\\dev", "notes.md")
         assert backend.clipboard_files().is_empty()
@@ -576,6 +583,8 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
     let fs_a = backend.fs_handle()
     let fs_b = backend.fs_handle()
     let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -588,7 +597,7 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         explorer.services.ConfigService.Memory,
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -614,6 +623,8 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
         route_input_meta(mut w, mut s, ui.Input.Up { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 20_000_000u64 })
         assert s.drag is .None
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert fs_has_entry("C:\\Users\\dev\\Documents\\projects\\explorer", "TODO.md")
         assert !fs_has_entry("C:\\Users\\dev\\Documents\\projects", "TODO.md")
 
@@ -640,6 +651,8 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         route_input_meta(mut w, mut s, ui.Input.Down { x: ex, y: ey }, ui.engine.InputMeta { time_ns: t + 1_500_000_000u64 })
         route_input_meta(mut w, mut s, ui.Input.Move { x: dx, y: dy }, ui.engine.InputMeta { mods: ui.Mods { cmd: true }, time_ns: t + 1_510_000_000u64 })
         route_input_meta(mut w, mut s, ui.Input.Up { x: dx, y: dy }, ui.engine.InputMeta { mods: ui.Mods { cmd: true }, time_ns: t + 1_520_000_000u64 })
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert explorer.services.FsService.exists("C:\\Users\\dev\\Downloads\\explorer")
         assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\explorer")
 
@@ -659,6 +672,8 @@ test "shell internal drag and drop moves to folder, copies to sidebar, drops cro
         route_input_meta(mut w, mut s, ui.Input.Down { x: nx, y: ny }, ui.engine.InputMeta { time_ns: t + 2_000_000_000u64 })
         route_input_meta(mut w, mut s, ui.Input.Move { x: sx, y: sy }, ui.engine.InputMeta { time_ns: t + 2_010_000_000u64 })
         route_input_meta(mut w, mut s, ui.Input.Up { x: sx, y: sy }, ui.engine.InputMeta { time_ns: t + 2_020_000_000u64 })
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\Empty\\notes-app")
         assert !explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\projects\\notes-app")
     }
@@ -683,7 +698,7 @@ test "shell Ctrl+H toggles hidden files visibility, preserves dimmed style, and 
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -731,6 +746,8 @@ test "shell pin and unpin Quick access folders, drag onto pinned row, and lint c
     let fs_a = backend.fs_handle()
     let fs_b = backend.fs_handle()
     let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -744,7 +761,7 @@ test "shell pin and unpin Quick access folders, drag onto pinned row, and lint c
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -778,6 +795,8 @@ test "shell pin and unpin Quick access folders, drag onto pinned row, and lint c
         route_input_meta(mut w, mut s, ui.Input.Down { x: notes_rect.x + 40.0, y: notes_rect.y + 16.0 }, ui.engine.InputMeta { time_ns: t })
         route_input_meta(mut w, mut s, ui.Input.Move { x: pin0_rect.x + 40.0, y: pin0_rect.y + 14.0 }, ui.engine.InputMeta { time_ns: t + 10_000_000u64 })
         route_input_meta(mut w, mut s, ui.Input.Up { x: pin0_rect.x + 40.0, y: pin0_rect.y + 14.0 }, ui.engine.InputMeta { time_ns: t + 20_000_000u64 })
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
         assert explorer.services.FsService.exists("C:\\Users\\dev\\Documents\\Empty\\notes-app")
 
         // Click inline `x` unpin button on pinned row 0.
@@ -807,7 +826,7 @@ test "shell persists theme, tabs, split view, sort, hidden files, and pinned fol
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s1 = explorer.ui.shell.ShellState.initial()
         dispatch(mut s1, .ToggleTheme)
@@ -851,7 +870,7 @@ test "shell Windows shell actions dispatch to ShellService and Alt+Enter opens P
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -903,7 +922,7 @@ test "shell draggable column resize clamps bounds, persists across restart, rese
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.Memory,
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -963,7 +982,7 @@ test "shell preview pane toggles via Alt+P, persists, previews text/folder/image
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.Memory,
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         // Add a sample PNG file to Empty so we can verify image preview too.
         explorer.services.FsService.create_file("C:\\Users\\dev\\Documents\\Empty\\sample.png") ?? ()
@@ -1037,7 +1056,7 @@ test "shell browses virtual zip archive, previews nested file, enforces read-onl
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.MemoryShared(move fs_arc),
-        explorer.services.DevService.Memory,
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -1109,7 +1128,8 @@ test "shell displays Git status badges, branch status bar, and calculates folder
     let fs_c = backend.fs_handle()
     let fs_p = backend.fs_handle()
     let fs_arc = backend.fs_handle()
-    let fs_dev = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -1123,7 +1143,7 @@ test "shell displays Git status badges, branch status bar, and calculates folder
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.MemoryShared(move fs_arc),
-        explorer.services.DevService.MemoryShared(move fs_dev),
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -1132,11 +1152,16 @@ test "shell displays Git status badges, branch status bar, and calculates folder
         let text = ui.OutlineText {}
 
         // Initial dir `projects` is not a git repo.
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
         assert !s.tabs[0u64].pane.git_status.in_repo
 
-        // Ctrl+Shift+U calculates recursive folder sizes in `projects`.
+        // Ctrl+Shift+U starts background recursive folder size job in `projects`.
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         send_key(mut w, mut s, .Char { ch: 117u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.active_job is .Some(jp) && !jp.finished
+        let _ = backend.complete_folder_sizes_job()
+        dispatch(mut s, .JobTick)
         let exp_key = explorer.ui.file_list.lower_key("C:\\Users\\dev\\Documents\\projects\\explorer")
         let exp_sz = s.tabs[0u64].pane.folder_sizes.get_cloned(exp_key)
         assert exp_sz is .Some(res) && res.bytes > 0u64 && res.files > 0u64
@@ -1145,6 +1170,10 @@ test "shell displays Git status badges, branch status bar, and calculates folder
 
         // Navigate into sample git repo `C:\Users\dev\Documents\projects\explorer`.
         dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        // Non-blocking: git status arrives asynchronously after worker completion + JobTick.
+        assert !s.tabs[0u64].pane.git_status.in_repo
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
         assert s.tabs[0u64].pane.git_status.in_repo
         assert s.tabs[0u64].pane.git_status.branch == "main"
         assert s.tabs[0u64].pane.git_status.badge_for("main.blood") == .Modified
@@ -1166,7 +1195,6 @@ test "shell Grid View toggles via Ctrl+Shift+2/1, persists, navigates 2D with ar
     let fs_c = backend.fs_handle()
     let fs_p = backend.fs_handle()
     let fs_arc = backend.fs_handle()
-    let fs_dev = backend.fs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -1180,7 +1208,7 @@ test "shell Grid View toggles via Ctrl+Shift+2/1, persists, navigates 2D with ar
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.MemoryShared(move fs_arc),
-        explorer.services.DevService.MemoryShared(move fs_dev),
+        explorer.services.JobService.Memory,
     } {
         let s = explorer.ui.shell.ShellState.initial()
         let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
@@ -1264,7 +1292,6 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
     let fs_c = backend.fs_handle()
     let fs_p = backend.fs_handle()
     let fs_arc = backend.fs_handle()
-    let fs_dev = backend.fs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -1278,7 +1305,7 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.MemoryShared(move fs_arc),
-        explorer.services.DevService.MemoryShared(move fs_dev),
+        explorer.services.JobService.Memory,
     } {
         // 1. Long nested path collapses breadcrumbs into `...` with 0 layout lint findings.
         let deep = "C:\\Users\\dev\\Documents\\Benutzerdefinierte Office-Vorlagen"
@@ -1345,5 +1372,192 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         let before_scroll = s.thumbs.len()
         dispatch(mut s, .ScrollList { pane: .Primary, dy: 800.0 })
         assert s.thumbs.len() > before_scroll
+    }
+}
+
+test "shell background jobs discard stale git/size results, render progress bar and cancel in Dark and Light, and stop polling when idle" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // 1. Stale Git status discard: navigate into git repo, then immediately to Downloads before job finishes.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        assert !s.tabs[0u64].pane.git_status.in_repo
+        assert !explorer.ui.shell.has_active_jobs(s)
+
+        // 2. Stale folder sizes discard: trigger sizing in `projects`, navigate away before completion.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects" })
+        dispatch(mut s, .CalcFolderSizes)
+        assert s.active_job is .Some(szp) && !szp.finished
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
+        let _ = backend.complete_folder_sizes_job()
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        assert s.tabs[0u64].pane.folder_sizes.is_empty()
+
+        // 3. Background Copy progress bar + lint == 0 in Dark & Light + Cancel button.
+        backend.set_external_clipboard_files(.Copy, ["C:\\README.txt", "C:\\Users\\dev\\notes.md"])
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        dispatch(mut s, .Paste)
+        let _ = backend.advance_file_job(1u64)
+        dispatch(mut s, .JobTick)
+        assert s.active_job is .Some(prog) && prog.done == 1u64 && prog.total == 2u64 && !prog.finished
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let job_row_id = ui.key("win_stack").child("root").child("status_bar").child("status_row").child("job_progress")
+        assert w.slab.shown.find(job_row_id) is .Some(_)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        dispatch(mut s, .ToggleTheme)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // Click Cancel button in status bar.
+        let cancel_btn_id = job_row_id.child("btn_cancel_job")
+        click_node(mut w, mut s, cancel_btn_id)
+        assert s.active_job is .None
+        assert s.pending_file_job_id == 0u64
+        assert s.status_message == explorer.core.strings.JOB_CANCELLED
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        assert !explorer.ui.shell.has_active_jobs(s)
+
+        // 4. Background DeletePermanent completes via JobTick and removes entry.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "README.txt")
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 0u64, mods: ui.Mods {} })
+        dispatch(mut s, .RequestDeletePermanent)
+        assert s.confirm_delete is .Some(_)
+        dispatch(mut s, .ConfirmDeletePermanent)
+        assert s.active_job is .Some(dp) && dp.kind == .DeletePermanent
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "README.txt")
+        assert s.status_message == explorer.core.strings.PERMANENTLY_DELETED
+        backend.complete_all_git_jobs()
+        dispatch(mut s, .JobTick)
+        assert !explorer.ui.shell.has_active_jobs(s)
+    }
+}
+
+test "shell Ctrl+Z and Ctrl+Y Undo/Redo cover Rename, MoveBatch, NewFolder, NewFile, conflicts, palette, and empty stack" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        // 1. Empty undo/redo shows calm feedback.
+        send_key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true })
+        assert s.status_message == explorer.core.strings.NOTHING_TO_UNDO
+        send_key(mut w, mut s, .Char { ch: 121u32 }, ui.Mods { cmd: true })
+        assert s.status_message == explorer.core.strings.NOTHING_TO_REDO
+
+        // 2. New folder -> Ctrl+Z deletes it -> Ctrl+Y recreates it.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        dispatch(mut s, .NewFolder)
+        dispatch(mut s, .CancelRename)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New folder")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true })
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New folder")
+        assert s.status_message == explorer.core.strings.UNDONE_STATUS
+        send_key(mut w, mut s, .Char { ch: 121u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New folder")
+        assert s.status_message == explorer.core.strings.REDONE_STATUS
+
+        // 3. New file -> Rename -> Undo Rename -> Undo CreateFile -> Redo CreateFile -> Redo Rename.
+        dispatch(mut s, .NewFile)
+        dispatch(mut s, .RenameDraftChanged { value: "draft.md" })
+        dispatch(mut s, .CommitRename)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "draft.md")
+        send_key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New file.txt")
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "draft.md")
+        send_key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true })
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New file.txt")
+        send_key(mut w, mut s, .Char { ch: 121u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "New file.txt")
+        send_key(mut w, mut s, .Char { ch: 121u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "draft.md")
+
+        // 4. Cut+Paste MoveBatch -> Undo via Command Palette -> Redo via Ctrl+Y -> Conflict protection.
+        backend.set_external_clipboard_files(.Cut, ["C:\\Users\\dev\\notes.md"])
+        dispatch(mut s, .Paste)
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
+        assert !fs_has_entry("C:\\Users\\dev", "notes.md")
+
+        // Conflict guard: if a newer `notes.md` exists at origin, Undo MoveBatch refuses to overwrite it!
+        explorer.services.FsService.create_file("C:\\Users\\dev\\notes.md") ?? ()
+        dispatch(mut s, .OpenPalette)
+        dispatch(mut s, .PaletteQueryChanged { value: "undo" })
+        dispatch(mut s, .PaletteExecute { index: 0u64 })
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.ALREADY_EXISTS
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
+
+        // Remove conflicting file and Undo MoveBatch succeeds via palette; Redo via Ctrl+Y moves it back.
+        explorer.services.FsService.delete_permanent("C:\\Users\\dev\\notes.md") ?? ()
+        dispatch(mut s, .Undo)
+        assert fs_has_entry("C:\\Users\\dev", "notes.md")
+        assert !fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
+        dispatch(mut s, .Redo)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "notes.md")
+        assert !fs_has_entry("C:\\Users\\dev", "notes.md")
     }
 }

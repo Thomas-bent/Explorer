@@ -11,6 +11,8 @@ pub fn draw_status_bar<Msg>(
     feedback_is_error: bool,
     git_status_text: str,
     free_space_text: str,
+    active_job: Option<explorer.core.jobs.JobProgress>,
+    move on_cancel_job: Msg,
 ) {
     let chrome_st = v.style(explorer.ui.tokens.style_chrome(p))
     let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
@@ -18,6 +20,9 @@ pub fn draw_status_bar<Msg>(
     let git_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_mono_preview()))
     let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption()))
     let theme_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
+    let job_track_st = v.style(explorer.ui.tokens.style_job_track(p))
+    let job_fill_st = v.style(explorer.ui.tokens.style_job_fill(p))
+    let job_cancel_st = v.style(explorer.ui.tokens.style_job_cancel(p))
     let fb_st = if feedback_is_error {
         v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_caption_medium()))
     } else {
@@ -38,7 +43,57 @@ pub fn draw_status_bar<Msg>(
             v.text("items_count", "${item_count} ${explorer.core.strings.STATUS_ITEMS}", meta_st)
             v.rect("sep_sel", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
             v.text("selected_count", selected_label, meta_st)
-            if !feedback_text.is_empty() {
+            if active_job is .Some(prog) && !prog.finished {
+                let ratio = explorer.core.jobs.progress_ratio(prog.done, prog.total)
+                let fill_w = explorer.ui.tokens.JOB_BAR_W * ratio
+                v.rect("sep_job", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
+                v.row(
+                    "job_progress",
+                    ui.Box {
+                        h: ui.Sizing.fixed(20.0),
+                        gap: explorer.ui.tokens.SPACE_2,
+                        align: .Center,
+                    },
+                ) { mut v =>
+                    v.row(
+                        "job_track",
+                        ui.Box {
+                            w: ui.Sizing.fixed(explorer.ui.tokens.JOB_BAR_W),
+                            h: ui.Sizing.fixed(explorer.ui.tokens.JOB_BAR_H),
+                            align: .Center,
+                            justify: .Start,
+                            style: job_track_st,
+                        },
+                    ) { mut v =>
+                        if fill_w >= 1.0 {
+                            let clamped = if fill_w > explorer.ui.tokens.JOB_BAR_W { explorer.ui.tokens.JOB_BAR_W } else { fill_w }
+                            v.rect(
+                                "job_fill",
+                                ui.Box {
+                                    w: ui.Sizing.fixed(clamped),
+                                    h: ui.Sizing.fixed(explorer.ui.tokens.JOB_BAR_H),
+                                    style: job_fill_st,
+                                },
+                            )
+                        }
+                    }
+                    v.text("job_label", explorer.core.jobs.format_job_status(prog), meta_st)
+                    v.row(
+                        "btn_cancel_job",
+                        ui.Box {
+                            w: .Hug,
+                            h: ui.Sizing.fixed(20.0),
+                            align: .Center,
+                            justify: .Center,
+                            style: job_cancel_st,
+                            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                        },
+                    ) { mut v =>
+                        v.on_click(move on_cancel_job)
+                        v.text("lbl", explorer.core.strings.CANCEL_JOB, theme_st)
+                    }
+                }
+            } else if !feedback_text.is_empty() {
                 v.rect("sep_fb", ui.Box { w: ui.Sizing.fixed(1.0), h: ui.Sizing.fixed(12.0), style: hairline_st })
                 v.text("feedback", feedback_text, fb_st)
             }

@@ -22,6 +22,8 @@ pub enum UiPaletteAction {
     ExtractHere
     ExtractToFolder
     CalcFolderSizes
+    Undo
+    Redo
 }
 
 /// One UI command palette row.
@@ -112,6 +114,16 @@ pub fn build_ui_palette_items(
         label: explorer.core.strings.CALC_FOLDER_SIZES,
         hint: "Ctrl+Shift+U",
         action: .CalcFolderSizes,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.UNDO,
+        hint: "Ctrl+Z",
+        action: .Undo,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.REDO,
+        hint: "Ctrl+Y",
+        action: .Redo,
     })
     out
 }

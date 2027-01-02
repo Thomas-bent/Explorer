@@ -1,0 +1,85 @@
+namespace explorer.core.jobs
+
+/// Classification of non-blocking background worker jobs.
+@derive(Copy, Eq, Show)
+pub enum JobKind {
+    Copy
+    Move
+    DeletePermanent
+    GitStatus
+    FolderSizes
+}
+
+/// Snapshot of a background job's progress or completion state.
+@derive(Eq, Show)
+pub struct JobProgress {
+    pub job_id: u64
+    pub kind: JobKind
+    pub label: str
+    pub done: u64
+    pub total: u64
+    pub bytes_done: u64
+    pub finished: bool
+    pub cancelled: bool
+    pub error_code: u32
+}
+
+/// Completed background Git status lookup for a single directory.
+@derive(Eq, Show)
+pub struct GitJobDone {
+    pub job_id: u64
+    pub dir_path: str
+    pub status: explorer.core.dev_info.GitDirStatus
+}
+
+/// Computed folder size result for a single child directory.
+@derive(Eq, Show)
+pub struct FolderSizeItem {
+    pub path: str
+    pub result: explorer.core.dev_info.FolderSizeResult
+}
+
+/// Completed background folder size batch for a displayed directory.
+@derive(Eq, Show)
+pub struct FolderSizesJobDone {
+    pub job_id: u64
+    pub dir_path: str
+    pub items: Vec<FolderSizeItem>
+}
+
+/// Returns completion progress ratio clamped to `[0.0, 1.0]`.
+pub fn progress_ratio(done: u64, total: u64) -> f32 {
+    if total == 0u64 {
+        return 0.0
+    }
+    if done >= total {
+        return 1.0
+    }
+    let r = done.to_f64() / total.to_f64()
+    if r < 0.0 {
+        0.0
+    } else if r > 1.0 {
+        1.0
+    } else {
+        r.to_f32()
+    }
+}
+
+/// Formats a compact, calm status-bar label for a running or finished job.
+pub fn format_job_status(p: JobProgress) -> str {
+    if p.cancelled {
+        return explorer.core.strings.JOB_CANCELLED
+    }
+    let verb = match p.kind {
+        .Copy => explorer.core.strings.JOB_COPYING,
+        .Move => explorer.core.strings.JOB_MOVING,
+        .DeletePermanent => explorer.core.strings.JOB_DELETING,
+        .FolderSizes => explorer.core.strings.JOB_SIZING,
+        .GitStatus => "Checking git",
+    }
+    if p.total > 0u64 {
+        "$verb ${p.done}/${p.total}"
+    } else {
+        verb
+    }
+}

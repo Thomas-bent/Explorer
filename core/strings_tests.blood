@@ -141,12 +141,24 @@ priv fn all_strings() -> Vec<str> {
         VIEW_DETAILS,
         VIEW_GRID,
         TOGGLE_VIEW_MODE,
+        UNDO,
+        REDO,
+        UNDONE_STATUS,
+        REDONE_STATUS,
+        NOTHING_TO_UNDO,
+        NOTHING_TO_REDO,
+        CANCEL_JOB,
+        JOB_CANCELLED,
+        JOB_COPYING,
+        JOB_MOVING,
+        JOB_DELETING,
+        JOB_SIZING,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 123
+    assert entries.len() == 135
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

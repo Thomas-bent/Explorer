@@ -1,0 +1,48 @@
+namespace explorer.services
+
+/// Service boundary for non-blocking background file operations, Git status, and folder sizes.
+pub service JobService {
+    fn start_file_op(kind: explorer.core.jobs.JobKind, label: str, pairs: [(str, str)]) -> u64
+    fn start_git_status(dir_path: str) -> u64
+    fn start_folder_sizes(dir_path: str, folder_paths: [str], max_entries: u64) -> u64
+    fn cancel_job(job_id: u64)
+    fn poll_active_progress() -> Option<explorer.core.jobs.JobProgress>
+    fn take_completed_file_op() -> Option<explorer.core.jobs.JobProgress>
+    fn take_completed_git() -> Option<explorer.core.jobs.GitJobDone>
+    fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone>
+}
+
+/// Live Windows background worker layer backed by `explorer.win32.WinFsSys`.
+pub layer JobService.Live: JobService needs { explorer.win32.WinFsSys } {
+    fn start_file_op(kind: explorer.core.jobs.JobKind, label: str, pairs: [(str, str)]) -> u64 {
+        explorer.win32.job_start_file_op(kind, label, pairs)
+    }
+
+    fn start_git_status(dir_path: str) -> u64 {
+        explorer.win32.job_start_git_status(dir_path)
+    }
+
+    fn start_folder_sizes(dir_path: str, folder_paths: [str], max_entries: u64) -> u64 {
+        explorer.win32.job_start_folder_sizes(dir_path, folder_paths, max_entries)
+    }
+
+    fn cancel_job(job_id: u64) {
+        explorer.win32.job_cancel(job_id)
+    }
+
+    fn poll_active_progress() -> Option<explorer.core.jobs.JobProgress> {
+        explorer.win32.job_poll_progress()
+    }
+
+    fn take_completed_file_op() -> Option<explorer.core.jobs.JobProgress> {
+        explorer.win32.job_take_completed_file_op()
+    }
+
+    fn take_completed_git() -> Option<explorer.core.jobs.GitJobDone> {
+        explorer.win32.job_take_completed_git()
+    }
+
+    fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
+        explorer.win32.job_take_completed_folder_sizes()
+    }
+}

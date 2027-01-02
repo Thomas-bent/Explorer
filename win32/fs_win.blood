@@ -61,6 +61,15 @@ pub extern service WinFsSys {
     ) -> i32 = "explorer_win_shell_thumbnail"
     fn write_file_bytes_raw(path: [u8], data: [u8], mut out_err: u32) -> i32 = "explorer_win_write_file_bytes"
     fn run_git_status_raw(repo: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_run_git_status"
+    fn job_start_file_op_raw(kind: u32, label: [u8], packed: [u8]) -> u64 = "explorer_win_job_start_file_op"
+    fn job_start_git_status_raw(dir: [u8]) -> u64 = "explorer_win_job_start_git_status"
+    fn job_start_folder_sizes_raw(dir: [u8], packed_folders: [u8], max_entries: u64) -> u64 = "explorer_win_job_start_folder_sizes"
+    fn job_cancel_raw(job_id: u64) = "explorer_win_job_cancel"
+    fn job_poll_progress_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_poll_progress"
+    fn job_take_completed_file_op_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_file_op"
+    fn job_take_completed_git_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_git"
+    fn job_take_completed_folder_sizes_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_folder_sizes"
+    fn job_wait_done_raw(timeout_ms: u32) -> i32 = "explorer_win_job_wait_done"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

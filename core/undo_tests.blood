@@ -1,0 +1,52 @@
+namespace explorer.core.undo_tests
+
+test "undo stack push, redo invalidation, cap eviction, and roundtrip" {
+    let s = explorer.core.undo.UndoStack.new()
+    assert !s.can_undo()
+    assert !s.can_redo()
+    assert s.pop_undo() == .None
+    assert s.pop_redo() == .None
+
+    // Push 65 entries to verify default max_len (64) evicts the oldest entry.
+    for i in 0u64..65u64 {
+        s.push(.CreateDir { path: "C:\\dir\\$i" })
+    }
+    assert s.undo.len() == 64u64
+    assert s.undo[0u64] == .CreateDir { path: "C:\\dir\\1" }
+
+    s.push(.CreateFile { path: "C:\\b.txt" })
+    s.push(.Rename { from_path: "C:\\old", to_path: "C:\\new" })
+    let pairs: Vec<(str, str)> = [("C:\\src\\x", "C:\\dst\\x")]
+    s.push(.MoveBatch { pairs: move pairs })
+    assert s.undo.len() == 64u64
+
+    // Undo -> redo -> undo roundtrip.
+    let .Some(op1) = s.pop_undo() else {
+        assert false
+        return
+    }
+    assert op1 is .MoveBatch { .. }
+    s.push_redo(move op1)
+    assert s.can_redo()
+
+    let .Some(op2) = s.pop_undo() else {
+        assert false
+        return
+    }
+    assert op2 == .Rename { from_path: "C:\\old", to_path: "C:\\new" }
+    s.push_redo(move op2)
+    assert s.redo.len() == 2u64
+
+    // Redo pops last undone (Rename) and pushes back without clearing remaining redo.
+    let .Some(redone) = s.pop_redo() else {
+        assert false
+        return
+    }
+    assert redone == .Rename { from_path: "C:\\old", to_path: "C:\\new" }
+    s.push_undo_only(move redone)
+    assert s.can_redo()
+
+    // Pushing a new user edit invalidates redo history.
+    s.push(.CreateDir { path: "C:\\fresh" })
+    assert !s.can_redo()
+}

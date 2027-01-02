@@ -1,0 +1,292 @@
+namespace explorer.win32
+
+priv fn push_u32_le_bytes(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    buf.push_byte(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn decode_job_kind(v: u32) -> explorer.core.jobs.JobKind {
+    match v {
+        0u32 => .Copy,
+        1u32 => .Move,
+        2u32 => .DeletePermanent,
+        3u32 => .GitStatus,
+        4u32 => .FolderSizes,
+        _ => .Copy,
+    }
+}
+
+priv fn encode_job_kind(k: explorer.core.jobs.JobKind) -> u32 {
+    match k {
+        .Copy => 0u32,
+        .Move => 1u32,
+        .DeletePermanent => 2u32,
+        .GitStatus => 3u32,
+        .FolderSizes => 4u32,
+    }
+}
+
+priv fn read_u32_le_at(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8)
+        | (buf[off + 2u64].to_u32() << 16)
+        | (buf[off + 3u64].to_u32() << 24)
+}
+
+priv fn read_u64_le_at(buf: [u8], off: u64) -> u64 {
+    let lo = read_u32_le_at(buf, off).to_u64()
+    let hi = read_u32_le_at(buf, off + 4u64).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn unpack_progress(buf: [u8], out_len: u64) -> Option<explorer.core.jobs.JobProgress> {
+    if out_len < 16u64 || out_len > buf.len() {
+        return .None
+    }
+    let job_id = read_u64_le_at(buf, 0u64)
+    let kind = decode_job_kind(read_u32_le_at(buf, 8u64))
+    let label_len = read_u32_le_at(buf, 12u64).to_u64()
+    if 16u64 + label_len + 36u64 > out_len {
+        return .None
+    }
+    let label = std.text.from_utf8_slice(buf[16u64..(16u64 + label_len)]) ?? ""
+    let p = 16u64 + label_len
+    let done = read_u64_le_at(buf, p)
+    let total = read_u64_le_at(buf, p + 8u64)
+    let bytes_done = read_u64_le_at(buf, p + 16u64)
+    let finished = read_u32_le_at(buf, p + 24u64) != 0u32
+    let cancelled = read_u32_le_at(buf, p + 28u64) != 0u32
+    let error_code = read_u32_le_at(buf, p + 32u64)
+    .Some(explorer.core.jobs.JobProgress {
+        job_id,
+        kind,
+        label,
+        done,
+        total,
+        bytes_done,
+        finished,
+        cancelled,
+        error_code,
+    })
+}
+
+/// Launches a non-blocking Win32 background Copy/Move/DeletePermanent job.
+/// Returns a monotonic `job_id > 0`, or `0` if the file worker slot is busy or invalid.
+pub fn job_start_file_op(
+    kind: explorer.core.jobs.JobKind,
+    label: str,
+    pairs: [(str, str)],
+) -> u64 needs { WinFsSys } {
+    if pairs.is_empty() {
+        return 0u64
+    }
+    let packed = std.bytes.Bytes.with_capacity(pairs.len() * 64u64)
+    for (src, dst) in pairs {
+        let sn = explorer.core.nav.normalize_path(src)
+        let dn = if dst.is_empty() { "" } else { explorer.core.nav.normalize_path(dst) }
+        let sb = std.bytes.of_str(sn)
+        let db = std.bytes.of_str(dn)
+        push_u32_le_bytes(mut packed, sb.len().to_u32())
+        for i in 0u64..sb.len() {
+            packed.push_byte(sb[i])
+        }
+        push_u32_le_bytes(mut packed, db.len().to_u32())
+        for i in 0u64..db.len() {
+            packed.push_byte(db[i])
+        }
+    }
+    let label_b = std.bytes.of_str(label)
+    WinFsSys.job_start_file_op_raw(
+        encode_job_kind(kind),
+        label_b.view_of(),
+        packed.view_of(),
+    )
+}
+
+/// Launches a non-blocking background Git status lookup for `dir_path`.
+pub fn job_start_git_status(dir_path: str) -> u64 needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return 0u64
+    }
+    let db = std.bytes.of_str(norm)
+    WinFsSys.job_start_git_status_raw(db.view_of())
+}
+
+/// Launches a non-blocking background recursive folder size job.
+pub fn job_start_folder_sizes(
+    dir_path: str,
+    folder_paths: [str],
+    max_entries: u64,
+) -> u64 needs { WinFsSys } {
+    let norm = explorer.core.nav.normalize_path(dir_path)
+    if norm.is_empty() || folder_paths.is_empty() || explorer.core.archive.is_archive_path(norm) {
+        return 0u64
+    }
+    let packed = std.bytes.Bytes.with_capacity(folder_paths.len() * 48u64)
+    for fp in folder_paths {
+        let fn_norm = explorer.core.nav.normalize_path(fp)
+        if fn_norm.is_empty() {
+            continue
+        }
+        let fb = std.bytes.of_str(fn_norm)
+        push_u32_le_bytes(mut packed, fb.len().to_u32())
+        for i in 0u64..fb.len() {
+            packed.push_byte(fb[i])
+        }
+    }
+    if packed.len() == 0u64 {
+        return 0u64
+    }
+    let dir_b = std.bytes.of_str(norm)
+    WinFsSys.job_start_folder_sizes_raw(dir_b.view_of(), packed.view_of(), max_entries)
+}
+
+/// Requests cooperative cancellation for `job_id`.
+pub fn job_cancel(job_id: u64) needs { WinFsSys } {
+    if job_id != 0u64 {
+        WinFsSys.job_cancel_raw(job_id)
+    }
+}
+
+/// Non-blocking poll for active File Op or Folder Sizes progress.
+pub fn job_poll_progress() -> Option<explorer.core.jobs.JobProgress> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = WinFsSys.job_poll_progress_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc != 0 {
+        return .None
+    }
+    unpack_progress(buf.view_of(), out_len)
+}
+
+/// Non-blocking take of completed File Op progress.
+pub fn job_take_completed_file_op() -> Option<explorer.core.jobs.JobProgress> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = WinFsSys.job_take_completed_file_op_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc != 0 {
+        return .None
+    }
+    unpack_progress(buf.view_of(), out_len)
+}
+
+/// Non-blocking take of completed Git status job result.
+pub fn job_take_completed_git() -> Option<explorer.core.jobs.GitJobDone> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = WinFsSys.job_take_completed_git_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc == 2 {
+        buf = Vec.filled(out_len + 64u64, 0u8)
+        rc = WinFsSys.job_take_completed_git_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    }
+    if rc != 0 || out_len < 16u64 {
+        return .None
+    }
+    let v = buf.view_of()
+    let pos: u64 = 0u64
+    let job_id = read_u64_le_at(v, pos)
+    pos += 8u64
+    let in_repo = read_u32_le_at(v, pos) != 0u32
+    pos += 4u64
+
+    if pos + 4u64 > out_len { return .None }
+    let dlen = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+    if pos + dlen > out_len { return .None }
+    let dir_path = std.text.from_utf8_slice(v[pos..(pos + dlen)]) ?? ""
+    pos += dlen
+
+    if pos + 4u64 > out_len { return .None }
+    let rlen = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+    if pos + rlen > out_len { return .None }
+    let repo_root = std.text.from_utf8_slice(v[pos..(pos + rlen)]) ?? ""
+    pos += rlen
+
+    if pos + 4u64 > out_len { return .None }
+    let hlen = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+    if pos + hlen > out_len { return .None }
+    let head_text = std.text.from_utf8_slice(v[pos..(pos + hlen)]) ?? ""
+    pos += hlen
+
+    if pos + 4u64 > out_len { return .None }
+    let plen = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+    if pos + plen > out_len { return .None }
+    let porcelain = std.text.from_utf8_slice(v[pos..(pos + plen)]) ?? ""
+
+    let status = if in_repo && !repo_root.is_empty() {
+        let branch = explorer.core.dev_info.parse_git_head_branch(head_text)
+        let (badges, dirty_count) = explorer.core.dev_info.parse_git_porcelain_for_dir(
+            porcelain,
+            repo_root,
+            dir_path,
+        )
+        explorer.core.dev_info.GitDirStatus {
+            in_repo: true,
+            repo_root,
+            branch,
+            badges,
+            dirty_count,
+        }
+    } else {
+        explorer.core.dev_info.GitDirStatus.none()
+    }
+    .Some(explorer.core.jobs.GitJobDone {
+        job_id,
+        dir_path,
+        status,
+    })
+}
+
+/// Non-blocking take of completed Folder Sizes job result.
+pub fn job_take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> needs { WinFsSys } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc = WinFsSys.job_take_completed_folder_sizes_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    if rc == 2 {
+        buf = Vec.filled(out_len + 64u64, 0u8)
+        rc = WinFsSys.job_take_completed_folder_sizes_raw(mut buf.items.slice_mut(0, buf.len()), mut out_len)
+    }
+    if rc != 0 || out_len < 16u64 {
+        return .None
+    }
+    let v = buf.view_of()
+    let pos: u64 = 0u64
+    let job_id = read_u64_le_at(v, pos)
+    pos += 8u64
+    let dlen = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+    if pos + dlen + 4u64 > out_len { return .None }
+    let dir_path = std.text.from_utf8_slice(v[pos..(pos + dlen)]) ?? ""
+    pos += dlen
+    let count = read_u32_le_at(v, pos).to_u64()
+    pos += 4u64
+
+    let items: Vec<explorer.core.jobs.FolderSizeItem> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        if pos + 4u64 > out_len { break }
+        let plen = read_u32_le_at(v, pos).to_u64()
+        pos += 4u64
+        if pos + plen + 20u64 > out_len { break }
+        let path = std.text.from_utf8_slice(v[pos..(pos + plen)]) ?? ""
+        pos += plen
+        let bytes = read_u64_le_at(v, pos)
+        let files = read_u64_le_at(v, pos + 8u64)
+        let truncated = read_u32_le_at(v, pos + 16u64) != 0u32
+        pos += 20u64
+        items.push(explorer.core.jobs.FolderSizeItem {
+            path,
+            result: explorer.core.dev_info.FolderSizeResult { bytes, files, truncated },
+        })
+    }
+    .Some(explorer.core.jobs.FolderSizesJobDone {
+        job_id,
+        dir_path,
+        items: move items,
+    })
+}

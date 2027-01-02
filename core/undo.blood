@@ -1,0 +1,85 @@
+namespace explorer.core.undo
+
+/// Single reversible filesystem operation recorded for `Ctrl+Z` / `Ctrl+Y`.
+@derive(Eq, Show)
+pub enum UndoOp {
+    Rename { from_path: str, to_path: str }
+    MoveBatch { pairs: Vec<(str, str)> }
+    CreateDir { path: str }
+    CreateFile { path: str }
+}
+
+/// Bounded undo/redo history stack with redo invalidation on new user edits.
+@derive(Eq, Show)
+pub struct UndoStack {
+    pub undo: Vec<UndoOp>
+    pub redo: Vec<UndoOp>
+    pub max_len: u64
+}
+
+pub fn UndoStack.new() -> UndoStack {
+    UndoStack {
+        undo: [],
+        redo: [],
+        max_len: 64u64,
+    }
+}
+
+priv fn trim_front(mut ops: Vec<UndoOp>, max_len: u64) {
+    let cap = if max_len == 0u64 { 1u64 } else { max_len }
+    if ops.len() <= cap {
+        return
+    }
+    let start = ops.len() - cap
+    let kept: Vec<UndoOp> = Vec.with_capacity(cap)
+    for i in start..ops.len() {
+        kept.push(ops[i].clone())
+    }
+    ops = move kept
+}
+
+/// Records a new undoable operation, clearing the redo stack and enforcing `max_len`.
+pub fn UndoStack.push(mut s: UndoStack, move op: UndoOp) {
+    s.redo.clear()
+    s.undo.push(move op)
+    trim_front(mut s.undo, s.max_len)
+}
+
+/// Pushes an operation back onto the undo stack without clearing redo (used by Redo).
+pub fn UndoStack.push_undo_only(mut s: UndoStack, move op: UndoOp) {
+    s.undo.push(move op)
+    trim_front(mut s.undo, s.max_len)
+}
+
+pub fn UndoStack.can_undo(s: UndoStack) -> bool {
+    !s.undo.is_empty()
+}
+
+pub fn UndoStack.can_redo(s: UndoStack) -> bool {
+    !s.redo.is_empty()
+}
+
+pub fn UndoStack.pop_undo(mut s: UndoStack) -> Option<UndoOp> {
+    if s.undo.is_empty() {
+        return .None
+    }
+    match (try s.undo.pop()) {
+        .Ok(op) => .Some(move op),
+        .Err(_) => .None,
+    }
+}
+
+pub fn UndoStack.push_redo(mut s: UndoStack, move op: UndoOp) {
+    s.redo.push(move op)
+    trim_front(mut s.redo, s.max_len)
+}
+
+pub fn UndoStack.pop_redo(mut s: UndoStack) -> Option<UndoOp> {
+    if s.redo.is_empty() {
+        return .None
+    }
+    match (try s.redo.pop()) {
+        .Ok(op) => .Some(move op),
+        .Err(_) => .None,
+    }
+}
