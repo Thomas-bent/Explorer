@@ -49,4 +49,13 @@ test "undo stack push, redo invalidation, cap eviction, and roundtrip" {
     // Pushing a new user edit invalidates redo history.
     s.push(.CreateDir { path: "C:\\fresh" })
     assert !s.can_redo()
+
+    // RenameBatch roundtrip stays single-step on undo/redo.
+    let rpairs: Vec<(str, str)> = [("C:\\dir\\a.txt", "C:\\dir\\b.txt"), ("C:\\dir\\b.txt", "C:\\dir\\a.txt")]
+    s.push(.RenameBatch { pairs: move rpairs })
+    let .Some(rb) = s.pop_undo() else {
+        assert false
+        return
+    }
+    assert rb is .RenameBatch { pairs, .. } && pairs.len() == 2u64
 }

@@ -16,6 +16,7 @@ pub struct ContextMenuState {
     pub pin_visible: bool
     pub pin_is_pinned: bool
     pub archive_visible: bool
+    pub batch_rename_visible: bool
     pub in_archive: bool
     pub anchor_x: f32
     pub anchor_y: f32
@@ -30,6 +31,7 @@ pub struct MenuCallbacks<Msg> {
     pub on_extract_here: Msg
     pub on_extract_to_folder: Msg
     pub on_rename: Msg
+    pub on_batch_rename: Msg
     pub on_copy: Msg
     pub on_cut: Msg
     pub on_paste: Msg
@@ -122,7 +124,8 @@ pub fn draw_context_menu<Msg>(
     let is_row = menu.target is .Row { .. }
     let est_h: f32 = if is_row {
         let base_h: f32 = if menu.pin_visible { 564.0 } else { 532.0 }
-        if menu.archive_visible { base_h + 104.0 } else { base_h }
+        let with_br = if menu.batch_rename_visible { base_h + 32.0 } else { base_h }
+        if menu.archive_visible { with_br + 104.0 } else { with_br }
     } else {
         let base_h: f32 = if menu.pin_visible { 292.0 } else { 260.0 }
         if menu.in_archive { base_h + 72.0 } else { base_h }
@@ -174,6 +177,9 @@ pub fn draw_context_menu<Msg>(
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_dir", label: explorer.core.strings.EXTRACT_TO_FOLDER, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_to_folder)
                 }
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_rename", label: explorer.core.strings.RENAME, shortcut: "F2", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_rename)
+                if menu.batch_rename_visible {
+                    draw_menu_item(mut v, ItemRowSpec { key: "mi_batch_rename", label: explorer.core.strings.BATCH_RENAME, shortcut: "Ctrl+Shift+R", enabled: rw, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_batch_rename)
+                }
                 if menu.pin_visible {
                     let pin_lbl = if menu.pin_is_pinned { explorer.core.strings.UNPIN_FROM_QUICK_ACCESS } else { explorer.core.strings.PIN_TO_QUICK_ACCESS }
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_pin", label: pin_lbl, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_toggle_pin)

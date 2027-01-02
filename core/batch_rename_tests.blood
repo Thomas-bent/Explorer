@@ -1,0 +1,142 @@
+namespace explorer.core.batch_rename_tests
+
+priv fn mk_file(dir: str, name: str) -> explorer.core.model.FileEntry {
+    explorer.core.model.FileEntry {
+        name: name.clone(),
+        full_path: explorer.core.nav.join_path(dir, name),
+        kind: .File,
+        size_bytes: 100u64,
+        modified_unix_s: 1735689600,
+        extension: explorer.core.nav.file_extension_lower(name, .File),
+        is_hidden: false,
+        is_system: false,
+    }
+}
+
+test "batch rename expands pattern tokens, find/replace, and case transforms" {
+    let entries: Vec<explorer.core.model.FileEntry> = [
+        mk_file("C:\\photos", "old_shot.ARW"),
+        mk_file("C:\\photos", "old_frame.JPG"),
+    ]
+    let spec = explorer.core.batch_rename.BatchRenameSpec {
+        pattern: "trip_{001}_{name}.{ext}",
+        find: "OLD_",
+        replace: "new-",
+        case_insensitive: true,
+        case_mode: .Keep,
+        start_index: 5u64,
+    }
+    let plan = explorer.core.batch_rename.plan_batch_rename(entries.view_of(), ["old_shot.ARW", "old_frame.JPG"], spec)
+    assert !plan.has_conflicts
+    assert plan.changed_count == 2u64
+    assert plan.items[0u64].new_name == "trip_005_new-shot.ARW"
+    assert plan.items[1u64].new_name == "trip_006_new-frame.JPG"
+    assert plan.steps.len() == 2u64
+
+    // Title case transforms stem and preserves original extension case.
+    let spec_title = explorer.core.batch_rename.BatchRenameSpec {
+        pattern: "",
+        find: "",
+        replace: "",
+        case_insensitive: true,
+        case_mode: .Title,
+        start_index: 1u64,
+    }
+    let p_title = explorer.core.batch_rename.plan_batch_rename(
+        [mk_file("C:\\photos", "hello_world.ARW")],
+        ["hello_world.ARW"],
+        spec_title,
+    )
+    assert p_title.items[0u64].new_name == "Hello_World.ARW"
+
+    // Lower / Upper transform full name.
+    let p_lower = explorer.core.batch_rename.plan_batch_rename(
+        [mk_file("C:\\photos", "IMG_01.JPG")],
+        ["IMG_01.JPG"],
+        explorer.core.batch_rename.BatchRenameSpec {
+            case_mode: .Lower,
+            ..explorer.core.batch_rename.BatchRenameSpec.default()
+        },
+    )
+    assert p_lower.items[0u64].new_name == "img_01.jpg"
+}
+
+test "batch rename detects invalid names, duplicate targets, and sibling collisions" {
+    let entries: Vec<explorer.core.model.FileEntry> = [
+        mk_file("C:\\dir", "a.txt"),
+        mk_file("C:\\dir", "b.txt"),
+    ]
+    // Duplicate targets
+    let dup = explorer.core.batch_rename.plan_batch_rename(
+        entries.view_of(),
+        ["a.txt", "b.txt"],
+        explorer.core.batch_rename.BatchRenameSpec {
+            pattern: "same.txt",
+            ..explorer.core.batch_rename.BatchRenameSpec.default()
+        },
+    )
+    assert dup.has_conflicts
+    assert dup.steps.is_empty()
+
+    // Sibling collision with untouched file
+    let sib = explorer.core.batch_rename.plan_batch_rename(
+        [mk_file("C:\\dir", "a.txt")],
+        ["a.txt", "EXISTING.TXT"],
+        explorer.core.batch_rename.BatchRenameSpec {
+            pattern: "existing.txt",
+            ..explorer.core.batch_rename.BatchRenameSpec.default()
+        },
+    )
+    assert sib.has_conflicts
+    assert sib.items[0u64].conflict == explorer.core.strings.ALREADY_EXISTS
+
+    // Invalid filename character
+    let bad = explorer.core.batch_rename.plan_batch_rename(
+        [mk_file("C:\\dir", "a.txt")],
+        ["a.txt"],
+        explorer.core.batch_rename.BatchRenameSpec {
+            pattern: "bad:name.txt",
+            ..explorer.core.batch_rename.BatchRenameSpec.default()
+        },
+    )
+    assert bad.has_conflicts
+    assert bad.items[0u64].conflict == explorer.core.strings.INVALID_NAME
+}
+
+test "plan_pair_rename_steps handles swap cycles, chains, and reverse undo cleanly" {
+    // Swap cycle: a.txt <-> b.txt
+    let swap_pairs: Vec<(str, str)> = [
+        ("C:\\d\\a.txt", "C:\\d\\b.txt"),
+        ("C:\\d\\b.txt", "C:\\d\\a.txt"),
+    ]
+    let steps = explorer.core.batch_rename.plan_pair_rename_steps(swap_pairs.view_of(), false)
+    // Two-phase staging: 2 moves to temp + 2 moves to final = 4 steps.
+    assert steps.len() == 4u64
+    assert steps[0u64].from_path == "C:\\d\\a.txt"
+    assert steps[1u64].from_path == "C:\\d\\b.txt"
+    assert steps[0u64].to_path != steps[1u64].to_path
+    assert steps[2u64].to_path == "C:\\d\\b.txt"
+    assert steps[3u64].to_path == "C:\\d\\a.txt"
+
+    // Reverse chain: 1->2, 2->3 undone as 2->1, 3->2 (staged safely)
+    let chain: Vec<(str, str)> = [
+        ("C:\\d\\1.jpg", "C:\\d\\2.jpg"),
+        ("C:\\d\\2.jpg", "C:\\d\\3.jpg"),
+    ]
+    let rev = explorer.core.batch_rename.plan_pair_rename_steps(chain.view_of(), true)
+    assert rev.len() == 3u64
+    // 2->1 is staged (1 is target of nothing? Wait: reversed pairs are (2->1) and (3->2).
+    // from_set = {2, 3}. Target of (3->2) is 2 which IS in from_set -> staged!
+    // Target of (2->1) is 1 which is NOT in from_set -> direct!
+    assert rev[0u64].from_path == "C:\\d\\3.jpg"
+    assert rev[1u64].from_path == "C:\\d\\2.jpg"
+    assert rev[1u64].to_path == "C:\\d\\1.jpg"
+    assert rev[2u64].to_path == "C:\\d\\2.jpg"
+
+    // Single case-only rename uses temp staging for Windows NTFS/FAT32 safety.
+    let case_only: Vec<(str, str)> = [("C:\\d\\foo.txt", "C:\\d\\FOO.txt")]
+    let cs = explorer.core.batch_rename.plan_pair_rename_steps(case_only.view_of(), false)
+    assert cs.len() == 2u64
+    assert cs[0u64].from_path == "C:\\d\\foo.txt"
+    assert cs[1u64].to_path == "C:\\d\\FOO.txt"
+}

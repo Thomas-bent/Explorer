@@ -110,6 +110,8 @@ pub const JOB_BAR_W: f32 = 84.0
 pub const JOB_BAR_H: f32 = 4.0
 pub const QUICK_LOOK_BAR_H: f32 = 40.0
 pub const QUICK_LOOK_FOOTER_H: f32 = 36.0
+pub const BATCH_RENAME_W: f32 = 640.0
+pub const BATCH_RENAME_ROW_H: f32 = 28.0
 
 /// Typography sizes (pt).
 pub const FONT_TITLE_PT: f32 = 12.0
@@ -720,6 +722,15 @@ pub fn style_ql_stage(p: Palette) -> ui.Style {
         border_w: HAIRLINE_W,
         border: .Some(p.hairline_strong),
         radius: RADIUS_PANEL,
+    }
+}
+
+pub fn style_primary_button(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent),
+        hover_bg: .Some(p.accent),
+        pressed_bg: .Some(p.accent),
+        radius: RADIUS_CONTROL,
     }
 }
 

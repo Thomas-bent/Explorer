@@ -23,6 +23,7 @@ pub enum UiPaletteAction {
     ExtractToFolder
     CalcFolderSizes
     QuickLook
+    BatchRename
     Undo
     Redo
 }
@@ -120,6 +121,11 @@ pub fn build_ui_palette_items(
         label: explorer.core.strings.QUICK_LOOK,
         hint: "Space",
         action: .QuickLook,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.BATCH_RENAME,
+        hint: "Ctrl+Shift+R",
+        action: .BatchRename,
     })
     out.push(UiPaletteItem {
         label: explorer.core.strings.UNDO,

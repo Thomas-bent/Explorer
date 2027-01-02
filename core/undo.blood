@@ -4,6 +4,7 @@ namespace explorer.core.undo
 @derive(Eq, Show)
 pub enum UndoOp {
     Rename { from_path: str, to_path: str }
+    RenameBatch { pairs: Vec<(str, str)> }
     MoveBatch { pairs: Vec<(str, str)> }
     CreateDir { path: str }
     CreateFile { path: str }

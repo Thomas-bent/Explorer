@@ -153,6 +153,7 @@ pub struct ShellState {
     pub quick_look_cache: Vec<QuickLookCacheEntry>
     pub quick_look_to_release: Vec<ui.ImageId>
     pub ql_fallback_preview: explorer.core.preview.PreviewData
+    pub batch_rename: Option<explorer.ui.batch_rename.BatchRenameState> = .None
 }
 
 @derive(Eq, Show)
@@ -242,6 +243,15 @@ pub enum ShellMsg {
     QuickLookStep { delta: i64 }
     QuickLookOpenDefault
     QuickLookRecycle
+    OpenBatchRename
+    BatchPatternChanged { value: str }
+    BatchFindChanged { value: str }
+    BatchReplaceChanged { value: str }
+    BatchToggleCaseInsensitive
+    BatchSetCaseMode { mode: explorer.core.batch_rename.CaseTransform }
+    BatchStepStartIndex { delta: i64 }
+    ApplyBatchRename
+    CancelBatchRename
     Undo
     Redo
     Noop
@@ -852,6 +862,97 @@ priv fn drain_completed_file_op(mut s: ShellState) needs {
     }
 }
 
+priv fn path_in_pairs_source(path: str, pairs: [(str, str)], reverse: bool) -> bool {
+    let norm = explorer.core.nav.normalize_path(path)
+    for (a, b) in pairs {
+        let src = if reverse { b } else { a }
+        if explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(src), norm) == .Equal {
+            return true
+        }
+    }
+    false
+}
+
+priv fn open_batch_rename(mut s: ShellState) {
+    let cur_dir = active_path_of(s)
+    if explorer.core.archive.is_archive_path(cur_dir) {
+        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+        return
+    }
+    let side = active_side(s)
+    let eff = active_effective_entries(s)
+    let sel_entries: Vec<explorer.core.model.FileEntry> = []
+    match side {
+        .Primary => {
+            if s.tabs.len() > 0u64 {
+                let tix = active_tab_index(s)
+                for i in 0u64..eff.len() {
+                    if s.tabs[tix].pane.selection.is_selected(i) {
+                        sel_entries.push(eff[i].clone())
+                    }
+                }
+            }
+        }
+        .Secondary => {
+            for i in 0u64..eff.len() {
+                if s.secondary_pane.selection.is_selected(i) {
+                    sel_entries.push(eff[i].clone())
+                }
+            }
+        }
+    }
+    if sel_entries.is_empty() {
+        return
+    }
+    let siblings = match side {
+        .Primary => if s.tabs.len() > 0u64 { existing_entry_names(s.tabs[active_tab_index(s)].pane.entries.view_of()) } else { [] }
+        .Secondary => existing_entry_names(s.secondary_pane.entries.view_of())
+    }
+    s.context_menu = .None
+    s.palette = .None
+    s.batch_rename = .Some(explorer.ui.batch_rename.BatchRenameState.open(move sel_entries, move siblings))
+}
+
+priv fn apply_batch_rename(mut s: ShellState) needs {
+    explorer.services.FsService,
+    explorer.services.SearchService,
+    explorer.services.ArchiveService,
+    explorer.services.JobService,
+} {
+    let .Some(br) = std.mem.replace(mut s.batch_rename, .None) else {
+        return
+    }
+    if br.plan.has_conflicts {
+        s.batch_rename = .Some(move br)
+        set_feedback(mut s, explorer.core.strings.BATCH_CONFLICT, true)
+        return
+    }
+    if br.plan.changed_count == 0u64 || br.plan.steps.is_empty() {
+        set_feedback(mut s, explorer.core.strings.BATCH_NO_CHANGES, false)
+        return
+    }
+    let last_err: Option<explorer.core.model.FsError> = .None
+    for step in br.plan.steps {
+        match try explorer.services.FsService.rename_entry(step.from_path, step.to_path) {
+            .Ok(()) => ()
+            .Err(err) => {
+                last_err = .Some(move err)
+                break
+            }
+        }
+    }
+    refresh_visible_panes(mut s)
+    if s.search_mode == .RecursiveTree && search_active(s) {
+        run_recursive_search(mut s)
+    }
+    if last_err is .Some(err) {
+        set_feedback(mut s, fs_error_message(err), true)
+    } else {
+        s.undo.push(.RenameBatch { pairs: br.plan.undo_pairs })
+        set_feedback(mut s, "${explorer.core.strings.BATCH_RENAMED_STATUS} ${br.plan.changed_count}", false)
+    }
+}
+
 priv fn perform_undo(mut s: ShellState) needs {
     explorer.services.FsService,
     explorer.services.SearchService,
@@ -886,6 +987,36 @@ priv fn perform_undo(mut s: ShellState) needs {
                     s.undo.push_undo_only(.Rename { from_path, to_path })
                     set_feedback(mut s, fs_error_message(err), true)
                 }
+            }
+        }
+        .RenameBatch { pairs } => {
+            for (src, _) in pairs {
+                if !path_in_pairs_source(src, pairs.view_of(), true) && entry_exists_in_parent(src) {
+                    s.undo.push_undo_only(.RenameBatch { pairs })
+                    set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                    return
+                }
+            }
+            let steps = explorer.core.batch_rename.plan_pair_rename_steps(pairs.view_of(), true)
+            let last_err: Option<explorer.core.model.FsError> = .None
+            for step in steps {
+                match try explorer.services.FsService.rename_entry(step.from_path, step.to_path) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        last_err = .Some(move err)
+                        break
+                    }
+                }
+            }
+            if last_err is .Some(err) {
+                set_feedback(mut s, fs_error_message(err), true)
+            } else {
+                s.undo.push_redo(.RenameBatch { pairs })
+                set_feedback(mut s, explorer.core.strings.UNDONE_STATUS, false)
+            }
+            refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
             }
         }
         .MoveBatch { pairs } => {
@@ -980,6 +1111,36 @@ priv fn perform_redo(mut s: ShellState) needs {
                     s.undo.push_redo(.Rename { from_path, to_path })
                     set_feedback(mut s, fs_error_message(err), true)
                 }
+            }
+        }
+        .RenameBatch { pairs } => {
+            for (_, dst) in pairs {
+                if !path_in_pairs_source(dst, pairs.view_of(), false) && entry_exists_in_parent(dst) {
+                    s.undo.push_redo(.RenameBatch { pairs })
+                    set_feedback(mut s, explorer.core.strings.ALREADY_EXISTS, true)
+                    return
+                }
+            }
+            let steps = explorer.core.batch_rename.plan_pair_rename_steps(pairs.view_of(), false)
+            let last_err: Option<explorer.core.model.FsError> = .None
+            for step in steps {
+                match try explorer.services.FsService.rename_entry(step.from_path, step.to_path) {
+                    .Ok(()) => ()
+                    .Err(err) => {
+                        last_err = .Some(move err)
+                        break
+                    }
+                }
+            }
+            if last_err is .Some(err) {
+                set_feedback(mut s, fs_error_message(err), true)
+            } else {
+                s.undo.push_undo_only(.RenameBatch { pairs })
+                set_feedback(mut s, explorer.core.strings.REDONE_STATUS, false)
+            }
+            refresh_visible_panes(mut s)
+            if s.search_mode == .RecursiveTree && search_active(s) {
+                run_recursive_search(mut s)
             }
         }
         .MoveBatch { pairs } => {
@@ -1305,6 +1466,7 @@ pub fn ShellState.initial() -> ShellState needs {
         quick_look_cache: [],
         quick_look_to_release: [],
         ql_fallback_preview: explorer.core.preview.PreviewData.empty(),
+        batch_rename: .None,
     }
     sync_preview(mut state)
     sync_vlists_for_mode(mut state)
@@ -2630,6 +2792,9 @@ priv fn execute_palette_action(
         .QuickLook => {
             open_quick_look(mut s)
         }
+        .BatchRename => {
+            open_batch_rename(mut s)
+        }
         .Undo => {
             perform_undo(mut s)
         }
@@ -2700,7 +2865,7 @@ priv fn execute_palette_action(
 }
 
 priv fn modal_open(s: ShellState) -> bool {
-    s.editing_path || s.search_focused || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some || s.palette is .Some || s.quick_look_open
+    s.editing_path || s.search_focused || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some || s.palette is .Some || s.quick_look_open || s.batch_rename is .Some
 }
 
 pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
@@ -2894,6 +3059,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Char { ch: 121u32 }, ui.Mods { cmd: true }, .Redo)
                 v.key(.Char { ch: 110u32 }, ui.Mods { cmd: true, shift: true }, .NewFolder)
                 v.key(.Char { ch: 117u32 }, ui.Mods { cmd: true, shift: true }, .CalcFolderSizes)
+                v.key(.Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true }, .OpenBatchRename)
                 v.key(.Delete, ui.Mods {}, .RecycleSelected)
                 v.key(.Delete, ui.Mods { shift: true }, .RequestDeletePermanent)
             }
@@ -3125,6 +3291,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     on_extract_here: .ExtractHereMenu,
                     on_extract_to_folder: .ExtractToFolderMenu,
                     on_rename: .StartRename,
+                    on_batch_rename: .OpenBatchRename,
                     on_copy: .CopySelected,
                     on_cut: .CutSelected,
                     on_paste: .Paste,
@@ -3230,6 +3397,22 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     |_k| .QuickLookRecycle,
                 )
             }
+        }
+
+        if s.batch_rename is .Some(br) {
+            explorer.ui.batch_rename.draw_batch_rename(
+                mut v,
+                p,
+                br,
+                |move value| ShellMsg.BatchPatternChanged { value },
+                |move value| ShellMsg.BatchFindChanged { value },
+                |move value| ShellMsg.BatchReplaceChanged { value },
+                |_k| .BatchToggleCaseInsensitive,
+                |mode| ShellMsg.BatchSetCaseMode { mode },
+                |delta| ShellMsg.BatchStepStartIndex { delta },
+                |_k| .ApplyBatchRename,
+                |_k| .CancelBatchRename,
+            )
         }
     }
 }
@@ -4026,6 +4209,7 @@ pub fn on(
                 pin_visible: pin_vis,
                 pin_is_pinned: pin_on,
                 archive_visible: arch_vis,
+                batch_rename_visible: selected_paths_in_pane(s, pane).len() >= 2u64,
                 in_archive: in_arch,
                 anchor_x: x,
                 anchor_y: y,
@@ -4043,6 +4227,7 @@ pub fn on(
                 pin_visible: !cur_dir.is_empty() && !in_arch,
                 pin_is_pinned: pin_on,
                 archive_visible: false,
+                batch_rename_visible: false,
                 in_archive: in_arch,
                 anchor_x: x,
                 anchor_y: y,
@@ -4324,6 +4509,58 @@ pub fn on(
                 }
                 s.active_job = explorer.services.JobService.poll_active_progress()
             }
+        }
+        .OpenBatchRename => {
+            open_batch_rename(mut s)
+        }
+        .BatchPatternChanged { value } => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                br.spec.pattern = move value
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .BatchFindChanged { value } => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                br.spec.find = move value
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .BatchReplaceChanged { value } => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                br.spec.replace = move value
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .BatchToggleCaseInsensitive => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                br.spec.case_insensitive = !br.spec.case_insensitive
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .BatchSetCaseMode { mode } => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                br.spec.case_mode = mode
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .BatchStepStartIndex { delta } => {
+            if std.mem.replace(mut s.batch_rename, .None) is .Some(br) {
+                let raw = br.spec.start_index.to_i64() + delta
+                br.spec.start_index = if raw < 0i64 { 0u64 } else { raw.to_u64() }
+                br.recompute()
+                s.batch_rename = .Some(move br)
+            }
+        }
+        .ApplyBatchRename => {
+            apply_batch_rename(mut s)
+        }
+        .CancelBatchRename => {
+            s.batch_rename = .None
         }
         .Undo => {
             s.context_menu = .None
