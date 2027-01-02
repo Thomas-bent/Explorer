@@ -151,3 +151,8 @@ pub const CALC_FOLDER_SIZES: str = "Calculate folder sizes"
 pub const FOLDER_SIZES_DONE: str = "Folder sizes calculated"
 pub const GIT_PREFIX: str = "git:"
 pub const GIT_CHANGED: str = "changed"
+
+// View modes (Details / Grid)
+pub const VIEW_DETAILS: str = "Details"
+pub const VIEW_GRID: str = "Grid"
+pub const TOGGLE_VIEW_MODE: str = "Toggle Details and Grid view"

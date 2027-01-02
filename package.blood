@@ -1,8 +1,9 @@
 Package {
     name: "explorer"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "explorer.main"
     windows: Windows {
+        icon: "assets/blood-explorer.ico"
         product: "Blood-Explorer"
         description: "Native Windows Explorer built in Blood"
     }

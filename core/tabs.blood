@@ -112,3 +112,60 @@ pub fn titlebar_client_rects(
         [tab_start_x, 0.0, w, titlebar_h]
     }
 }
+
+/// Computes the number of grid columns fitting inside `pane_w` (always `>= 1`).
+pub fn grid_columns_for_width(pane_w: f32, card_w: f32, gap: f32) -> u64 {
+    if card_w <= 0.0 || pane_w <= card_w {
+        return 1u64
+    }
+    let step = card_w + (if gap > 0.0 { gap } else { 0.0 })
+    if step <= 0.0 {
+        return 1u64
+    }
+    let cols = ((pane_w + (if gap > 0.0 { gap } else { 0.0 })) / step).to_u64()
+    if cols < 1u64 { 1u64 } else { cols }
+}
+
+/// Returns the number of virtualized rows required for `entry_count` items across `cols`.
+pub fn grid_row_count(entry_count: u64, cols: u64) -> u64 {
+    if entry_count == 0u64 {
+        return 0u64
+    }
+    let c = if cols < 1u64 { 1u64 } else { cols }
+    (entry_count + c - 1u64) / c
+}
+
+/// Moves selection in a 2D grid safely across rows and partial final rows.
+pub fn grid_move_index(cur: u64, count: u64, cols: u64, dx: i64, dy: i64) -> u64 {
+    if count <= 1u64 {
+        return 0u64
+    }
+    let c = if cols < 1u64 { 1u64 } else { cols }
+    let clamped_cur = if cur >= count { count - 1u64 } else { cur }
+    let row = (clamped_cur / c).to_i64()
+    let col = (clamped_cur % c).to_i64()
+    let rows = grid_row_count(count, c).to_i64()
+    let ci = c.to_i64()
+
+    let next_i = clamped_cur.to_i64()
+    if dy != 0 {
+        let nr = row + dy
+        if nr < 0 {
+            nr = 0
+        } else if nr >= rows {
+            nr = rows - 1
+        }
+        next_i = nr * ci + col
+    }
+    if dx != 0 {
+        next_i += dx
+    }
+    let max_i = (count - 1u64).to_i64()
+    if next_i < 0 {
+        0u64
+    } else if next_i > max_i {
+        count - 1u64
+    } else {
+        next_i.to_u64()
+    }
+}

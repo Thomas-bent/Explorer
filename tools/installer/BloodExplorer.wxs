@@ -19,9 +19,9 @@
 
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Thomas-bent/Explorer" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Thomas-bent/Explorer/releases" />
-    <Property Id="ARPPRODUCTICON" Value="BloodExplorerIcon" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
 
-    <Icon Id="BloodExplorerIcon" SourceFile="$(var.ExePath)" />
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
@@ -60,7 +60,7 @@
                 Description="Native Windows Explorer built in Blood"
                 Target="[#ExplorerExe]"
                 WorkingDirectory="INSTALLFOLDER"
-                Icon="BloodExplorerIcon" />
+                Icon="AppIcon" />
       <RegistryValue Root="HKCU"
                      Key="Software\Thomas-bent\Blood-Explorer"
                      Name="shortcut_start_menu"

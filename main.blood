@@ -30,6 +30,30 @@ priv fn sync_preview_texture(mut sh: ui.Window, mut s: explorer.ui.shell.ShellSt
     }
 }
 
+priv fn sync_thumbnail_textures(mut sh: ui.Window, mut s: explorer.ui.shell.ShellState) needs { ui.WindowHost } {
+    for rid in s.thumbs_to_release {
+        if !rid.is_none() {
+            sh.release_image(rid)
+        }
+    }
+    s.thumbs_to_release.clear()
+    for i in 0u64..s.thumbs.len() {
+        if s.thumbs[i].dirty {
+            let tw = s.thumbs[i].tex_w.to_u64()
+            let th = s.thumbs[i].tex_h.to_u64()
+            if tw > 0u64 && th > 0u64 && s.thumbs[i].rgba.len() == tw * th * 4u64 {
+                s.thumbs[i].image_id = sh.replace_image(
+                    s.thumbs[i].image_id,
+                    s.thumbs[i].rgba.view_of(),
+                    tw,
+                    th,
+                )
+            }
+            s.thumbs[i].dirty = false
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.Unsafe,
@@ -73,10 +97,21 @@ pub fn main() -> u8 {
         ui.dispatch_enqueue(mut scene, move boot_cmds)
         let ev = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let text = ui.OutlineText {}
+        let last_dwm_theme = state.theme
         defer {
             if !state.preview_image_id.is_none() {
                 sh.release_image(state.preview_image_id)
                 state.preview_image_id = ui.ImageId.none()
+            }
+            for rid in state.thumbs_to_release {
+                if !rid.is_none() {
+                    sh.release_image(rid)
+                }
+            }
+            for t in state.thumbs {
+                if !t.image_id.is_none() {
+                    sh.release_image(t.image_id)
+                }
             }
         }
         loop {
@@ -91,7 +126,12 @@ pub fn main() -> u8 {
                 |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
             )
             if quit { break }
+            if state.theme != last_dwm_theme {
+                last_dwm_theme = state.theme
+                let _ = sh.set_theme(if state.theme == .Dark { .Dark } else { .Light })
+            }
             sync_preview_texture(mut sh, mut state)
+            sync_thumbnail_textures(mut sh, mut state)
             let kind = scene.step_host_with(state, mut sh, explorer.ui.shell.draw)
             let active = scene.wants_frame()
             if !(kind is .Idle) || sh.has_pending_submit() {

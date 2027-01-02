@@ -190,6 +190,7 @@ pub struct ToolbarFlags {
     pub editing_path: bool
     pub split_view: bool
     pub preview_open: bool
+    pub grid_view: bool
     pub search_tree: bool
     pub search_focused: bool
 }
@@ -217,6 +218,7 @@ pub fn draw_toolbar<Msg>(
     on_search_action: |bool| -> Msg,
     move on_open_palette: Msg,
     move on_new_folder: Msg,
+    move on_toggle_view_mode: Msg,
     move on_toggle_split: Msg,
     move on_toggle_preview: Msg,
     move on_toggle_theme: Msg,
@@ -254,6 +256,9 @@ pub fn draw_toolbar<Msg>(
     let split_ink = if flags.split_view { p.accent_ink } else { p.text2 }
     let preview_st = if flags.preview_open { ctrl_active_st } else { ctrl_border_st }
     let preview_ink = if flags.preview_open { p.accent_ink } else { p.text2 }
+    let view_st = if flags.grid_view { ctrl_active_st } else { ctrl_border_st }
+    let view_ink = if flags.grid_view { p.accent_ink } else { p.text2 }
+    let view_ico: explorer.ui.icons.Icon = if flags.grid_view { .List } else { .Grid }
     let next_theme_label = theme.toggle().label()
     let theme_icon: explorer.ui.icons.Icon = match theme {
         .Dark => .Sun
@@ -403,6 +408,8 @@ pub fn draw_toolbar<Msg>(
             }
 
             draw_icon_button(mut v, "btn_new_folder", .FolderPlus, p.text2, ctrl_border_st, true, move on_new_folder)
+
+            draw_icon_button(mut v, "btn_view_mode", view_ico, view_ink, view_st, true, move on_toggle_view_mode)
 
             v.row(
                 "btn_split",

@@ -88,6 +88,12 @@ pub const COL_NAME_MIN_W: f32 = 160.0
 pub const PREVIEW_PANE_W: f32 = 288.0
 pub const PREVIEW_IMG_MAX_W: f32 = 256.0
 pub const PREVIEW_IMG_MAX_H: f32 = 196.0
+pub const GRID_CARD_W: f32 = 124.0
+pub const GRID_CARD_H: f32 = 116.0
+pub const GRID_THUMB_W: f32 = 100.0
+pub const GRID_THUMB_H: f32 = 64.0
+pub const GRID_CARD_GAP: f32 = 8.0
+pub const GRID_ROW_STRIDE: f32 = 124.0
 pub const CONTEXT_MENU_W: f32 = 228.0
 pub const CONTEXT_MENU_ROW_H: f32 = 32.0
 pub const CONFIRM_DIALOG_W: f32 = 360.0
@@ -478,6 +484,68 @@ pub fn style_preview_image_frame(p: Palette) -> ui.Style {
         bg: .Some(p.bg),
         border_w: HAIRLINE_W,
         border: .Some(p.hairline_strong),
+        radius: RADIUS_KEYCAP,
+    }
+}
+
+pub fn style_grid_card(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface),
+        hover_bg: .Some(p.hover),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_PANEL,
+    }
+}
+
+pub fn style_grid_card_selected(p: Palette, focused: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.accent_tint),
+        hover_bg: .Some(p.accent_tint),
+        pressed_bg: .Some(p.accent_tint),
+        border_w: HAIRLINE_W,
+        border: .Some(if focused { p.accent } else { p.hairline_strong }),
+        radius: RADIUS_PANEL,
+    }
+}
+
+/// Selection/focus state for a Grid View card style.
+@derive(Copy, Eq)
+pub struct GridCardFlags {
+    pub selected: bool
+    pub focused: bool
+}
+
+pub fn style_grid_card_cut(p: Palette, flags: GridCardFlags) -> ui.Style {
+    ui.Style {
+        bg: .Some(if flags.selected { p.accent_tint } else { p.surface }),
+        hover_bg: .Some(if flags.selected { p.accent_tint } else { p.hover }),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(if flags.selected && flags.focused { p.accent } else { p.hairline }),
+        radius: RADIUS_PANEL,
+        opacity: 0.55,
+    }
+}
+
+pub fn style_grid_card_hidden(p: Palette, flags: GridCardFlags) -> ui.Style {
+    ui.Style {
+        bg: .Some(if flags.selected { p.accent_tint } else { p.surface }),
+        hover_bg: .Some(if flags.selected { p.accent_tint } else { p.hover }),
+        pressed_bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(if flags.selected && flags.focused { p.accent } else { p.hairline }),
+        radius: RADIUS_PANEL,
+        opacity: 0.65,
+    }
+}
+
+pub fn style_grid_thumb_box(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
         radius: RADIUS_KEYCAP,
     }
 }

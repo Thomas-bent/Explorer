@@ -13,6 +13,7 @@ param(
     [string]$Version,
     [string]$ExePath = "explorer.exe",
     [string]$LicensePath = "LICENSE",
+    [string]$IconPath = "assets\blood-explorer.ico",
     [string]$OutPath = ""
 )
 
@@ -29,6 +30,7 @@ if ([string]::IsNullOrWhiteSpace($OutPath)) {
 
 $resolvedExe = (Resolve-Path -LiteralPath $ExePath).Path
 $resolvedLicense = (Resolve-Path -LiteralPath $LicensePath).Path
+$resolvedIcon = (Resolve-Path -LiteralPath $IconPath).Path
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $wxsPath = (Resolve-Path -LiteralPath (Join-Path $scriptDir "installer\BloodExplorer.wxs")).Path
 $licenseRtfPath = (Resolve-Path -LiteralPath (Join-Path $scriptDir "installer\LICENSE.rtf")).Path
@@ -75,6 +77,7 @@ Write-Host "Building MSI $resolvedOut (v$Version)..."
     -d "ProductVersion=$Version" `
     -d "ExePath=$resolvedExe" `
     -d "LicensePath=$resolvedLicense" `
+    -d "IconPath=$resolvedIcon" `
     -d "LicenseRtfPath=$licenseRtfPath" `
     -o $resolvedOut `
     $wxsPath

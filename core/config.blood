@@ -51,6 +51,7 @@ pub struct AppConfig {
     pub col_type_w: f32 = 104.0
     pub col_size_w: f32 = 88.0
     pub preview_open: bool = false
+    pub view_mode: str = "details"
 }
 
 /// Default clean configuration for first launch or corrupt-config fallback.
@@ -72,6 +73,7 @@ pub fn AppConfig.default() -> AppConfig {
         col_type_w: 104.0,
         col_size_w: 88.0,
         preview_open: false,
+        view_mode: "details",
     }
 }
 
@@ -252,4 +254,33 @@ pub fn apply_column_widths(mut cfg: AppConfig, w: ColumnWidths) {
     cfg.col_modified_w = c.modified_w
     cfg.col_type_w = c.type_w
     cfg.col_size_w = c.size_w
+}
+
+/// Primary directory view layout mode.
+@derive(Copy, Eq, Show)
+pub enum ViewMode {
+    Details
+    Grid
+}
+
+pub fn ViewMode.toggle(m: ViewMode) -> ViewMode {
+    match m {
+        .Details => .Grid,
+        .Grid => .Details,
+    }
+}
+
+pub fn view_mode_from_config(cfg: AppConfig) -> ViewMode {
+    if explorer.core.listing.cmp_ascii_ci(cfg.view_mode, "grid") == .Equal {
+        .Grid
+    } else {
+        .Details
+    }
+}
+
+pub fn apply_view_mode(mut cfg: AppConfig, mode: ViewMode) {
+    cfg.view_mode = match mode {
+        .Details => "details",
+        .Grid => "grid",
+    }
 }
