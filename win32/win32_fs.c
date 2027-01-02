@@ -9,6 +9,7 @@
 #include <shobjidl.h>
 #include <wingdi.h>
 #include <wincodec.h>
+#include <ole2.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -4028,4 +4029,582 @@ int32_t explorer_win_job_take_completed_media(uint8_t *out_buf, size_t out_cap, 
     }
     ReleaseSRWLockExclusive(&g_media_lock);
     return 0;
+}
+
+// =============================================================================
+// External OLE Drag & Drop (IDropTarget Drop-In + DoDragDrop CF_HDROP Drag-Out)
+// =============================================================================
+
+static const IID EXPLORER_IID_IUnknown = {
+    0x00000000u, 0x0000u, 0x0000u,
+    { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u }
+};
+static const IID EXPLORER_IID_IDropTarget = {
+    0x00000122u, 0x0000u, 0x0000u,
+    { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u }
+};
+static const IID EXPLORER_IID_IDropSource = {
+    0x00000121u, 0x0000u, 0x0000u,
+    { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u }
+};
+static const IID EXPLORER_IID_IDataObject = {
+    0x0000010Eu, 0x0000u, 0x0000u,
+    { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u }
+};
+static const IID EXPLORER_IID_IEnumFORMATETC = {
+    0x00000103u, 0x0000u, 0x0000u,
+    { 0xC0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x46u }
+};
+
+static int guid_eq_c(REFIID a, const IID *b) {
+    return a && b && memcmp(a, b, sizeof(IID)) == 0;
+}
+
+static int g_ole_init_done = 0;
+static int g_ole_need_uninit = 0;
+static int g_ole_reg_count = 0;
+
+static void ensure_ole_init_c(void) {
+    if (g_ole_init_done) return;
+    HRESULT hr = OleInitialize(NULL);
+    g_ole_init_done = 1;
+    if (hr == S_OK || hr == S_FALSE) {
+        g_ole_need_uninit = 1;
+    }
+}
+
+#define EXPLORER_EXT_DROP_CAP 16
+
+typedef struct ExtDropItem {
+    float x;
+    float y;
+    uint32_t copy_mode;
+    uint8_t *packed;
+    size_t packed_len;
+    uint32_t count;
+} ExtDropItem;
+
+static SRWLOCK g_ext_drop_lock = SRWLOCK_INIT;
+static volatile LONG g_ext_drop_ready = 0;
+static ExtDropItem g_ext_drop_queue[EXPLORER_EXT_DROP_CAP];
+static size_t g_ext_drop_len = 0;
+
+static void push_ext_drop_c(float x, float y, uint32_t copy_mode, uint8_t *packed, size_t packed_len, uint32_t count) {
+    AcquireSRWLockExclusive(&g_ext_drop_lock);
+    if (g_ext_drop_len >= EXPLORER_EXT_DROP_CAP) {
+        free(g_ext_drop_queue[0].packed);
+        memmove(&g_ext_drop_queue[0], &g_ext_drop_queue[1], (EXPLORER_EXT_DROP_CAP - 1) * sizeof(ExtDropItem));
+        g_ext_drop_len = EXPLORER_EXT_DROP_CAP - 1;
+    }
+    ExtDropItem *it = &g_ext_drop_queue[g_ext_drop_len++];
+    it->x = x;
+    it->y = y;
+    it->copy_mode = copy_mode;
+    it->packed = packed;
+    it->packed_len = packed_len;
+    it->count = count;
+    InterlockedExchange(&g_ext_drop_ready, 1);
+    ReleaseSRWLockExclusive(&g_ext_drop_lock);
+}
+
+static uint8_t *pack_hdrop_utf8_c(HDROP hdrop, size_t *out_len, uint32_t *out_count) {
+    *out_len = 0;
+    *out_count = 0;
+    UINT n = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+    if (n == 0) return NULL;
+    size_t cap = 512u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    uint32_t count = 0;
+    for (UINT i = 0; i < n; i++) {
+        UINT wchars = DragQueryFileW(hdrop, i, NULL, 0);
+        if (wchars == 0) continue;
+        wchar_t *wbuf = (wchar_t *)malloc(((size_t)wchars + 1u) * sizeof(wchar_t));
+        if (!wbuf) continue;
+        UINT got = DragQueryFileW(hdrop, i, wbuf, wchars + 1u);
+        if (got == 0) { free(wbuf); continue; }
+        int u8len = wide_to_utf8(wbuf, (int)got, NULL, 0);
+        if (u8len <= 0) { free(wbuf); continue; }
+        size_t need = pos + 4u + (size_t)u8len;
+        if (need > cap) {
+            size_t next_cap = (cap * 2u > need) ? cap * 2u : need + 256u;
+            uint8_t *nb = (uint8_t *)realloc(buf, next_cap);
+            if (!nb) { free(wbuf); break; }
+            buf = nb;
+            cap = next_cap;
+        }
+        write_u32_le(buf + pos, (uint32_t)u8len);
+        wide_to_utf8(wbuf, (int)got, buf + pos + 4u, u8len);
+        pos += 4u + (size_t)u8len;
+        count++;
+        free(wbuf);
+    }
+    if (count == 0) { free(buf); return NULL; }
+    *out_len = pos;
+    *out_count = count;
+    return buf;
+}
+
+typedef struct ExplorerDropTarget {
+    IDropTarget iface;
+    LONG ref;
+    HWND hwnd;
+    int has_hdrop;
+} ExplorerDropTarget;
+
+static HRESULT STDMETHODCALLTYPE dt_QueryInterface(IDropTarget *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (guid_eq_c(riid, &EXPLORER_IID_IUnknown) || guid_eq_c(riid, &EXPLORER_IID_IDropTarget)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE dt_AddRef(IDropTarget *self) {
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    return (ULONG)InterlockedIncrement(&dt->ref);
+}
+static ULONG STDMETHODCALLTYPE dt_Release(IDropTarget *self) {
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    LONG r = InterlockedDecrement(&dt->ref);
+    if (r == 0) free(dt);
+    return (ULONG)r;
+}
+static DWORD pick_drop_effect_c(DWORD key_state, DWORD ok_effect) {
+    DWORD want = (key_state & MK_CONTROL) ? DROPEFFECT_COPY : DROPEFFECT_MOVE;
+    if ((want & ok_effect) != 0) return want;
+    if ((DROPEFFECT_COPY & ok_effect) != 0) return DROPEFFECT_COPY;
+    if ((DROPEFFECT_MOVE & ok_effect) != 0) return DROPEFFECT_MOVE;
+    return DROPEFFECT_NONE;
+}
+static HRESULT STDMETHODCALLTYPE dt_DragEnter(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect) {
+    (void)pt;
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    dt->has_hdrop = (data && data->lpVtbl->QueryGetData(data, &fmt) == S_OK) ? 1 : 0;
+    if (effect) {
+        *effect = dt->has_hdrop ? pick_drop_effect_c(keys, *effect) : DROPEFFECT_NONE;
+    }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE dt_DragOver(IDropTarget *self, DWORD keys, POINTL pt, DWORD *effect) {
+    (void)pt;
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    if (effect) {
+        *effect = dt->has_hdrop ? pick_drop_effect_c(keys, *effect) : DROPEFFECT_NONE;
+    }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE dt_DragLeave(IDropTarget *self) {
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    dt->has_hdrop = 0;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE dt_Drop(IDropTarget *self, IDataObject *data, DWORD keys, POINTL pt, DWORD *effect) {
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)self;
+    DWORD chosen = DROPEFFECT_NONE;
+    if (dt->has_hdrop && data) {
+        chosen = effect ? pick_drop_effect_c(keys, *effect) : DROPEFFECT_COPY;
+        FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM med;
+        memset(&med, 0, sizeof(med));
+        if (SUCCEEDED(data->lpVtbl->GetData(data, &fmt, &med)) && med.tymed == TYMED_HGLOBAL && med.hGlobal) {
+            HDROP hdrop = (HDROP)GlobalLock(med.hGlobal);
+            if (hdrop) {
+                size_t plen = 0;
+                uint32_t count = 0;
+                uint8_t *packed = pack_hdrop_utf8_c(hdrop, &plen, &count);
+                GlobalUnlock(med.hGlobal);
+                if (packed && count > 0) {
+                    POINT cpt;
+                    cpt.x = pt.x;
+                    cpt.y = pt.y;
+                    if (dt->hwnd) ScreenToClient(dt->hwnd, &cpt);
+                    uint32_t copy_mode = (chosen == DROPEFFECT_COPY) ? 1u : 0u;
+                    push_ext_drop_c((float)cpt.x, (float)cpt.y, copy_mode, packed, plen, count);
+                } else {
+                    free(packed);
+                    chosen = DROPEFFECT_NONE;
+                }
+            } else {
+                chosen = DROPEFFECT_NONE;
+            }
+            ReleaseStgMedium(&med);
+        } else {
+            chosen = DROPEFFECT_NONE;
+        }
+    }
+    dt->has_hdrop = 0;
+    if (effect) *effect = chosen;
+    return S_OK;
+}
+
+static IDropTargetVtbl g_dt_vtbl = {
+    dt_QueryInterface, dt_AddRef, dt_Release,
+    dt_DragEnter, dt_DragOver, dt_DragLeave, dt_Drop
+};
+
+static HWND g_reg_hwnd = NULL;
+static ExplorerDropTarget *g_reg_dt = NULL;
+
+int32_t explorer_win_register_drop_target(uint64_t hwnd_val) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_val;
+    if (!hwnd || !IsWindow(hwnd)) return 0;
+    ensure_ole_init_c();
+    if (g_reg_hwnd == hwnd && g_reg_dt) return 1;
+    if (g_reg_hwnd && g_reg_dt) {
+        RevokeDragDrop(g_reg_hwnd);
+        g_reg_dt->iface.lpVtbl->Release(&g_reg_dt->iface);
+        g_reg_dt = NULL;
+        g_reg_hwnd = NULL;
+        if (g_ole_reg_count > 0) g_ole_reg_count--;
+    }
+    ExplorerDropTarget *dt = (ExplorerDropTarget *)calloc(1, sizeof(ExplorerDropTarget));
+    if (!dt) return 0;
+    dt->iface.lpVtbl = &g_dt_vtbl;
+    dt->ref = 1;
+    dt->hwnd = hwnd;
+    HRESULT hr = RegisterDragDrop(hwnd, &dt->iface);
+    if (FAILED(hr)) {
+        dt->iface.lpVtbl->Release(&dt->iface);
+        return 0;
+    }
+    g_reg_hwnd = hwnd;
+    g_reg_dt = dt;
+    g_ole_reg_count++;
+    return 1;
+}
+
+void explorer_win_revoke_drop_target(uint64_t hwnd_val) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_val;
+    if (!hwnd || g_reg_hwnd != hwnd) return;
+    RevokeDragDrop(hwnd);
+    if (g_reg_dt) {
+        g_reg_dt->iface.lpVtbl->Release(&g_reg_dt->iface);
+        g_reg_dt = NULL;
+    }
+    g_reg_hwnd = NULL;
+    if (g_ole_reg_count > 0) g_ole_reg_count--;
+    if (g_ole_reg_count == 0 && g_ole_need_uninit) {
+        OleUninitialize();
+        g_ole_need_uninit = 0;
+        g_ole_init_done = 0;
+    }
+}
+
+int32_t explorer_win_has_external_drop(void) {
+    return InterlockedCompareExchange(&g_ext_drop_ready, 0, 0) != 0 ? 1 : 0;
+}
+
+int32_t explorer_win_poll_external_drop(
+    float *out_x,
+    float *out_y,
+    uint32_t *out_copy,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint64_t *out_len,
+    uint32_t *out_count
+) {
+    if (out_x) *out_x = 0.0f;
+    if (out_y) *out_y = 0.0f;
+    if (out_copy) *out_copy = 0u;
+    if (out_len) *out_len = 0ULL;
+    if (out_count) *out_count = 0u;
+    AcquireSRWLockExclusive(&g_ext_drop_lock);
+    if (g_ext_drop_len == 0) {
+        InterlockedExchange(&g_ext_drop_ready, 0);
+        ReleaseSRWLockExclusive(&g_ext_drop_lock);
+        return 1;
+    }
+    ExtDropItem *it = &g_ext_drop_queue[0];
+    if (out_len) *out_len = (uint64_t)it->packed_len;
+    if (!out_buf || out_cap < it->packed_len) {
+        ReleaseSRWLockExclusive(&g_ext_drop_lock);
+        return 2;
+    }
+    if (out_x) *out_x = it->x;
+    if (out_y) *out_y = it->y;
+    if (out_copy) *out_copy = it->copy_mode;
+    if (out_count) *out_count = it->count;
+    if (it->packed_len > 0) memcpy(out_buf, it->packed, it->packed_len);
+    free(it->packed);
+    g_ext_drop_len--;
+    if (g_ext_drop_len > 0) {
+        memmove(&g_ext_drop_queue[0], &g_ext_drop_queue[1], g_ext_drop_len * sizeof(ExtDropItem));
+    } else {
+        InterlockedExchange(&g_ext_drop_ready, 0);
+    }
+    ReleaseSRWLockExclusive(&g_ext_drop_lock);
+    return 0;
+}
+
+// --- Drag-Out: IEnumFORMATETC + IDataObject + IDropSource ---
+
+typedef struct ExplorerEnumFmt {
+    IEnumFORMATETC iface;
+    LONG ref;
+    ULONG idx;
+} ExplorerEnumFmt;
+
+static HRESULT STDMETHODCALLTYPE ef_QueryInterface(IEnumFORMATETC *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (guid_eq_c(riid, &EXPLORER_IID_IUnknown) || guid_eq_c(riid, &EXPLORER_IID_IEnumFORMATETC)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ef_AddRef(IEnumFORMATETC *self) {
+    return (ULONG)InterlockedIncrement(&((ExplorerEnumFmt *)self)->ref);
+}
+static ULONG STDMETHODCALLTYPE ef_Release(IEnumFORMATETC *self) {
+    ExplorerEnumFmt *ef = (ExplorerEnumFmt *)self;
+    LONG r = InterlockedDecrement(&ef->ref);
+    if (r == 0) free(ef);
+    return (ULONG)r;
+}
+static HRESULT STDMETHODCALLTYPE ef_Next(IEnumFORMATETC *self, ULONG celt, FORMATETC *rgelt, ULONG *fetched) {
+    ExplorerEnumFmt *ef = (ExplorerEnumFmt *)self;
+    ULONG got = 0;
+    if (celt > 0 && rgelt && ef->idx == 0) {
+        rgelt[0].cfFormat = CF_HDROP;
+        rgelt[0].ptd = NULL;
+        rgelt[0].dwAspect = DVASPECT_CONTENT;
+        rgelt[0].lindex = -1;
+        rgelt[0].tymed = TYMED_HGLOBAL;
+        ef->idx = 1;
+        got = 1;
+    }
+    if (fetched) *fetched = got;
+    return (got == celt) ? S_OK : S_FALSE;
+}
+static HRESULT STDMETHODCALLTYPE ef_Skip(IEnumFORMATETC *self, ULONG celt) {
+    ExplorerEnumFmt *ef = (ExplorerEnumFmt *)self;
+    if (ef->idx == 0 && celt > 0) { ef->idx = 1; return (celt == 1) ? S_OK : S_FALSE; }
+    return (celt == 0) ? S_OK : S_FALSE;
+}
+static HRESULT STDMETHODCALLTYPE ef_Reset(IEnumFORMATETC *self) {
+    ((ExplorerEnumFmt *)self)->idx = 0;
+    return S_OK;
+}
+static IEnumFORMATETCVtbl g_ef_vtbl;
+static HRESULT STDMETHODCALLTYPE ef_Clone(IEnumFORMATETC *self, IEnumFORMATETC **out) {
+    if (!out) return E_POINTER;
+    ExplorerEnumFmt *c = (ExplorerEnumFmt *)calloc(1, sizeof(ExplorerEnumFmt));
+    if (!c) return E_OUTOFMEMORY;
+    c->iface.lpVtbl = &g_ef_vtbl;
+    c->ref = 1;
+    c->idx = ((ExplorerEnumFmt *)self)->idx;
+    *out = &c->iface;
+    return S_OK;
+}
+static IEnumFORMATETCVtbl g_ef_vtbl = {
+    ef_QueryInterface, ef_AddRef, ef_Release, ef_Next, ef_Skip, ef_Reset, ef_Clone
+};
+
+typedef struct ExplorerDataObj {
+    IDataObject iface;
+    LONG ref;
+    HGLOBAL hdrop;
+    size_t hdrop_bytes;
+} ExplorerDataObj;
+
+static HRESULT STDMETHODCALLTYPE do_QueryInterface(IDataObject *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (guid_eq_c(riid, &EXPLORER_IID_IUnknown) || guid_eq_c(riid, &EXPLORER_IID_IDataObject)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE do_AddRef(IDataObject *self) {
+    return (ULONG)InterlockedIncrement(&((ExplorerDataObj *)self)->ref);
+}
+static ULONG STDMETHODCALLTYPE do_Release(IDataObject *self) {
+    ExplorerDataObj *d = (ExplorerDataObj *)self;
+    LONG r = InterlockedDecrement(&d->ref);
+    if (r == 0) {
+        if (d->hdrop) GlobalFree(d->hdrop);
+        free(d);
+    }
+    return (ULONG)r;
+}
+static int is_hdrop_fmt_c(FORMATETC *fmt) {
+    return fmt && fmt->cfFormat == CF_HDROP
+        && (fmt->dwAspect & DVASPECT_CONTENT) != 0
+        && (fmt->tymed & TYMED_HGLOBAL) != 0;
+}
+static HRESULT STDMETHODCALLTYPE do_GetData(IDataObject *self, FORMATETC *fmt, STGMEDIUM *med) {
+    ExplorerDataObj *d = (ExplorerDataObj *)self;
+    if (!med) return E_POINTER;
+    if (!is_hdrop_fmt_c(fmt) || !d->hdrop || d->hdrop_bytes == 0) return DV_E_FORMATETC;
+    HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, d->hdrop_bytes);
+    if (!copy) return E_OUTOFMEMORY;
+    void *dst = GlobalLock(copy);
+    const void *src = GlobalLock(d->hdrop);
+    if (!dst || !src) {
+        if (dst) GlobalUnlock(copy);
+        if (src) GlobalUnlock(d->hdrop);
+        GlobalFree(copy);
+        return E_OUTOFMEMORY;
+    }
+    memcpy(dst, src, d->hdrop_bytes);
+    GlobalUnlock(d->hdrop);
+    GlobalUnlock(copy);
+    memset(med, 0, sizeof(*med));
+    med->tymed = TYMED_HGLOBAL;
+    med->hGlobal = copy;
+    med->pUnkForRelease = NULL;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE do_GetDataHere(IDataObject *self, FORMATETC *fmt, STGMEDIUM *med) {
+    (void)self; (void)fmt; (void)med; return E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE do_QueryGetData(IDataObject *self, FORMATETC *fmt) {
+    (void)self; return is_hdrop_fmt_c(fmt) ? S_OK : DV_E_FORMATETC;
+}
+static HRESULT STDMETHODCALLTYPE do_GetCanonicalFormatEtc(IDataObject *self, FORMATETC *in, FORMATETC *out) {
+    (void)self; (void)in; if (out) out->ptd = NULL; return DATA_S_SAMEFORMATETC;
+}
+static HRESULT STDMETHODCALLTYPE do_SetData(IDataObject *self, FORMATETC *fmt, STGMEDIUM *med, BOOL release) {
+    (void)self; (void)fmt; (void)med; (void)release; return E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE do_EnumFormatEtc(IDataObject *self, DWORD dir, IEnumFORMATETC **out) {
+    (void)self;
+    if (!out) return E_POINTER;
+    if (dir != DATADIR_GET) { *out = NULL; return E_NOTIMPL; }
+    ExplorerEnumFmt *ef = (ExplorerEnumFmt *)calloc(1, sizeof(ExplorerEnumFmt));
+    if (!ef) return E_OUTOFMEMORY;
+    ef->iface.lpVtbl = &g_ef_vtbl;
+    ef->ref = 1;
+    ef->idx = 0;
+    *out = &ef->iface;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE do_DAdvise(IDataObject *self, FORMATETC *fmt, DWORD advf, IAdviseSink *sink, DWORD *conn) {
+    (void)self; (void)fmt; (void)advf; (void)sink; (void)conn; return OLE_E_ADVISENOTSUPPORTED;
+}
+static HRESULT STDMETHODCALLTYPE do_DUnadvise(IDataObject *self, DWORD conn) {
+    (void)self; (void)conn; return OLE_E_ADVISENOTSUPPORTED;
+}
+static HRESULT STDMETHODCALLTYPE do_EnumDAdvise(IDataObject *self, IEnumSTATDATA **out) {
+    (void)self; if (out) *out = NULL; return OLE_E_ADVISENOTSUPPORTED;
+}
+
+static IDataObjectVtbl g_do_vtbl = {
+    do_QueryInterface, do_AddRef, do_Release,
+    do_GetData, do_GetDataHere, do_QueryGetData, do_GetCanonicalFormatEtc,
+    do_SetData, do_EnumFormatEtc, do_DAdvise, do_DUnadvise, do_EnumDAdvise
+};
+
+typedef struct ExplorerDropSource {
+    IDropSource iface;
+    LONG ref;
+} ExplorerDropSource;
+
+static HRESULT STDMETHODCALLTYPE ds_QueryInterface(IDropSource *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (guid_eq_c(riid, &EXPLORER_IID_IUnknown) || guid_eq_c(riid, &EXPLORER_IID_IDropSource)) {
+        *ppv = self;
+        self->lpVtbl->AddRef(self);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE ds_AddRef(IDropSource *self) {
+    return (ULONG)InterlockedIncrement(&((ExplorerDropSource *)self)->ref);
+}
+static ULONG STDMETHODCALLTYPE ds_Release(IDropSource *self) {
+    ExplorerDropSource *ds = (ExplorerDropSource *)self;
+    LONG r = InterlockedDecrement(&ds->ref);
+    if (r == 0) free(ds);
+    return (ULONG)r;
+}
+static HRESULT STDMETHODCALLTYPE ds_QueryContinueDrag(IDropSource *self, BOOL esc, DWORD keys) {
+    (void)self;
+    if (esc) return DRAGDROP_S_CANCEL;
+    if ((keys & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ds_GiveFeedback(IDropSource *self, DWORD effect) {
+    (void)self; (void)effect; return DRAGDROP_S_USEDEFAULTCURSORS;
+}
+
+static IDropSourceVtbl g_ds_vtbl = {
+    ds_QueryInterface, ds_AddRef, ds_Release, ds_QueryContinueDrag, ds_GiveFeedback
+};
+
+// Returns 0 = cancelled/none, 1 = copied, 2 = moved.
+uint32_t explorer_win_start_external_drag(const uint8_t *packed, size_t packed_len) {
+    if (!packed || packed_len == 0) return 0u;
+    size_t pos = 0, total_chars = 1;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos); pos += 4;
+        if (pos + plen > packed_len) return 0u;
+        if (plen > 0) {
+            int need = MultiByteToWideChar(CP_UTF8, 0, (const char *)(packed + pos), (int)plen, NULL, 0);
+            if (need <= 0) return 0u;
+            total_chars += (size_t)need + 1u;
+        }
+        pos += plen;
+    }
+    if (total_chars <= 1) return 0u;
+
+    size_t drop_bytes = sizeof(DROPFILES) + total_chars * sizeof(wchar_t);
+    HGLOBAL hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, drop_bytes);
+    if (!hdrop) return 0u;
+    DROPFILES *df = (DROPFILES *)GlobalLock(hdrop);
+    if (!df) { GlobalFree(hdrop); return 0u; }
+    df->pFiles = (DWORD)sizeof(DROPFILES);
+    df->fWide = TRUE;
+    wchar_t *dst = (wchar_t *)((uint8_t *)df + sizeof(DROPFILES));
+    pos = 0;
+    size_t wpos = 0;
+    while (pos + 4 <= packed_len) {
+        uint32_t plen = read_u32_le(packed + pos); pos += 4;
+        if (plen > 0) {
+            int w = MultiByteToWideChar(CP_UTF8, 0, (const char *)(packed + pos), (int)plen, dst + wpos, (int)(total_chars - wpos));
+            if (w <= 0) { GlobalUnlock(hdrop); GlobalFree(hdrop); return 0u; }
+            wpos += (size_t)w;
+            dst[wpos++] = L'\0';
+        }
+        pos += plen;
+    }
+    dst[wpos] = L'\0';
+    GlobalUnlock(hdrop);
+
+    ensure_ole_init_c();
+    ExplorerDataObj *dobj = (ExplorerDataObj *)calloc(1, sizeof(ExplorerDataObj));
+    ExplorerDropSource *dsrc = (ExplorerDropSource *)calloc(1, sizeof(ExplorerDropSource));
+    if (!dobj || !dsrc) {
+        free(dobj);
+        free(dsrc);
+        GlobalFree(hdrop);
+        return 0u;
+    }
+    dobj->iface.lpVtbl = &g_do_vtbl;
+    dobj->ref = 1;
+    dobj->hdrop = hdrop;
+    dobj->hdrop_bytes = drop_bytes;
+    dsrc->iface.lpVtbl = &g_ds_vtbl;
+    dsrc->ref = 1;
+
+    DWORD effect = DROPEFFECT_NONE;
+    HRESULT hr = DoDragDrop(&dobj->iface, &dsrc->iface, DROPEFFECT_COPY | DROPEFFECT_MOVE, &effect);
+    dsrc->iface.lpVtbl->Release(&dsrc->iface);
+    dobj->iface.lpVtbl->Release(&dobj->iface);
+
+    if (hr == DRAGDROP_S_DROP) {
+        if ((effect & DROPEFFECT_MOVE) != 0) return 2u;
+        if ((effect & DROPEFFECT_COPY) != 0) return 1u;
+    }
+    return 0u;
 }

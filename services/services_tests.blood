@@ -111,7 +111,7 @@ test "memory backend executes create, rename, copy, move, recycle, delete, and l
 }
 
 test "live win32 services enumerate drives and C root" {
-    provide { std.Unsafe, explorer.win32.WinFsSys, FsService.Live, ShellService.Live } {
+    provide { std.Unsafe, explorer.win32.WinFsSys, explorer.win32.WinChromeSys, FsService.Live, ShellService.Live } {
         let drives = ShellService.list_drives()
         assert !drives.is_empty()
         let first_root = drives[0].root_path.clone()
@@ -735,5 +735,26 @@ test "live win32 Slot D STA media worker decodes image and parses exif off ui th
         assert got is .Some(m) && m.job_id == jid && m.ok && m.tex_w == 32u32 && m.tex_h == 16u32 && m.rgba.len() == 32u64 * 16u64 * 4u64
         let next_gen = JobService.cancel_media_jobs()
         assert next_gen > gen
+    }
+}
+
+test "memory shell service queues external OLE drops and logs drag-out effect" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let log_a = backend.log_handle()
+    provide { ShellService.MemoryShared(move fs_a, move log_a) } {
+        assert ShellService.register_drop_target(99u64)
+        assert !ShellService.has_external_drop()
+        backend.queue_external_drop(120.0, 240.0, true, ["C:/Users/dev/notes.md"])
+        assert ShellService.has_external_drop()
+        let got = ShellService.poll_external_drop()
+        assert got is .Some((dx, dy, true, ps)) && dx == 120.0 && dy == 240.0 && ps == ["C:\\Users\\dev\\notes.md"]
+        assert !ShellService.has_external_drop()
+
+        backend.set_external_drag_result(2u32)
+        assert ShellService.start_external_drag(["C:/Users/dev/notes.md"]) == 2u32
+        assert backend.external_drag_calls().len() == 1u64
+        ShellService.revoke_drop_target(99u64)
     }
 }

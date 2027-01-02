@@ -116,6 +116,12 @@ pub fn main() -> u8 {
         )
         let state = explorer.ui.shell.ShellState.initial()
         state.host_handle = sh.host_handle()
+        let drop_registered = explorer.services.ShellService.register_drop_target(state.host_handle)
+        defer {
+            if drop_registered {
+                explorer.services.ShellService.revoke_drop_target(state.host_handle)
+            }
+        }
         explorer.ui.shell.sync_titlebar_rects(state)
         let boot_cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
         boot_cmds.after(std.time.millis(350), .WatchTick)
@@ -191,6 +197,11 @@ pub fn main() -> u8 {
                 explorer.ui.shell.draw,
                 |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
             )
+            if explorer.services.ShellService.has_external_drop() {
+                let ext_cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
+                ext_cmds.after(std.time.millis(0), .CheckExternalDrop { scale: safe_scale })
+                ui.dispatch_enqueue(mut scene, move ext_cmds)
+            }
             if !alive || scene.quit || !sh.is_open() { break }
         }
         0u8

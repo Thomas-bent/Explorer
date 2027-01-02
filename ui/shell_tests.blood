@@ -1817,3 +1817,97 @@ test "shell Batch Rename previews live, blocks conflicts, handles chain cycles, 
         assert s.status_message == explorer.core.strings.ARCHIVE_READ_ONLY
     }
 }
+
+test "shell external OLE drag-and-drop handles drop-in Copy/Move, archive guard, drag-out handoff/cancel/move, and lints Dark/Light" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // 1. Drop-In Copy into active pane (`Empty`).
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        backend.queue_external_drop(600.0, 400.0, true, ["C:\\README.txt"])
+        assert explorer.services.ShellService.has_external_drop()
+        dispatch(mut s, .CheckExternalDrop { scale: 1.0 })
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\Empty", "README.txt")
+        assert fs_has_entry("C:\\", "README.txt")
+
+        // 2. Drop-In Move onto hovered folder row (`explorer` at index 0 in `projects`).
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects" })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        let list = ui.key("win_stack").child("root").child("body").child("panes").child("pane_primary").child("file_list")
+        let exp_r = node_rect(w, list.child("row").index(0u64))
+        backend.queue_external_drop(exp_r.x + exp_r.w * 0.5, exp_r.y + exp_r.h * 0.5, false, ["C:\\Users\\dev\\notes.md"])
+        dispatch(mut s, .CheckExternalDrop { scale: 1.0 })
+        let _ = backend.complete_file_job()
+        dispatch(mut s, .JobTick)
+        assert fs_has_entry("C:\\Users\\dev\\Documents\\projects\\explorer", "notes.md")
+        assert !fs_has_entry("C:\\Users\\dev", "notes.md")
+
+        // 3. External Drop-In into virtual archive is rejected cleanly.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads\\bundle.zip::" })
+        backend.queue_external_drop(600.0, 400.0, true, ["C:\\README.txt"])
+        dispatch(mut s, .CheckExternalDrop { scale: 1.0 })
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.ARCHIVE_READ_ONLY
+
+        // 4. Drag-Out handoff when pointer leaves window bounds: cancel (effect 0) vs move (effect 2).
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects" })
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        backend.set_external_drag_result(0u32)
+        dispatch(mut s, .RowPointerDown { pane: .Primary, index: 2u64, mods: ui.Mods {}, x: 300.0, y: 180.0 })
+        dispatch(mut s, .DragStep { kind: 0u8, x: -24.0, y: 180.0, copy_mode: false })
+        assert s.drag is .None
+        assert backend.external_drag_calls().len() == 1u64
+        assert s.status_message != explorer.core.strings.MOVED_STATUS
+
+        // Move effect (2) refreshes panes and sets Moved feedback.
+        backend.set_external_drag_result(2u32)
+        dispatch(mut s, .RowPointerDown { pane: .Primary, index: 2u64, mods: ui.Mods {}, x: 300.0, y: 180.0 })
+        dispatch(mut s, .DragStep { kind: 0u8, x: 1240.0, y: 180.0, copy_mode: false })
+        assert s.drag is .None
+        assert backend.external_drag_calls().len() == 2u64
+        assert s.status_message == explorer.core.strings.MOVED_STATUS
+
+        // Light mode lint check.
+        dispatch(mut s, .ToggleTheme)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // 5. Drag-Out of virtual archive entry is blocked with ARCHIVE_READ_ONLY.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads\\bundle.zip::" })
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 0u64, mods: ui.Mods {} })
+        dispatch(mut s, .RowPointerDown { pane: .Primary, index: 0u64, mods: ui.Mods {}, x: 300.0, y: 120.0 })
+        dispatch(mut s, .DragStep { kind: 0u8, x: -20.0, y: 120.0, copy_mode: false })
+        assert s.drag is .None
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.ARCHIVE_READ_ONLY
+        assert backend.external_drag_calls().len() == 2u64
+    }
+}

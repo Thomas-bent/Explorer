@@ -310,6 +310,32 @@ pub fn MemoryBackend.revealed_paths(b: MemoryBackend) -> Vec<str> {
     }
 }
 
+pub fn MemoryBackend.queue_external_drop(
+    b: MemoryBackend,
+    x: f32,
+    y: f32,
+    copy_mode: bool,
+    paths: [str],
+) {
+    let copied: Vec<str> = []
+    for p in paths { copied.push(explorer.core.nav.normalize_path(p)) }
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.ext_drops.push((x, y, copy_mode, move copied))
+    }
+}
+
+pub fn MemoryBackend.set_external_drag_result(b: MemoryBackend, effect: u32) {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.ext_drag_result = effect
+    }
+}
+
+pub fn MemoryBackend.external_drag_calls(b: MemoryBackend) -> Vec<Vec<str>> {
+    std.sync.Shared.with_mutex(b.log) { mut l =>
+        l.ext_drag_calls.clone()
+    }
+}
+
 pub fn MemoryBackend.close(move b: MemoryBackend) {
     let MemoryBackend { fs, log, watch, chrome, config, jobs } = move b
     release_mem_fs(move fs)

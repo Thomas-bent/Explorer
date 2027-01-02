@@ -17,10 +17,15 @@ pub service ShellService {
     fn open_in_terminal(dir_path: str) fails { explorer.core.model.FsError }
     fn show_properties(path: str) fails { explorer.core.model.FsError }
     fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError }
+    fn register_drop_target(hwnd: u64) -> bool
+    fn revoke_drop_target(hwnd: u64)
+    fn has_external_drop() -> bool
+    fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)>
+    fn start_external_drag(paths: [str]) -> u32
 }
 
 /// Live Windows shell layer backed by `explorer.win32`.
-pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
+pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys, explorer.win32.WinChromeSys } {
     fn list_drives() -> Vec<explorer.core.model.DriveInfo> {
         explorer.win32.list_drives()
     }
@@ -70,5 +75,25 @@ pub layer ShellService.Live: ShellService needs { explorer.win32.WinFsSys } {
 
     fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError } {
         explorer.win32.reveal_in_explorer(path)?
+    }
+
+    fn register_drop_target(hwnd: u64) -> bool {
+        explorer.win32.register_drop_target(hwnd)
+    }
+
+    fn revoke_drop_target(hwnd: u64) {
+        explorer.win32.revoke_drop_target(hwnd)
+    }
+
+    fn has_external_drop() -> bool {
+        explorer.win32.has_external_drop()
+    }
+
+    fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)> {
+        explorer.win32.poll_external_drop()
+    }
+
+    fn start_external_drag(paths: [str]) -> u32 {
+        explorer.win32.start_external_drag(paths)
     }
 }
