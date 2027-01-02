@@ -1,6 +1,6 @@
 Package {
     name: "explorer"
-    version: "0.8.1"
+    version: "0.9.0"
     entry: "explorer.main"
     windows: Windows {
         icon: "assets/blood-explorer.ico"
@@ -13,7 +13,7 @@ Package {
         windows: Link {
             c_sources: ["win32/win32_fs.c"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
-            libs: ["kernel32", "shell32", "user32", "ole32", "gdi32"]
+            libs: ["kernel32", "shell32", "user32", "ole32", "gdi32", "winhttp", "advapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

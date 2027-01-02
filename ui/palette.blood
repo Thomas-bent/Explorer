@@ -6,6 +6,7 @@ namespace explorer.ui.palette
 pub struct PaletteFlags {
     pub split_view: bool
     pub show_hidden: bool
+    pub win_menu_registered: bool
 }
 
 /// Action carried by a UI command palette row (wraps core actions plus UI-local commands).
@@ -24,6 +25,7 @@ pub enum UiPaletteAction {
     CalcFolderSizes
     QuickLook
     BatchRename
+    ToggleWinContextMenu
     Undo
     Redo
 }
@@ -126,6 +128,11 @@ pub fn build_ui_palette_items(
         label: explorer.core.strings.BATCH_RENAME,
         hint: "Ctrl+Shift+R",
         action: .BatchRename,
+    })
+    out.push(UiPaletteItem {
+        label: if flags.win_menu_registered { explorer.core.strings.REMOVE_WIN_CONTEXT_MENU } else { explorer.core.strings.ADD_WIN_CONTEXT_MENU },
+        hint: "",
+        action: .ToggleWinContextMenu,
     })
     out.push(UiPaletteItem {
         label: explorer.core.strings.UNDO,

@@ -201,3 +201,10 @@ pub const BATCH_APPLY: str = "Apply"
 pub const BATCH_CONFLICT: str = "Conflict"
 pub const BATCH_NO_CHANGES: str = "No changes"
 pub const BATCH_RENAMED_STATUS: str = "Renamed"
+
+// Windows shell integration and updates
+pub const ADD_WIN_CONTEXT_MENU: str = "Add to Windows context menu"
+pub const REMOVE_WIN_CONTEXT_MENU: str = "Remove from Windows context menu"
+pub const WIN_CONTEXT_MENU_ADDED: str = "Added to Windows context menu"
+pub const WIN_CONTEXT_MENU_REMOVED: str = "Removed from Windows context menu"
+pub const UPDATE_AVAILABLE: str = "Update"

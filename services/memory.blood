@@ -19,6 +19,7 @@ pub struct MemoryShellLog {
     pub ext_drag_calls: Vec<Vec<str>>
     pub ext_drag_result: u32
     pub drop_targets: Vec<u64>
+    pub shell_menu_registered: bool
 }
 
 priv fn empty_shell_log() -> MemoryShellLog {
@@ -34,6 +35,7 @@ priv fn empty_shell_log() -> MemoryShellLog {
         ext_drag_calls: [],
         ext_drag_result: 0u32,
         drop_targets: [],
+        shell_menu_registered: false,
     }
 }
 
@@ -712,6 +714,18 @@ pub layer ShellService.MemoryShared(
             l.ext_drag_result
         }
     }
+
+    fn is_shell_menu_registered() -> bool {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.shell_menu_registered
+        }
+    }
+
+    fn set_shell_menu_registered(enable: bool) fails { explorer.core.model.FsError } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.shell_menu_registered = enable
+        }
+    }
 }
 
 /// Default deterministic in-memory `ShellService` matching the sample tree.
@@ -815,6 +829,14 @@ pub layer ShellService.Memory: ShellService {
             l.ext_drag_calls.push(move copied)
             l.ext_drag_result
         }
+    }
+
+    fn is_shell_menu_registered() -> bool {
+        log.with { mut l => l.shell_menu_registered }
+    }
+
+    fn set_shell_menu_registered(enable: bool) fails { explorer.core.model.FsError } {
+        log.with { mut l => l.shell_menu_registered = enable }
     }
 }
 
@@ -1509,6 +1531,8 @@ pub struct MemoryJobState {
     pub media_gen: u64
     pub pending_media: Vec<PendingMediaJob>
     pub completed_media: Vec<explorer.core.jobs.MediaJobDone>
+    pub update_checks: Vec<str>
+    pub completed_update: Option<explorer.core.update.UpdateInfo>
 }
 
 priv fn empty_job_state() -> MemoryJobState {
@@ -1523,6 +1547,8 @@ priv fn empty_job_state() -> MemoryJobState {
         media_gen: 1u64,
         pending_media: [],
         completed_media: [],
+        update_checks: [],
+        completed_update: .None,
     }
 }
 
@@ -1850,6 +1876,18 @@ pub layer JobService.Memory: JobService {
     fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> {
         state.with { mut st => mem_take_completed_media(mut st) }
     }
+
+    fn start_update_check(current_version: str) {
+        state.with { mut st => st.update_checks.push(current_version.clone()) }
+    }
+
+    fn take_completed_update() -> Option<explorer.core.update.UpdateInfo> {
+        state.with { mut st =>
+            let out = st.completed_update.clone()
+            st.completed_update = .None
+            out
+        }
+    }
 }
 
 /// Shared stateful in-memory `JobService` driven deterministically via `MemoryBackend`.
@@ -1931,6 +1969,20 @@ pub layer JobService.MemoryShared(
     fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> {
         std.sync.Shared.with_mutex(jobs) { mut st =>
             mem_take_completed_media(mut st)
+        }
+    }
+
+    fn start_update_check(current_version: str) {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            st.update_checks.push(current_version.clone())
+        }
+    }
+
+    fn take_completed_update() -> Option<explorer.core.update.UpdateInfo> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            let out = st.completed_update.clone()
+            st.completed_update = .None
+            out
         }
     }
 }

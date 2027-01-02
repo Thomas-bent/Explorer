@@ -70,6 +70,17 @@ try {
     $key.Close()
 }
 
+# HKCU Windows context menu entries
+foreach ($regPath in @(
+    "HKCU:\Software\Classes\Directory\shell\BloodExplorer",
+    "HKCU:\Software\Classes\Directory\Background\shell\BloodExplorer"
+)) {
+    if (Test-Path -LiteralPath $regPath) {
+        Remove-Item -LiteralPath $regPath -Recurse -Force
+        Write-Host "Removed registry key $regPath"
+    }
+}
+
 # Install directory
 if (Test-Path -LiteralPath $root) {
     Remove-Item -LiteralPath $root -Recurse -Force

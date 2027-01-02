@@ -1911,3 +1911,87 @@ test "shell external OLE drag-and-drop handles drop-in Copy/Move, archive guard,
         assert backend.external_drag_calls().len() == 2u64
     }
 }
+
+test "shell CLI startup path opens dir or selects file, toggles Win context menu via palette, and renders/opens update pill" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let log_check = backend.log_handle()
+    defer std.sync.Shared.release_mutex(move log_check)
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        // 1. CLI directory argument opens directly there.
+        let s_dir = explorer.ui.shell.ShellState.initial_with_path(.Some("C:\\Users\\dev\\Downloads"))
+        assert explorer.core.nav.current(s_dir.tabs[0u64].pane.history) == "C:\\Users\\dev\\Downloads"
+
+        // 2. CLI file argument opens parent folder and selects that file.
+        let s_file = explorer.ui.shell.ShellState.initial_with_path(.Some("C:\\Users\\dev\\Documents\\projects\\TODO.md"))
+        assert explorer.core.nav.current(s_file.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+        let sel_ix = s_file.tabs[0u64].pane.selection.first_selected() ?? 99u64
+        assert s_file.tabs[0u64].pane.entries[sel_ix].name == "TODO.md"
+
+        // 3. Missing CLI path falls back cleanly.
+        let s_fb = explorer.ui.shell.ShellState.initial_with_path(.Some("C:\\NoSuchFolder"))
+        assert explorer.core.nav.current(s_fb.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects"
+
+        // 4. Command Palette toggles Windows HKCU context menu on/off.
+        assert !explorer.services.ShellService.is_shell_menu_registered()
+        dispatch(mut s_fb, .OpenPalette)
+        dispatch(mut s_fb, .PaletteQueryChanged { value: "windows context menu" })
+        dispatch(mut s_fb, .PaletteExecute { index: 0u64 })
+        assert explorer.services.ShellService.is_shell_menu_registered()
+        assert s_fb.status_message == explorer.core.strings.WIN_CONTEXT_MENU_ADDED
+        dispatch(mut s_fb, .OpenPalette)
+        dispatch(mut s_fb, .PaletteQueryChanged { value: "windows context menu" })
+        dispatch(mut s_fb, .PaletteExecute { index: 0u64 })
+        assert !explorer.services.ShellService.is_shell_menu_registered()
+        assert s_fb.status_message == explorer.core.strings.WIN_CONTEXT_MENU_REMOVED
+
+        // 5. Async update check sets quiet status bar pill; clicking opens MSI URL; lint == 0 in Dark & Light.
+        backend.set_available_update(explorer.core.update.UpdateInfo {
+            version: "0.9.9",
+            download_url: "https://example.com/Blood-Explorer-v0.9.9.msi",
+            release_url: "https://example.com/releases/v0.9.9",
+        })
+        explorer.services.JobService.start_update_check("0.9.0")
+        s_fb.update_check_pending = true
+        assert backend.update_checks_count() == 1u64
+        dispatch(mut s_fb, .JobTick)
+        assert !s_fb.update_check_pending
+        assert s_fb.available_update is .Some(u) && u.version == "0.9.9"
+
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = w.step_with(s_fb, mut sh, text, explorer.ui.shell.draw)
+        let upd_btn_id = ui.key("win_stack").child("root").child("status_bar").child("status_row").child("btn_update")
+        assert w.slab.shown.find(upd_btn_id) is .Some(_)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        dispatch(mut s_fb, .ToggleTheme)
+        w.invalidate()
+        let _ = w.step_with(s_fb, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        click_node(mut w, mut s_fb, upd_btn_id)
+        let opened = std.sync.Shared.with_mutex(log_check) { mut l => l.opened_paths.clone() }
+        assert opened.len() == 1u64
+    }
+}

@@ -81,6 +81,7 @@ priv fn sync_quick_look_textures(mut sh: ui.Window, mut s: explorer.ui.shell.She
 pub fn main() -> u8 {
     provide {
         std.Unsafe,
+        std.sys.SystemEnv,
         explorer.win32.WinFsSys,
         explorer.win32.WinChromeSys,
         explorer.services.FsService.Live,
@@ -114,8 +115,15 @@ pub fn main() -> u8 {
             boot_cfg.window_w,
             boot_cfg.window_h,
         )
-        let state = explorer.ui.shell.ShellState.initial()
+        let cli_args = std.os.args()
+        let state = if cli_args.len() > 1u64 {
+            explorer.ui.shell.ShellState.initial_with_path(.Some(cli_args[1u64].clone()))
+        } else {
+            explorer.ui.shell.ShellState.initial()
+        }
         state.host_handle = sh.host_handle()
+        explorer.services.JobService.start_update_check("0.9.0")
+        state.update_check_pending = true
         let drop_registered = explorer.services.ShellService.register_drop_target(state.host_handle)
         defer {
             if drop_registered {

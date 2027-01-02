@@ -1,0 +1,23 @@
+namespace explorer.core.update_tests
+
+test "parse_semver and is_newer_version compare cleanly" {
+    assert explorer.core.update.parse_semver("v0.9.0") == .Some((0u64, 9u64, 0u64))
+    assert explorer.core.update.parse_semver("1.2.3") == .Some((1u64, 2u64, 3u64))
+    assert explorer.core.update.parse_semver("bad") == .None
+    assert explorer.core.update.is_newer_version("0.8.1", "v0.9.0")
+    assert explorer.core.update.is_newer_version("0.9.0", "1.0.0")
+    assert !explorer.core.update.is_newer_version("0.9.0", "0.9.0")
+    assert !explorer.core.update.is_newer_version("0.9.1", "0.9.0")
+}
+
+test "parse_github_release_json extracts tag, html_url, and first msi asset" {
+    let sample = "{\"tag_name\":\"v0.10.0\",\"html_url\":\"https://github.com/Thomas-bent/Explorer/releases/tag/v0.10.0\",\"assets\":[{\"browser_download_url\":\"https://example.com/app.zip\"},{\"browser_download_url\":\"https://example.com/Blood-Explorer-v0.10.0.msi\"}]}"
+    let .Some(info) = explorer.core.update.parse_github_release_json(sample) else {
+        assert false
+        return
+    }
+    assert info.version == "0.10.0"
+    assert info.download_url == "https://example.com/Blood-Explorer-v0.10.0.msi"
+    assert info.release_url == "https://github.com/Thomas-bent/Explorer/releases/tag/v0.10.0"
+    assert explorer.core.update.parse_github_release_json("{}") == .None
+}

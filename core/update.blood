@@ -1,0 +1,157 @@
+namespace explorer.core.update
+
+/// Parsed GitHub release update metadata.
+@derive(Eq, Show)
+pub struct UpdateInfo {
+    pub version: str
+    pub download_url: str
+    pub release_url: str
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    .Some(val)
+}
+
+/// Parses a `major.minor.patch` SemVer string with an optional leading `v`/`V`.
+pub fn parse_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let clean = if s.byte(0u64) == 'v' || s.byte(0u64) == 'V' {
+        s[1u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+    // Strip optional pre-release/build suffix after '-' or '+'.
+    let cut = clean.len()
+    for i in 0u64..clean.len() {
+        let b = clean.byte(i)
+        if b == '-' || b == '+' {
+            cut = i
+            break
+        }
+    }
+    let core_str = clean[0..cut].clone()
+    let parts = core_str.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(maj) = parse_u64_digits(parts[0u64]) else { return .None }
+    let .Some(min) = parse_u64_digits(parts[1u64]) else { return .None }
+    let .Some(pat) = parse_u64_digits(parts[2u64]) else { return .None }
+    .Some((maj, min, pat))
+}
+
+/// Returns true when `latest` parses to a strictly newer SemVer than `current`.
+pub fn is_newer_version(current: str, latest: str) -> bool {
+    let .Some((cm, cn, cp)) = parse_semver(current) else { return false }
+    let .Some((lm, ln, lp)) = parse_semver(latest) else { return false }
+    if lm != cm { return lm > cm }
+    if ln != cn { return ln > cn }
+    lp > cp
+}
+
+priv fn read_json_string_at(s: str, start_quote: u64) -> Option<(str, u64)> {
+    if start_quote >= s.len() || s.byte(start_quote) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start_quote + 1u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < n {
+            let nb = s.byte(i + 1u64)
+            if nb == '"' || nb == '\\' || nb == '/' {
+                out.push_byte(nb)
+            } else if nb == 'n' {
+                out.push_byte('\n')
+            } else {
+                out.push_byte(nb)
+            }
+            i += 2u64
+        } else if b == '"' {
+            return .Some((out.to_str() ?? "", i + 1u64))
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn find_json_string_field(json: str, key: str, from: u64) -> Option<(str, u64)> {
+    let needle = "\"$key\""
+    let pos = from
+    let n = json.len()
+    while pos < n {
+        let .Ok(idx) = try json[pos..n].find(needle) else {
+            return .None
+        }
+        let abs = pos + idx + needle.len()
+        let p = abs
+        while p < n && (json.byte(p) == ' ' || json.byte(p) == '\t' || json.byte(p) == '\r' || json.byte(p) == '\n') {
+            p += 1u64
+        }
+        if p < n && json.byte(p) == ':' {
+            p += 1u64
+            while p < n && (json.byte(p) == ' ' || json.byte(p) == '\t' || json.byte(p) == '\r' || json.byte(p) == '\n') {
+                p += 1u64
+            }
+            if p < n && json.byte(p) == '"' {
+                return read_json_string_at(json, p)
+            }
+        }
+        pos = abs
+    }
+    .None
+}
+
+/// Extracts `tag_name`, `html_url`, and the first `.msi` `browser_download_url`
+/// from a GitHub Releases API JSON response.
+pub fn parse_github_release_json(json: str) -> Option<UpdateInfo> {
+    if json.trim().is_empty() {
+        return .None
+    }
+    let .Some((tag, _)) = find_json_string_field(json, "tag_name", 0u64) else {
+        return .None
+    }
+    if parse_semver(tag) is .None {
+        return .None
+    }
+    let release_url = match find_json_string_field(json, "html_url", 0u64) {
+        .Some((u, _)) => u,
+        .None => "",
+    }
+    let download_url = ""
+    let scan: u64 = 0u64
+    while find_json_string_field(json, "browser_download_url", scan) is .Some((u, next_pos)) {
+        if explorer.core.listing.cmp_ascii_ci(u, "") != .Equal && (u.ends_with(".msi") || u.ends_with(".MSI")) {
+            download_url = u
+            break
+        }
+        scan = next_pos
+    }
+    let clean_ver = if tag.byte(0u64) == 'v' || tag.byte(0u64) == 'V' {
+        tag[1u64..tag.len()].clone()
+    } else {
+        tag
+    }
+    .Some(UpdateInfo {
+        version: clean_ver,
+        download_url,
+        release_url,
+    })
+}

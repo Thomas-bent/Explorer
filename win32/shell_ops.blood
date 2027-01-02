@@ -313,3 +313,15 @@ pub fn start_external_drag(paths: [str]) -> u32 needs { WinFsSys } {
     }
     WinFsSys.start_external_drag_raw(packed.view_of())
 }
+
+/// Returns true when the zero-UAC HKCU `"Open in Blood-Explorer"` context menu is registered.
+pub fn is_shell_menu_registered() -> bool needs { WinFsSys } {
+    WinFsSys.is_shell_menu_registered_raw() != 0
+}
+
+/// Registers or removes the zero-UAC HKCU `"Open in Blood-Explorer"` context menu entries.
+pub fn set_shell_menu_registered(enable: bool) needs { WinFsSys } fails { explorer.core.model.FsError } {
+    if WinFsSys.set_shell_menu_raw(if enable { 1 } else { 0 }) != 0 {
+        fail make_win_error(5u32, "HKCU\\Software\\Classes\\Directory\\shell\\BloodExplorer")
+    }
+}

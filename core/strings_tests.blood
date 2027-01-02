@@ -180,12 +180,17 @@ priv fn all_strings() -> Vec<str> {
         BATCH_CONFLICT,
         BATCH_NO_CHANGES,
         BATCH_RENAMED_STATUS,
+        ADD_WIN_CONTEXT_MENU,
+        REMOVE_WIN_CONTEXT_MENU,
+        WIN_CONTEXT_MENU_ADDED,
+        WIN_CONTEXT_MENU_REMOVED,
+        UPDATE_AVAILABLE,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 162
+    assert entries.len() == 167
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

@@ -154,6 +154,9 @@ pub struct ShellState {
     pub quick_look_to_release: Vec<ui.ImageId>
     pub ql_fallback_preview: explorer.core.preview.PreviewData
     pub batch_rename: Option<explorer.ui.batch_rename.BatchRenameState> = .None
+    pub update_check_pending: bool = false
+    pub update_check_polls: u8 = 0u8
+    pub available_update: Option<explorer.core.update.UpdateInfo> = .None
 }
 
 @derive(Eq, Show)
@@ -255,6 +258,7 @@ pub enum ShellMsg {
     CancelBatchRename
     Undo
     Redo
+    OpenUpdate
     Noop
 }
 
@@ -365,6 +369,7 @@ pub fn has_active_jobs(s: ShellState) -> bool {
         || s.pending_folder_sizes_job_id != 0u64
         || s.pending_preview_job_id != 0u64
         || s.pending_ql_job_id != 0u64
+        || s.update_check_pending
         || !s.pending_thumb_keys.is_empty()
         || !s.pending_preload_keys.is_empty()
         || s.secondary_pane.pending_git_job_id != 0u64
@@ -1348,6 +1353,18 @@ pub fn ShellState.initial() -> ShellState needs {
     explorer.services.ArchiveService,
     explorer.services.JobService,
 } {
+    ShellState.initial_with_path(.None)
+}
+
+pub fn ShellState.initial_with_path(startup_path: Option<str>) -> ShellState needs {
+    explorer.services.FsService,
+    explorer.services.ShellService,
+    explorer.services.WatchService,
+    explorer.services.ConfigService,
+    explorer.services.PreviewService,
+    explorer.services.ArchiveService,
+    explorer.services.JobService,
+} {
     let cfg = explorer.services.ConfigService.load_config()
     let drives = explorer.services.ShellService.list_drives()
     let known_folders = explorer.services.ShellService.known_folders()
@@ -1378,6 +1395,30 @@ pub fn ShellState.initial() -> ShellState needs {
         next_id += 1u64
     }
     let active_ix = if cfg.active_tab_ix < tabs.len() { cfg.active_tab_ix } else { tabs.len() - 1u64 }
+    let start_select_path: Option<str> = .None
+    if startup_path is .Some(raw_arg) {
+        let trimmed = raw_arg.trim()
+        if !trimmed.is_empty() {
+            let norm_arg = explorer.core.nav.normalize_path(trimmed)
+            if (try explorer.services.FsService.list_dir(norm_arg)) is .Ok(_) {
+                let p = make_pane_at(norm_arg, sort, show_hidden)
+                tabs[active_ix].title = explorer.core.nav.folder_name(norm_arg)
+                tabs[active_ix].pane = move p
+            } else if entry_exists_in_parent(norm_arg) {
+                if explorer.core.nav.parent_path(norm_arg) is .Some(par) {
+                    let p = make_pane_at(par, sort, show_hidden)
+                    if find_entry_index(p.entries.view_of(), norm_arg) is .Some(fi) {
+                        p.selection = explorer.core.selection.SelectionState.single(fi)
+                        explorer.ui.file_list.ensure_row_visible(mut p.vlist, fi)
+                    }
+                    tabs[active_ix].title = explorer.core.nav.folder_name(par)
+                    tabs[active_ix].pane = move p
+                    start_select_path = .Some(norm_arg)
+                }
+            }
+        }
+    }
+    let _ = start_select_path
     let start_dir = explorer.core.nav.current(tabs[active_ix].pane.history)
 
     let sec_norm = explorer.core.nav.normalize_path(cfg.secondary_path)
@@ -1468,6 +1509,9 @@ pub fn ShellState.initial() -> ShellState needs {
         quick_look_to_release: [],
         ql_fallback_preview: explorer.core.preview.PreviewData.empty(),
         batch_rename: .None,
+        update_check_pending: false,
+        update_check_polls: 0u8,
+        available_update: .None,
     }
     sync_preview(mut state)
     sync_vlists_for_mode(mut state)
@@ -2796,6 +2840,13 @@ priv fn execute_palette_action(
         .BatchRename => {
             open_batch_rename(mut s)
         }
+        .ToggleWinContextMenu => {
+            let enable = !explorer.services.ShellService.is_shell_menu_registered()
+            match try explorer.services.ShellService.set_shell_menu_registered(enable) {
+                .Ok(()) => set_feedback(mut s, if enable { explorer.core.strings.WIN_CONTEXT_MENU_ADDED } else { explorer.core.strings.WIN_CONTEXT_MENU_REMOVED }, false)
+                .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+            }
+        }
         .Undo => {
             perform_undo(mut s)
         }
@@ -3276,6 +3327,8 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 free_text,
                 s.active_job,
                 .CancelActiveJob,
+                s.available_update,
+                .OpenUpdate,
             )
         }
 
@@ -4434,7 +4487,11 @@ pub fn on(
                 s.known_folders.view_of(),
                 s.pinned_folders.view_of(),
                 s.drives.view_of(),
-                explorer.ui.palette.PaletteFlags { split_view: s.split_view, show_hidden: s.show_hidden },
+                explorer.ui.palette.PaletteFlags {
+                    split_view: s.split_view,
+                    show_hidden: s.show_hidden,
+                    win_menu_registered: explorer.services.ShellService.is_shell_menu_registered(),
+                },
             ))
             cmds.focus(palette_input_id())
         }
@@ -4443,7 +4500,11 @@ pub fn on(
                 s.known_folders.view_of(),
                 s.pinned_folders.view_of(),
                 s.drives.view_of(),
-                explorer.ui.palette.PaletteFlags { split_view: s.split_view, show_hidden: s.show_hidden },
+                explorer.ui.palette.PaletteFlags {
+                    split_view: s.split_view,
+                    show_hidden: s.show_hidden,
+                    win_menu_registered: explorer.services.ShellService.is_shell_menu_registered(),
+                },
             )
             let filtered = explorer.ui.palette.filter_ui_palette_items(all.view_of(), value)
             s.palette = .Some(explorer.ui.palette.PaletteState {
@@ -4504,6 +4565,16 @@ pub fn on(
             drain_completed_folder_sizes(mut s)
             drain_completed_file_op(mut s)
             drain_completed_media_jobs(mut s)
+            if s.update_check_pending {
+                if explorer.services.JobService.take_completed_update() is .Some(info) {
+                    s.update_check_pending = false
+                    s.available_update = .Some(move info)
+                } else if s.update_check_polls >= 120u8 {
+                    s.update_check_pending = false
+                } else {
+                    s.update_check_polls += 1u8
+                }
+            }
             s.active_job = explorer.services.JobService.poll_active_progress()
         }
         .OpenQuickLook => {
@@ -4623,6 +4694,17 @@ pub fn on(
         .Redo => {
             s.context_menu = .None
             perform_redo(mut s)
+        }
+        .OpenUpdate => {
+            if s.available_update is .Some(upd) {
+                let target = if !upd.download_url.is_empty() { upd.download_url.clone() } else { upd.release_url.clone() }
+                if !target.is_empty() {
+                    match try explorer.services.ShellService.open_default(target) {
+                        .Ok(()) => set_feedback(mut s, "", false)
+                        .Err(err) => set_feedback(mut s, fs_error_message(err), true)
+                    }
+                }
+            }
         }
         .Noop => ()
     }
