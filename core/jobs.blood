@@ -47,6 +47,33 @@ pub struct FolderSizesJobDone {
     pub items: Vec<FolderSizeItem>
 }
 
+/// Priority/routing classification for asynchronous media decoding jobs (Slot D).
+@derive(Copy, Eq, Show)
+pub enum MediaPurpose {
+    Thumbnail
+    Preview
+    QuickLook
+    Preload
+}
+
+/// Completed asynchronous media thumbnail, preview, Quick-Look, or preload result.
+@derive(Eq, Show)
+pub struct MediaJobDone {
+    pub job_id: u64
+    pub gen: u64
+    pub purpose: MediaPurpose
+    pub path: str
+    pub modified_s: i64
+    pub width: u32
+    pub height: u32
+    pub tex_w: u32
+    pub tex_h: u32
+    pub rgba: Vec<u8>
+    pub format: str
+    pub exif: Option<explorer.core.preview.ExifMeta>
+    pub ok: bool
+}
+
 /// Returns completion progress ratio clamped to `[0.0, 1.0]`.
 pub fn progress_ratio(done: u64, total: u64) -> f32 {
     if total == 0u64 {

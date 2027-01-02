@@ -71,6 +71,20 @@ pub struct ThumbCacheEntry {
     pub dirty: bool
 }
 
+pub struct QuickLookCacheEntry {
+    pub key: str
+    pub modified_s: i64
+    pub width: u32
+    pub height: u32
+    pub tex_w: u32
+    pub tex_h: u32
+    pub rgba: Vec<u8>
+    pub format: str
+    pub exif: Option<explorer.core.preview.ExifMeta>
+    pub image_id: ui.ImageId
+    pub dirty: bool
+}
+
 pub struct ShellState {
     pub theme: explorer.ui.tokens.ThemeMode = .Dark
     pub tabs: Vec<TabItem>
@@ -127,6 +141,18 @@ pub struct ShellState {
     pub pending_folder_sizes_dir: str = ""
     pub pending_folder_sizes_pane: explorer.core.tabs.ActivePane = .Primary
     pub pending_folder_sizes_tab_id: u64 = 0u64
+    pub media_gen: u64 = 0u64
+    pub pending_thumb_keys: Vec<str>
+    pub pending_preview_job_id: u64 = 0u64
+    pub pending_preview_path: str = ""
+    pub pending_ql_job_id: u64 = 0u64
+    pub pending_ql_path: str = ""
+    pub pending_preload_keys: Vec<str>
+    pub quick_look_open: bool = false
+    pub quick_look_index: u64 = 0u64
+    pub quick_look_cache: Vec<QuickLookCacheEntry>
+    pub quick_look_to_release: Vec<ui.ImageId>
+    pub ql_fallback_preview: explorer.core.preview.PreviewData
 }
 
 @derive(Eq, Show)
@@ -211,6 +237,11 @@ pub enum ShellMsg {
     ThumbTick
     JobTick
     CancelActiveJob
+    OpenQuickLook
+    CloseQuickLook
+    QuickLookStep { delta: i64 }
+    QuickLookOpenDefault
+    QuickLookRecycle
     Undo
     Redo
     Noop
@@ -222,6 +253,10 @@ priv const SEARCH_MAX_RESULTS: u64 = 250u64
 priv const THUMB_CACHE_MAX: u64 = 96u64
 priv const THUMB_BATCH_PER_TICK: u64 = 6u64
 priv const THUMB_MAX_DIM: u32 = 160u32
+priv const PREVIEW_MAX_DIM: u32 = 512u32
+priv const QUICK_LOOK_MAX_DIM: u32 = 1280u32
+priv const QUICK_LOOK_CACHE_MAX: u64 = 5u64
+priv const PENDING_THUMB_CAP: u64 = 12u64
 
 priv fn set_feedback(mut s: ShellState, msg: str, is_error: bool) {
     s.status_message = msg.clone()
@@ -313,9 +348,16 @@ priv fn load_dir_into_pane(mut pane: PaneState, path: str, show_hidden: bool) ne
     }
 }
 
-/// Returns true while any background file, folder-size, or Git status job is pending.
+/// Returns true while any background file, folder-size, Git status, or media decode job is pending.
 pub fn has_active_jobs(s: ShellState) -> bool {
-    if s.pending_file_job_id != 0u64 || s.pending_folder_sizes_job_id != 0u64 || s.secondary_pane.pending_git_job_id != 0u64 {
+    if s.pending_file_job_id != 0u64
+        || s.pending_folder_sizes_job_id != 0u64
+        || s.pending_preview_job_id != 0u64
+        || s.pending_ql_job_id != 0u64
+        || !s.pending_thumb_keys.is_empty()
+        || !s.pending_preload_keys.is_empty()
+        || s.secondary_pane.pending_git_job_id != 0u64
+    {
         return true
     }
     for t in s.tabs {
@@ -324,6 +366,333 @@ pub fn has_active_jobs(s: ShellState) -> bool {
         }
     }
     false
+}
+
+priv fn list_contains_key(list: [str], key: str) -> bool {
+    for item in list {
+        if item == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_key(mut list: Vec<str>, key: str) {
+    let next: Vec<str> = []
+    for item in list {
+        if item != key {
+            next.push(item.clone())
+        }
+    }
+    list = move next
+}
+
+priv fn clear_ql_cache(mut s: ShellState) {
+    for entry in s.quick_look_cache {
+        if !entry.image_id.is_none() {
+            s.quick_look_to_release.push(entry.image_id)
+        }
+    }
+    s.quick_look_cache.clear()
+}
+
+priv fn cancel_media_and_reset(mut s: ShellState) needs { explorer.services.JobService } {
+    s.media_gen = explorer.services.JobService.cancel_media_jobs()
+    s.pending_thumb_keys.clear()
+    s.pending_preview_job_id = 0u64
+    s.pending_preview_path = ""
+    s.pending_ql_job_id = 0u64
+    s.pending_ql_path = ""
+    s.pending_preload_keys.clear()
+    s.quick_look_open = false
+    s.ql_fallback_preview = explorer.core.preview.PreviewData.empty()
+    clear_ql_cache(mut s)
+}
+
+priv fn find_ql_cache_idx(cache: [QuickLookCacheEntry], key: str, modified_s: i64) -> Option<u64> {
+    for i in 0u64..cache.len() {
+        if cache[i].key == key && cache[i].modified_s == modified_s {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_ql_cache(mut s: ShellState, move md: explorer.core.jobs.MediaJobDone) {
+    let k = explorer.ui.file_list.lower_key(md.path)
+    if find_ql_cache_idx(s.quick_look_cache.view_of(), k, md.modified_s) is .Some(ix) {
+        s.quick_look_cache[ix].width = md.width
+        s.quick_look_cache[ix].height = md.height
+        s.quick_look_cache[ix].tex_w = md.tex_w
+        s.quick_look_cache[ix].tex_h = md.tex_h
+        s.quick_look_cache[ix].rgba = move md.rgba
+        s.quick_look_cache[ix].format = md.format
+        s.quick_look_cache[ix].exif = md.exif
+        s.quick_look_cache[ix].dirty = true
+        return
+    }
+    if s.quick_look_cache.len() >= QUICK_LOOK_CACHE_MAX {
+        if s.quick_look_cache.try_remove(0u64) is .Some(evicted) {
+            if !evicted.image_id.is_none() {
+                s.quick_look_to_release.push(evicted.image_id)
+            }
+        }
+    }
+    s.quick_look_cache.push(QuickLookCacheEntry {
+        key: k,
+        modified_s: md.modified_s,
+        width: md.width,
+        height: md.height,
+        tex_w: md.tex_w,
+        tex_h: md.tex_h,
+        rgba: move md.rgba,
+        format: md.format,
+        exif: md.exif,
+        image_id: ui.ImageId.none(),
+        dirty: true,
+    })
+}
+
+priv fn drain_completed_media_jobs(mut s: ShellState) needs { explorer.services.JobService } {
+    while explorer.services.JobService.take_completed_media() is .Some(md) {
+        if md.gen != s.media_gen {
+            continue
+        }
+        let k = explorer.ui.file_list.lower_key(md.path)
+        match md.purpose {
+            .Thumbnail => {
+                remove_key(mut s.pending_thumb_keys, k)
+                if find_thumb_idx(s.thumbs.view_of(), k, md.modified_s) is .Some(_) {
+                    continue
+                }
+                if s.thumbs.len() >= THUMB_CACHE_MAX {
+                    if s.thumbs.try_remove(0u64) is .Some(evicted) {
+                        if !evicted.image_id.is_none() {
+                            s.thumbs_to_release.push(evicted.image_id)
+                        }
+                    }
+                }
+                let valid = md.ok && md.tex_w > 0u32 && md.tex_h > 0u32 && md.rgba.len() == md.tex_w.to_u64() * md.tex_h.to_u64() * 4u64
+                if valid {
+                    s.thumbs.push(ThumbCacheEntry {
+                        key: k,
+                        modified_s: md.modified_s,
+                        tex_w: md.tex_w,
+                        tex_h: md.tex_h,
+                        rgba: move md.rgba,
+                        image_id: ui.ImageId.none(),
+                        dirty: true,
+                    })
+                } else {
+                    s.thumbs.push(ThumbCacheEntry {
+                        key: k,
+                        modified_s: md.modified_s,
+                        tex_w: 0u32,
+                        tex_h: 0u32,
+                        rgba: [],
+                        image_id: ui.ImageId.none(),
+                        dirty: false,
+                    })
+                }
+            }
+            .Preview => {
+                if md.job_id == s.pending_preview_job_id {
+                    s.pending_preview_job_id = 0u64
+                    s.pending_preview_path = ""
+                }
+                if explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(s.preview.path), explorer.core.nav.normalize_path(md.path)) == .Equal {
+                    let valid = md.ok && md.tex_w > 0u32 && md.tex_h > 0u32 && md.rgba.len() == md.tex_w.to_u64() * md.tex_h.to_u64() * 4u64
+                    if valid {
+                        s.preview.kind = .Image {
+                            width: md.width,
+                            height: md.height,
+                            tex_w: md.tex_w,
+                            tex_h: md.tex_h,
+                            rgba: move md.rgba,
+                            format: md.format,
+                        }
+                        s.preview.exif = md.exif
+                        s.preview_dirty_upload = true
+                    } else if s.preview.kind is .Image { .. } {
+                        s.preview.exif = md.exif
+                    } else {
+                        s.preview.kind = .Binary { header_hex: "" }
+                        s.preview.exif = md.exif
+                        s.preview_dirty_upload = true
+                    }
+                }
+            }
+            .QuickLook => {
+                if md.job_id == s.pending_ql_job_id {
+                    s.pending_ql_job_id = 0u64
+                    s.pending_ql_path = ""
+                }
+                remove_key(mut s.pending_preload_keys, k)
+                if md.ok && md.tex_w > 0u32 && md.tex_h > 0u32 && md.rgba.len() == md.tex_w.to_u64() * md.tex_h.to_u64() * 4u64 {
+                    upsert_ql_cache(mut s, move md)
+                }
+            }
+            .Preload => {
+                remove_key(mut s.pending_preload_keys, k)
+                if md.ok && md.tex_w > 0u32 && md.tex_h > 0u32 && md.rgba.len() == md.tex_w.to_u64() * md.tex_h.to_u64() * 4u64 {
+                    upsert_ql_cache(mut s, move md)
+                }
+            }
+        }
+    }
+}
+
+priv fn enqueue_media_for_entry(
+    purpose: explorer.core.jobs.MediaPurpose,
+    entry: explorer.core.model.FileEntry,
+    max_dim: u32,
+    want_exif: bool,
+) -> (u64, u64) needs { explorer.services.JobService } {
+    let is_raw = explorer.core.preview.is_raw_image_extension(entry.extension)
+    let is_shell_only = explorer.core.preview.is_video_extension(entry.extension) || explorer.core.preview.is_pdf_extension(entry.extension)
+    explorer.services.JobService.enqueue_media(purpose, entry.full_path, entry.modified_unix_s, max_dim, is_raw, is_shell_only, want_exif)
+}
+
+priv fn sync_quick_look_selection(mut s: ShellState) needs {
+    explorer.services.JobService,
+    explorer.services.PreviewService,
+    explorer.services.ArchiveService,
+} {
+    if !s.quick_look_open {
+        return
+    }
+    let entries = active_effective_entries(s)
+    if entries.is_empty() {
+        s.quick_look_open = false
+        s.ql_fallback_preview = explorer.core.preview.PreviewData.empty()
+        clear_ql_cache(mut s)
+        return
+    }
+    if s.quick_look_index >= entries.len() {
+        s.quick_look_index = entries.len() - 1u64
+    }
+    let cur_ix = s.quick_look_index
+    let cur_entry = entries[cur_ix]
+    if cur_entry.kind == .File && !explorer.core.archive.is_archive_path(cur_entry.full_path) && explorer.core.preview.is_thumbnail_extension(cur_entry.extension) {
+        let k = explorer.ui.file_list.lower_key(cur_entry.full_path)
+        if find_ql_cache_idx(s.quick_look_cache.view_of(), k, cur_entry.modified_unix_s) is .None {
+            if s.pending_ql_path != k {
+                let (jid, g) = enqueue_media_for_entry(.QuickLook, cur_entry, QUICK_LOOK_MAX_DIM, true)
+                if jid != 0u64 {
+                    s.media_gen = g
+                    s.pending_ql_job_id = jid
+                    s.pending_ql_path = k
+                }
+            }
+        }
+        s.ql_fallback_preview = explorer.core.preview.PreviewData.from_entry(cur_entry, .Empty)
+    } else if cur_entry.kind == .File {
+        if explorer.core.archive.split_archive_path(cur_entry.full_path) is .Some((af, inner)) {
+            s.ql_fallback_preview = load_archive_entry_preview(cur_entry, af, inner)
+        } else {
+            s.ql_fallback_preview = explorer.services.PreviewService.load_preview(cur_entry)
+        }
+    } else {
+        s.ql_fallback_preview = explorer.services.PreviewService.load_preview(cur_entry)
+    }
+
+    // Preload adjacent items (index + 1, index - 1) at `.Preload` priority.
+    let n = entries.len()
+    if n > 1u64 {
+        let next_ix = if cur_ix + 1u64 < n { cur_ix + 1u64 } else { 0u64 }
+        let prev_ix = if cur_ix > 0u64 { cur_ix - 1u64 } else { n - 1u64 }
+        let adjs: Vec<u64> = if next_ix == prev_ix { [next_ix] } else { [next_ix, prev_ix] }
+        for ai in adjs {
+            let ae = entries[ai]
+            if ae.kind != .File || explorer.core.archive.is_archive_path(ae.full_path) || !explorer.core.preview.is_thumbnail_extension(ae.extension) {
+                continue
+            }
+            let ak = explorer.ui.file_list.lower_key(ae.full_path)
+            if find_ql_cache_idx(s.quick_look_cache.view_of(), ak, ae.modified_unix_s) is .Some(_) {
+                continue
+            }
+            if list_contains_key(s.pending_preload_keys.view_of(), ak) || s.pending_ql_path == ak {
+                continue
+            }
+            let (pjid, pg) = enqueue_media_for_entry(.Preload, ae, QUICK_LOOK_MAX_DIM, true)
+            if pjid != 0u64 {
+                s.media_gen = pg
+                s.pending_preload_keys.push(ak)
+            }
+        }
+    }
+}
+
+priv fn open_quick_look(mut s: ShellState) needs {
+    explorer.services.JobService,
+    explorer.services.PreviewService,
+    explorer.services.ArchiveService,
+} {
+    let entries = active_effective_entries(s)
+    if entries.is_empty() {
+        return
+    }
+    let side = active_side(s)
+    let sel_ix: Option<u64> = match side {
+        .Primary => if s.tabs.len() > 0u64 { focused_or_first(s.tabs[active_tab_index(s)].pane.selection) } else { .None }
+        .Secondary => focused_or_first(s.secondary_pane.selection)
+    }
+    let ix = match sel_ix {
+        .Some(i) => if i < entries.len() { i } else { 0u64 }
+        .None => 0u64
+    }
+    s.quick_look_open = true
+    s.quick_look_index = ix
+    s.context_menu = .None
+    s.palette = .None
+    sync_quick_look_selection(mut s)
+}
+
+priv fn close_quick_look(mut s: ShellState) {
+    s.quick_look_open = false
+    s.pending_ql_job_id = 0u64
+    s.pending_ql_path = ""
+    s.ql_fallback_preview = explorer.core.preview.PreviewData.empty()
+    clear_ql_cache(mut s)
+}
+
+priv fn step_quick_look(mut s: ShellState, delta: i64) needs {
+    explorer.services.JobService,
+    explorer.services.PreviewService,
+    explorer.services.ArchiveService,
+} {
+    let entries = active_effective_entries(s)
+    let n = entries.len()
+    if n == 0u64 {
+        close_quick_look(mut s)
+        return
+    }
+    let raw = s.quick_look_index.to_i64() + delta
+    let next_ix: u64 = if raw < 0i64 {
+        n - 1u64
+    } else if raw >= n.to_i64() {
+        0u64
+    } else {
+        raw.to_u64()
+    }
+    s.quick_look_index = next_ix
+    if s.split_view && s.active_pane == .Secondary {
+        s.secondary_pane.selection = explorer.core.selection.SelectionState.single(next_ix)
+        if search_active(s) {
+            explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, next_ix)
+        } else {
+            explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, next_ix)
+        }
+    } else if s.tabs.len() > 0u64 {
+        let tix = active_tab_index(s)
+        s.tabs[tix].pane.selection = explorer.core.selection.SelectionState.single(next_ix)
+        if search_active(s) {
+            explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, next_ix)
+        } else {
+            explorer.ui.file_list.ensure_row_visible(mut s.tabs[tix].pane.vlist, next_ix)
+        }
+    }
+    sync_quick_look_selection(mut s)
 }
 
 priv fn entry_exists_in_parent(path: str) -> bool needs { explorer.services.FsService } {
@@ -924,6 +1293,18 @@ pub fn ShellState.initial() -> ShellState needs {
         pending_folder_sizes_dir: "",
         pending_folder_sizes_pane: .Primary,
         pending_folder_sizes_tab_id: 0u64,
+        media_gen: 0u64,
+        pending_thumb_keys: [],
+        pending_preview_job_id: 0u64,
+        pending_preview_path: "",
+        pending_ql_job_id: 0u64,
+        pending_ql_path: "",
+        pending_preload_keys: [],
+        quick_look_open: false,
+        quick_look_index: 0u64,
+        quick_look_cache: [],
+        quick_look_to_release: [],
+        ql_fallback_preview: explorer.core.preview.PreviewData.empty(),
     }
     sync_preview(mut state)
     sync_vlists_for_mode(mut state)
@@ -1138,6 +1519,7 @@ priv fn navigate_active_pane(mut s: ShellState, raw_path: str) needs {
     explorer.services.JobService,
 } {
     let norm = explorer.core.nav.normalize_path(raw_path)
+    cancel_media_and_reset(mut s)
     if s.split_view && s.active_pane == .Secondary {
         navigate_pane(mut s.secondary_pane, norm, s.show_hidden)
     } else if s.tabs.len() > 0u64 {
@@ -1857,6 +2239,7 @@ priv fn load_archive_entry_preview(
 priv fn sync_preview(mut s: ShellState) needs {
     explorer.services.PreviewService,
     explorer.services.ArchiveService,
+    explorer.services.JobService,
 } {
     if !s.preview_open {
         if !(s.preview.kind is .Empty) {
@@ -1895,6 +2278,37 @@ priv fn sync_preview(mut s: ShellState) needs {
         if explorer.core.archive.split_archive_path(entry.full_path) is .Some((arch_file, inner_path)) {
             s.preview = load_archive_entry_preview(entry, arch_file, inner_path)
             s.preview_dirty_upload = true
+            return
+        }
+        if explorer.core.preview.is_thumbnail_extension(entry.extension) {
+            // Instant cached thumbnail while high-res + EXIF decode runs off-thread on Slot D.
+            let k = explorer.ui.file_list.lower_key(entry.full_path)
+            let initial_kind: explorer.core.preview.PreviewKind = match find_thumb_idx(s.thumbs.view_of(), k, entry.modified_unix_s) {
+                .Some(ti) => {
+                    let th = s.thumbs[ti]
+                    if th.tex_w > 0u32 && th.tex_h > 0u32 && !th.rgba.is_empty() {
+                        .Image {
+                            width: th.tex_w,
+                            height: th.tex_h,
+                            tex_w: th.tex_w,
+                            tex_h: th.tex_h,
+                            rgba: th.rgba.clone(),
+                            format: entry.extension.clone(),
+                        }
+                    } else {
+                        .Image { width: 0u32, height: 0u32, tex_w: 0u32, tex_h: 0u32, rgba: [], format: entry.extension.clone() }
+                    }
+                }
+                .None => .Image { width: 0u32, height: 0u32, tex_w: 0u32, tex_h: 0u32, rgba: [], format: entry.extension.clone() },
+            }
+            s.preview = explorer.core.preview.PreviewData.from_entry(entry, move initial_kind)
+            s.preview_dirty_upload = true
+            let (jid, g) = enqueue_media_for_entry(.Preview, entry, PREVIEW_MAX_DIM, true)
+            if jid != 0u64 {
+                s.media_gen = g
+                s.pending_preview_job_id = jid
+                s.pending_preview_path = k
+            }
             return
         }
     }
@@ -1961,94 +2375,60 @@ priv fn queue_visible_thumbs(
     entries: [explorer.core.model.FileEntry],
     start_i: u64,
     end_i: u64,
-    loaded: u64,
-) -> (u64, bool) needs { explorer.services.PreviewService } {
-    let count = loaded
+    queued: u64,
+) -> (u64, bool) needs { explorer.services.JobService } {
+    if s.pending_thumb_keys.len() >= PENDING_THUMB_CAP {
+        return (queued, false)
+    }
+    let count = queued
     let more = for i in start_i..end_i {
         let e = entries[i]
-        if e.kind != .File || !explorer.core.preview.is_image_extension(e.extension) || explorer.core.archive.is_archive_path(e.full_path) {
+        if e.kind != .File || !explorer.core.preview.is_thumbnail_extension(e.extension) || explorer.core.archive.is_archive_path(e.full_path) {
             continue
         }
         let k = explorer.ui.file_list.lower_key(e.full_path)
         if find_thumb_idx(s.thumbs.view_of(), k, e.modified_unix_s) is .Some(_) {
             continue
         }
-        if count >= THUMB_BATCH_PER_TICK {
+        if list_contains_key(s.pending_thumb_keys.view_of(), k) {
+            continue
+        }
+        if count >= THUMB_BATCH_PER_TICK || s.pending_thumb_keys.len() >= PENDING_THUMB_CAP {
             break true
         }
-        let pv = explorer.services.PreviewService.load_thumbnail(e, THUMB_MAX_DIM)
-        if s.thumbs.len() >= THUMB_CACHE_MAX {
-            if s.thumbs.try_remove(0u64) is .Some(evicted) {
-                if !evicted.image_id.is_none() {
-                    s.thumbs_to_release.push(evicted.image_id)
-                }
-            }
+        let (jid, g) = enqueue_media_for_entry(.Thumbnail, e, THUMB_MAX_DIM, false)
+        if jid != 0u64 {
+            s.media_gen = g
+            s.pending_thumb_keys.push(k)
+            count += 1u64
         }
-        match pv.kind {
-            .Image { tex_w, tex_h, rgba, .. } => {
-                if tex_w > 0u32 && tex_h > 0u32 && rgba.len() == tex_w.to_u64() * tex_h.to_u64() * 4u64 {
-                    s.thumbs.push(ThumbCacheEntry {
-                        key: k,
-                        modified_s: e.modified_unix_s,
-                        tex_w,
-                        tex_h,
-                        rgba: move rgba,
-                        image_id: ui.ImageId.none(),
-                        dirty: true,
-                    })
-                } else {
-                    s.thumbs.push(ThumbCacheEntry {
-                        key: k,
-                        modified_s: e.modified_unix_s,
-                        tex_w: 0u32,
-                        tex_h: 0u32,
-                        rgba: [],
-                        image_id: ui.ImageId.none(),
-                        dirty: false,
-                    })
-                }
-            }
-            _ => {
-                // Negative cache entry prevents retrying unreadable/corrupt images every tick.
-                s.thumbs.push(ThumbCacheEntry {
-                    key: k,
-                    modified_s: e.modified_unix_s,
-                    tex_w: 0u32,
-                    tex_h: 0u32,
-                    rgba: [],
-                    image_id: ui.ImageId.none(),
-                    dirty: false,
-                })
-            }
-        }
-        count += 1u64
     } else {
         false
     }
     (count, more)
 }
 
-priv fn sync_thumbnails(mut s: ShellState) -> bool needs { explorer.services.PreviewService } {
+priv fn sync_thumbnails(mut s: ShellState) -> bool needs { explorer.services.JobService } {
     if s.view_mode != .Grid {
         return false
     }
-    let loaded: u64 = 0u64
+    let queued: u64 = 0u64
     let more = false
     if s.tabs.len() > 0u64 {
         let ix = active_tab_index(s)
         let (p_entries, _) = effective_entries_for_pane(s, .Primary, s.tabs[ix].pane.entries.view_of())
         let (ps, pe) = visible_grid_entry_range(s, .Primary, p_entries.len())
-        let (l1, m1) = queue_visible_thumbs(mut s, p_entries.view_of(), ps, pe, loaded)
-        loaded = l1
+        let (l1, m1) = queue_visible_thumbs(mut s, p_entries.view_of(), ps, pe, queued)
+        queued = l1
         more = more || m1
     }
     if s.split_view {
         let (s_entries, _) = effective_entries_for_pane(s, .Secondary, s.secondary_pane.entries.view_of())
         let (ss, se) = visible_grid_entry_range(s, .Secondary, s_entries.len())
-        let (_, m2) = queue_visible_thumbs(mut s, s_entries.view_of(), ss, se, loaded)
+        let (_, m2) = queue_visible_thumbs(mut s, s_entries.view_of(), ss, se, queued)
         more = more || m2
     }
-    more
+    more && s.pending_thumb_keys.len() < PENDING_THUMB_CAP
 }
 
 priv fn build_thumb_id_map(thumbs: [ThumbCacheEntry]) -> Map<str, explorer.ui.file_list.ThumbInfo> {
@@ -2195,6 +2575,7 @@ priv fn execute_palette_action(
     explorer.services.WatchService,
     explorer.services.WindowChromeService,
     explorer.services.ConfigService,
+    explorer.services.PreviewService,
     explorer.services.ArchiveService,
     explorer.services.JobService,
 } {
@@ -2245,6 +2626,9 @@ priv fn execute_palette_action(
         .CalcFolderSizes => {
             s.context_menu = .None
             start_folder_sizes_for_active(mut s)
+        }
+        .QuickLook => {
+            open_quick_look(mut s)
         }
         .Undo => {
             perform_undo(mut s)
@@ -2316,7 +2700,7 @@ priv fn execute_palette_action(
 }
 
 priv fn modal_open(s: ShellState) -> bool {
-    s.editing_path || s.search_focused || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some || s.palette is .Some
+    s.editing_path || s.search_focused || s.rename is .Some || s.context_menu is .Some || s.confirm_delete is .Some || s.palette is .Some || s.quick_look_open
 }
 
 pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
@@ -2498,6 +2882,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.PageDown, ui.Mods {}, .KeyMove { delta: page })
                 v.key(.Enter, ui.Mods { opt: true }, .ShowPropertiesFocused)
                 v.key(.Enter, ui.Mods {}, .OpenSelected)
+                v.key(.Char { ch: 32u32 }, ui.Mods {}, .OpenQuickLook)
                 v.key(.Backspace, ui.Mods {}, .NavUp)
                 v.key(.F { n: 2u8 }, ui.Mods {}, .StartRename)
                 v.key(.Char { ch: 97u32 }, ui.Mods { cmd: true }, .SelectAll)
@@ -2735,6 +3120,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 vp,
                 explorer.ui.context_menu.MenuCallbacks {
                     on_open: .OpenSelected,
+                    on_quick_look: .OpenQuickLook,
                     on_open_archive: .OpenArchiveMenu,
                     on_extract_here: .ExtractHereMenu,
                     on_extract_to_folder: .ExtractToFolderMenu,
@@ -2780,6 +3166,70 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
 
         if s.drag is .Some(d) && d.active {
             draw_drag_badge(mut v, p, d, vp)
+        }
+
+        if s.quick_look_open {
+            let ql_entries = active_effective_entries(s)
+            if !ql_entries.is_empty() {
+                let qi = if s.quick_look_index < ql_entries.len() { s.quick_look_index } else { ql_entries.len() - 1u64 }
+                let qe = ql_entries[qi]
+                let qk = explorer.ui.file_list.lower_key(qe.full_path)
+                let (ql_pv, ql_img, ql_loading): (explorer.core.preview.PreviewData, ui.ImageId, bool) =
+                    if qe.kind == .File && !explorer.core.archive.is_archive_path(qe.full_path) && explorer.core.preview.is_thumbnail_extension(qe.extension) {
+                        match find_ql_cache_idx(s.quick_look_cache.view_of(), qk, qe.modified_unix_s) {
+                            .Some(ci) => {
+                                let ce = s.quick_look_cache[ci]
+                                let pd = explorer.core.preview.PreviewData {
+                                    exif: ce.exif.clone(),
+                                    ..explorer.core.preview.PreviewData.from_entry(qe, .Image {
+                                        width: ce.width,
+                                        height: ce.height,
+                                        tex_w: ce.tex_w,
+                                        tex_h: ce.tex_h,
+                                        rgba: [],
+                                        format: ce.format.clone(),
+                                    })
+                                }
+                                (pd, ce.image_id, false)
+                            }
+                            .None => {
+                                let fb_img = match find_thumb_idx(s.thumbs.view_of(), qk, qe.modified_unix_s) {
+                                    .Some(ti) => s.thumbs[ti].image_id,
+                                    .None => ui.ImageId.none(),
+                                }
+                                let pd = explorer.core.preview.PreviewData.from_entry(qe, .Image {
+                                    width: 0u32,
+                                    height: 0u32,
+                                    tex_w: 0u32,
+                                    tex_h: 0u32,
+                                    rgba: [],
+                                    format: qe.extension.clone(),
+                                })
+                                (pd, fb_img, true)
+                            }
+                        }
+                    } else {
+                        (s.ql_fallback_preview.clone(), ui.ImageId.none(), false)
+                    }
+                explorer.ui.quick_look.draw_quick_look(
+                    mut v,
+                    p,
+                    explorer.ui.quick_look.QuickLookView {
+                        index: qi,
+                        total: ql_entries.len(),
+                        name: qe.name.clone(),
+                        is_archive: explorer.core.archive.is_archive_path(qe.full_path),
+                        preview: ql_pv,
+                        image_id: ql_img,
+                        loading: ql_loading,
+                    },
+                    vp,
+                    |_k| .CloseQuickLook,
+                    |delta| ShellMsg.QuickLookStep { delta },
+                    |_k| .QuickLookOpenDefault,
+                    |_k| .QuickLookRecycle,
+                )
+            }
         }
     }
 }
@@ -2940,6 +3390,7 @@ pub fn on(
         }
         .SelectTab { index } => {
             if index < s.tabs.len() {
+                cancel_media_and_reset(mut s)
                 s.active_tab_ix = index
                 s.active_pane = .Primary
                 s.editing_path = false
@@ -2968,6 +3419,7 @@ pub fn on(
             }
         }
         .NextTab => {
+            cancel_media_and_reset(mut s)
             s.active_tab_ix = explorer.core.tabs.next_tab_index(s.active_tab_ix, s.tabs.len())
             s.active_pane = .Primary
             s.editing_path = false
@@ -2979,6 +3431,7 @@ pub fn on(
             persist_config(s)
         }
         .PrevTab => {
+            cancel_media_and_reset(mut s)
             s.active_tab_ix = explorer.core.tabs.prev_tab_index(s.active_tab_ix, s.tabs.len())
             s.active_pane = .Primary
             s.editing_path = false
@@ -2991,6 +3444,7 @@ pub fn on(
         }
         .JumpTab { one_based } => {
             if explorer.core.tabs.jump_tab_index(one_based, s.tabs.len()) is .Some(target_ix) {
+                cancel_media_and_reset(mut s)
                 s.active_tab_ix = target_ix
                 s.active_pane = .Primary
                 s.editing_path = false
@@ -3032,6 +3486,7 @@ pub fn on(
             set_feedback(mut s, "", false)
         }
         .NavBack => {
+            cancel_media_and_reset(mut s)
             if s.split_view && s.active_pane == .Secondary {
                 if explorer.core.nav.go_back(mut s.secondary_pane.history) is .Some(prev) {
                     load_dir_into_pane(mut s.secondary_pane, prev, s.show_hidden)
@@ -3051,6 +3506,7 @@ pub fn on(
             persist_config(s)
         }
         .NavForward => {
+            cancel_media_and_reset(mut s)
             if s.split_view && s.active_pane == .Secondary {
                 if explorer.core.nav.go_forward(mut s.secondary_pane.history) is .Some(next) {
                     load_dir_into_pane(mut s.secondary_pane, next, s.show_hidden)
@@ -3808,7 +4264,49 @@ pub fn on(
             drain_completed_git_jobs(mut s)
             drain_completed_folder_sizes(mut s)
             drain_completed_file_op(mut s)
+            drain_completed_media_jobs(mut s)
             s.active_job = explorer.services.JobService.poll_active_progress()
+        }
+        .OpenQuickLook => {
+            open_quick_look(mut s)
+        }
+        .CloseQuickLook => {
+            close_quick_look(mut s)
+        }
+        .QuickLookStep { delta } => {
+            step_quick_look(mut s, delta)
+        }
+        .QuickLookOpenDefault => {
+            let entries = active_effective_entries(s)
+            if s.quick_look_open && s.quick_look_index < entries.len() {
+                let qi = s.quick_look_index
+                close_quick_look(mut s)
+                open_row_in_pane(mut s, active_side(s), qi)
+            }
+        }
+        .QuickLookRecycle => {
+            if s.quick_look_open {
+                let entries = active_effective_entries(s)
+                if s.quick_look_index < entries.len() {
+                    let cur = entries[s.quick_look_index]
+                    if explorer.core.archive.is_archive_path(cur.full_path) {
+                        set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                    } else {
+                        let recycle_list: Vec<str> = [cur.full_path.clone()]
+                        match try explorer.services.ShellService.recycle_entries(recycle_list.view_of()) {
+                            .Ok(()) => {
+                                refresh_visible_panes(mut s)
+                                if s.search_mode == .RecursiveTree && search_active(s) {
+                                    run_recursive_search(mut s)
+                                }
+                                set_feedback(mut s, explorer.core.strings.MOVED_TO_RECYCLE_BIN, false)
+                                sync_quick_look_selection(mut s)
+                            }
+                            .Err(err) => set_feedback(mut s, fs_error_message(err), true),
+                        }
+                    }
+                }
+            }
         }
         .CancelActiveJob => {
             let cancel_id: u64 = match s.active_job {

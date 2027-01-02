@@ -969,6 +969,8 @@ test "shell preview pane toggles via Alt+P, persists, previews text/folder/image
     let fs_b = backend.fs_handle()
     let fs_c = backend.fs_handle()
     let fs_p = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -982,7 +984,7 @@ test "shell preview pane toggles via Alt+P, persists, previews text/folder/image
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.Memory,
-        explorer.services.JobService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         // Add a sample PNG file to Empty so we can verify image preview too.
         explorer.services.FsService.create_file("C:\\Users\\dev\\Documents\\Empty\\sample.png") ?? ()
@@ -1017,9 +1019,11 @@ test "shell preview pane toggles via Alt+P, persists, previews text/folder/image
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
 
-        // Image preview on sample.png.
+        // Image preview on sample.png (async Slot D decode via JobService).
         dispatch(mut s, .ToggleSplitView)
         dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
         assert s.preview.kind is .Image { width: 16u32, height: 16u32, .. }
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
@@ -1292,6 +1296,8 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
     let fs_c = backend.fs_handle()
     let fs_p = backend.fs_handle()
     let fs_arc = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
     let log_a = backend.log_handle()
     let watch_a = backend.watch_handle()
     let chrome_a = backend.chrome_handle()
@@ -1305,7 +1311,7 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         explorer.services.ConfigService.MemoryShared(move cfg_a),
         explorer.services.PreviewService.MemoryShared(move fs_p),
         explorer.services.ArchiveService.MemoryShared(move fs_arc),
-        explorer.services.JobService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
     } {
         // 1. Long nested path collapses breadcrumbs into `...` with 0 layout lint findings.
         let deep = "C:\\Users\\dev\\Documents\\Benutzerdefinierte Office-Vorlagen"
@@ -1330,7 +1336,7 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         let _ = wn.step_with(s, mut sh, text, explorer.ui.shell.draw)
         assert ui.lint_layout(wn, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 880.0, 760.0), theme: .Dark }).len() == 0u64
 
-        // 2. Preview Pane on Sony RAW `DSC00168.ARW` returns PreviewKind.Image (not Binary).
+        // 2. Preview Pane on Sony RAW `DSC00168.ARW` returns PreviewKind.Image + EXIF metadata asynchronously.
         dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
         let arw_ix: u64 = 0u64
         let found_arw = false
@@ -1344,12 +1350,15 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         assert found_arw
         dispatch(mut s, .SelectRow { pane: .Primary, index: arw_ix, mods: ui.Mods {} })
         dispatch(mut s, .TogglePreview)
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
         assert s.preview.kind is .Image { format: "ARW", .. }
+        assert s.preview.exif is .Some(ex) && !ex.is_empty()
         w.invalidate()
         let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
         assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
 
-        // 3. Visible-first progressive Grid thumbnails in an 80-photo folder (including .ARW).
+        // 3. Visible-first progressive async Grid thumbnails in an 80-photo folder (including .ARW).
         let photos = "C:\\Users\\dev\\Documents\\Empty"
         for k in 0u64..80u64 {
             let num = if k < 10u64 { "0${k}" } else { "${k}" }
@@ -1359,19 +1368,142 @@ test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW a
         dispatch(mut s, .TogglePreview)
         dispatch(mut s, .NavigateTo { path: photos.clone() })
         dispatch(mut s, .SetViewMode { mode: .Grid })
-        // First batch loads exactly 6 visible items (starting at index 0, never evicted).
+        // First batch enqueues exactly 6 visible items starting at index 0.
+        assert s.pending_thumb_keys.len() == 6u64
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
         assert s.thumbs.len() == 6u64
         assert s.thumbs[0u64].key == explorer.ui.file_list.lower_key("${photos}\\DSC0000.ARW")
-        // Pump ThumbTick to progressively fill remaining visible items.
-        for _tick in 0u64..4u64 {
+        // Pump ThumbTick + Slot D completions to progressively fill remaining visible items.
+        for _tick in 0u64..3u64 {
             dispatch(mut s, .ThumbTick)
+            backend.complete_all_media_jobs()
+            dispatch(mut s, .JobTick)
         }
         assert s.thumbs.len() >= 18u64
         assert s.thumbs[0u64].key == explorer.ui.file_list.lower_key("${photos}\\DSC0000.ARW")
-        // Scrolling down loads newly visible rows (wait: wait for visible batch > before_scroll).
+        // Scrolling down queues and loads newly visible rows.
         let before_scroll = s.thumbs.len()
         dispatch(mut s, .ScrollList { pane: .Primary, dy: 800.0 })
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
         assert s.thumbs.len() > before_scroll
+    }
+}
+
+test "shell Quick-Look opens on Space, steps with preload, renders EXIF, recycles, guards modals, and lints cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_p = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.MemoryShared(move fs_p),
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        // Populate Empty with 7 media files (ARW, JPG, MP4, PDF) to exercise preload & 5-slot eviction.
+        let dir = "C:\\Users\\dev\\Documents\\Empty"
+        explorer.services.FsService.create_file("${dir}\\a01.ARW") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a02.jpg") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a03.mp4") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a04.pdf") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a05.jpg") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a06.ARW") ?? ()
+        explorer.services.FsService.create_file("${dir}\\a07.jpg") ?? ()
+
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        // 1. Space guard: does NOT open Quick-Look while search input is focused.
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 102u32 }, ui.Mods { cmd: true })
+        assert s.search_focused
+        send_key(mut w, mut s, .Char { ch: 32u32 }, ui.Mods {})
+        assert !s.quick_look_open
+        send_key(mut w, mut s, .Escape, ui.Mods {})
+
+        // 2. Navigate to Empty media folder, switch to Grid View so MP4/PDF/ARW badges render cleanly.
+        dispatch(mut s, .NavigateTo { path: dir.clone() })
+        dispatch(mut s, .SetViewMode { mode: .Grid })
+        assert s.pending_thumb_keys.len() >= 4u64
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // 3. Space opens Quick-Look on a01.ARW and enqueues adjacent preload jobs (a02.jpg, a07.jpg).
+        send_key(mut w, mut s, .Char { ch: 32u32 }, ui.Mods {})
+        assert s.quick_look_open
+        assert s.quick_look_index == 0u64
+        assert backend.pending_media_count() >= 2u64
+        backend.complete_all_media_jobs()
+        dispatch(mut s, .JobTick)
+        assert s.quick_look_cache.len() == 3u64
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        let ql_exif_id = ui.key("win_stack").child("ql_backdrop").child("ql_footer").child("ql_exif")
+        assert w.slab.shown.find(ql_exif_id) is .Some(_)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Light mode Quick-Look lint check.
+        dispatch(mut s, .ToggleTheme)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // 4. Step through all 7 items with Right arrow -> 5-slot cache cap enforced.
+        for _step in 0u64..6u64 {
+            send_key(mut w, mut s, .Right, ui.Mods {})
+            backend.complete_all_media_jobs()
+            dispatch(mut s, .JobTick)
+        }
+        assert s.quick_look_cache.len() <= 5u64
+
+        // 5. Delete recycles current item and keeps Quick-Look open on next item.
+        let before_n = s.tabs[0u64].pane.entries.len()
+        send_key(mut w, mut s, .Delete, ui.Mods {})
+        assert s.tabs[0u64].pane.entries.len() == before_n - 1u64
+        assert s.quick_look_open
+
+        // 6. Close Quick-Look via Space clears cache; generation bump discards stale media on folder switch.
+        send_key(mut w, mut s, .Char { ch: 32u32 }, ui.Mods {})
+        assert !s.quick_look_open
+        assert s.quick_look_cache.is_empty()
+
+        let gen_before = backend.media_gen()
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
+        assert backend.media_gen() > gen_before
+
+        // 7. Command Palette exposes Quick Look and opens it cleanly on a text file.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects" })
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 2u64, mods: ui.Mods {} })
+        dispatch(mut s, .OpenPalette)
+        dispatch(mut s, .PaletteQueryChanged { value: "quick look" })
+        dispatch(mut s, .PaletteExecute { index: 0u64 })
+        assert s.quick_look_open
+        assert s.ql_fallback_preview.kind is .Text { .. }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+        send_key(mut w, mut s, .Escape, ui.Mods {})
+        assert !s.quick_look_open
     }
 }
 

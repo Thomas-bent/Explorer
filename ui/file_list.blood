@@ -14,6 +14,18 @@ pub fn lower_key(raw: str) -> str {
     std.bytes.to_str(out.view_of()) ?? norm
 }
 
+priv fn upper_ext_tag(ext: str) -> str {
+    let bytes = std.bytes.of_str(ext)
+    if bytes.is_empty() { return "" }
+    let cap: u64 = if bytes.len() < 4u64 { bytes.len() } else { 4u64 }
+    let out: Vec<u8> = Vec.with_capacity(cap)
+    for i in 0u64..cap {
+        let b = bytes[i]
+        out.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    std.bytes.to_str(out.view_of()) ?? ext
+}
+
 /// Constructs a fixed-stride `ui.VList` sized for `row_count` Grid View rows.
 pub fn make_grid_vlist(row_count: u64, view_h: f32) -> ui.VList {
     let row_u = ui.engine.units(explorer.ui.tokens.GRID_ROW_STRIDE)
@@ -302,6 +314,8 @@ pub fn draw_pane<Msg>(
     let card_hid_st = v.style(explorer.ui.tokens.style_grid_card_hidden(p, explorer.ui.tokens.GridCardFlags { selected: false, focused: data.display.is_active }))
     let card_hid_sel_st = v.style(explorer.ui.tokens.style_grid_card_hidden(p, explorer.ui.tokens.GridCardFlags { selected: true, focused: data.display.is_active }))
     let thumb_box_st = v.style(explorer.ui.tokens.style_grid_thumb_box(p))
+    let ext_badge_st = v.style(explorer.ui.tokens.style_ext_badge(p))
+    let ext_txt_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
     let card_drop_st = v.style(explorer.ui.tokens.style_drop_target(p))
 
     let wheel_mask = ui.InputMask.of(.Wheel)
@@ -497,7 +511,19 @@ pub fn draw_pane<Msg>(
                                                 explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
                                             }
                                         }
-                                        .None => explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                        .None => {
+                                            if !is_folder && explorer.core.preview.is_thumbnail_extension(entry.extension) {
+                                                let tag = upper_ext_tag(entry.extension)
+                                                v.col("ph", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                                                    explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                                    v.row("ext_pill", ui.Box { w: .Hug, h: ui.Sizing.fixed(16.0), align: .Center, justify: .Center, style: ext_badge_st, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                                                        v.text("lbl", tag, ext_txt_st)
+                                                    }
+                                                }
+                                            } else {
+                                                explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                            }
+                                        }
                                     }
                                 }
                                 v.row(
@@ -513,6 +539,9 @@ pub fn draw_pane<Msg>(
                                             _ => git_untrk_st
                                         }
                                         v.text("git_badge", git_badge.code(), b_st)
+                                    } else if !is_folder && (explorer.core.preview.is_video_extension(entry.extension) || explorer.core.preview.is_pdf_extension(entry.extension) || explorer.core.preview.is_raw_image_extension(entry.extension)) {
+                                        let tag = upper_ext_tag(entry.extension)
+                                        v.text("ext_tag", tag, ext_txt_st)
                                     }
                                 }
                             }

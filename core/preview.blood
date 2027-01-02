@@ -11,6 +11,45 @@ pub enum PreviewKind {
     Error { message: str }
 }
 
+/// Extracted camera EXIF metadata for photos and RAW files.
+@derive(Eq, Show)
+pub struct ExifMeta {
+    pub camera: str
+    pub lens: str
+    pub focal_length: str
+    pub aperture: str
+    pub shutter: str
+    pub iso: str
+    pub date_taken: str
+}
+
+pub fn ExifMeta.is_empty(e: ExifMeta) -> bool {
+    e.camera.is_empty()
+        && e.lens.is_empty()
+        && e.focal_length.is_empty()
+        && e.aperture.is_empty()
+        && e.shutter.is_empty()
+        && e.iso.is_empty()
+        && e.date_taken.is_empty()
+}
+
+pub fn ExifMeta.summary_line(e: ExifMeta) -> str {
+    let parts: Vec<str> = []
+    if !e.camera.is_empty() { parts.push(e.camera.clone()) }
+    if !e.focal_length.is_empty() { parts.push(e.focal_length.clone()) }
+    if !e.aperture.is_empty() { parts.push(e.aperture.clone()) }
+    if !e.shutter.is_empty() { parts.push(e.shutter.clone()) }
+    if !e.iso.is_empty() { parts.push(e.iso.clone()) }
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(" · ")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
 /// Complete preview model combining formatted metadata and preview content.
 @derive(Eq, Show)
 pub struct PreviewData {
@@ -22,6 +61,7 @@ pub struct PreviewData {
     pub is_hidden: bool
     pub is_system: bool
     pub kind: PreviewKind
+    pub exif: Option<ExifMeta>
 }
 
 pub fn PreviewData.empty() -> PreviewData {
@@ -34,6 +74,7 @@ pub fn PreviewData.empty() -> PreviewData {
         is_hidden: false,
         is_system: false,
         kind: .Empty,
+        exif: .None,
     }
 }
 
@@ -50,6 +91,7 @@ pub fn PreviewData.from_entry(
         is_hidden: entry.is_hidden,
         is_system: entry.is_system,
         kind,
+        exif: .None,
     }
 }
 
@@ -89,6 +131,27 @@ pub fn is_image_extension(ext: str) -> bool {
         || eq_ci(ext, "qoi")
         || eq_ci(ext, "ppm")
         || is_raw_image_extension(ext)
+}
+
+/// Returns true for common video container extensions eligible for Windows Shell thumbnails.
+pub fn is_video_extension(ext: str) -> bool {
+    eq_ci(ext, "mp4")
+        || eq_ci(ext, "mkv")
+        || eq_ci(ext, "mov")
+        || eq_ci(ext, "avi")
+        || eq_ci(ext, "webm")
+        || eq_ci(ext, "wmv")
+        || eq_ci(ext, "m4v")
+}
+
+/// Returns true for PDF documents eligible for Windows Shell thumbnails.
+pub fn is_pdf_extension(ext: str) -> bool {
+    eq_ci(ext, "pdf")
+}
+
+/// Returns true for any file extension that can display a visual thumbnail in Grid View.
+pub fn is_thumbnail_extension(ext: str) -> bool {
+    is_image_extension(ext) || is_video_extension(ext) || is_pdf_extension(ext)
 }
 
 /// Returns true for common source, config, log, and prose text extensions.
@@ -707,5 +770,316 @@ pub fn apply_exif_orientation(
         (h, w, move dst)
     } else {
         (w, h, move rgba)
+    }
+}
+
+priv fn read_exif_ascii(tiff: [u8], ftype: u16, fcount: u64, val_off: u64, le: bool) -> str {
+    if ftype != 2u16 || fcount == 0u64 || fcount > 256u64 {
+        return ""
+    }
+    let data_off = if fcount <= 4u64 {
+        val_off
+    } else {
+        read_u32_end(tiff, val_off, le).to_u64()
+    }
+    if data_off > tiff.len() || fcount > tiff.len() - data_off {
+        return ""
+    }
+    let end_off = data_off + fcount
+    while end_off > data_off && (tiff[end_off - 1u64] == 0u8 || tiff[end_off - 1u64] == ' ') {
+        end_off -= 1u64
+    }
+    if end_off <= data_off {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(end_off - data_off)
+    for i in data_off..end_off {
+        let b = tiff[i]
+        if b == 0u8 {
+            break
+        }
+        buf.push_byte(b)
+    }
+    let raw = buf.to_str() ?? ""
+    raw.trim().clone()
+}
+
+priv fn read_exif_rational(tiff: [u8], ftype: u16, fcount: u64, val_off: u64, le: bool) -> Option<(u32, u32)> {
+    if ftype != 5u16 || fcount < 1u64 {
+        return .None
+    }
+    let r_off = read_u32_end(tiff, val_off, le).to_u64()
+    if r_off > tiff.len() || 8u64 > tiff.len() - r_off {
+        return .None
+    }
+    let num = read_u32_end(tiff, r_off, le)
+    let den = read_u32_end(tiff, r_off + 4u64, le)
+    if num == 0u32 || den == 0u32 {
+        return .None
+    }
+    .Some((num, den))
+}
+
+priv fn format_exposure_time(num: u32, den: u32) -> str {
+    if num == 0u32 || den == 0u32 {
+        return ""
+    }
+    let nu = num.to_u64()
+    let du = den.to_u64()
+    if nu >= du {
+        if nu % du == 0u64 {
+            "${nu / du} s"
+        } else {
+            let tenths = (nu * 10u64 + du / 2u64) / du
+            if tenths % 10u64 == 0u64 {
+                "${tenths / 10u64} s"
+            } else {
+                "${tenths / 10u64}.${tenths % 10u64} s"
+            }
+        }
+    } else if nu * 2u64 >= du {
+        let tenths = (nu * 10u64 + du / 2u64) / du
+        if tenths % 10u64 == 0u64 {
+            "${tenths / 10u64} s"
+        } else {
+            "${tenths / 10u64}.${tenths % 10u64} s"
+        }
+    } else {
+        let inv = (du + nu / 2u64) / nu
+        if inv <= 1u64 {
+            "1 s"
+        } else {
+            "1/$inv s"
+        }
+    }
+}
+
+priv fn format_fnumber(num: u32, den: u32) -> str {
+    if num == 0u32 || den == 0u32 {
+        return ""
+    }
+    let tenths = (num.to_u64() * 10u64 + den.to_u64() / 2u64) / den.to_u64()
+    if tenths == 0u64 {
+        return ""
+    }
+    if tenths % 10u64 == 0u64 {
+        "f/${tenths / 10u64}"
+    } else {
+        "f/${tenths / 10u64}.${tenths % 10u64}"
+    }
+}
+
+priv fn format_focal_length(num: u32, den: u32) -> str {
+    if num == 0u32 || den == 0u32 {
+        return ""
+    }
+    let tenths = (num.to_u64() * 10u64 + den.to_u64() / 2u64) / den.to_u64()
+    if tenths == 0u64 {
+        return ""
+    }
+    if tenths % 10u64 == 0u64 {
+        "${tenths / 10u64} mm"
+    } else {
+        "${tenths / 10u64}.${tenths % 10u64} mm"
+    }
+}
+
+priv fn format_exif_date(raw: str) -> str {
+    if raw.len() < 10u64 {
+        return raw.clone()
+    }
+    let limit = if raw.len() >= 16u64 { 16u64 } else { 10u64 }
+    let buf = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = raw.byte(i)
+        if (i == 4u64 || i == 7u64) && b == ':' {
+            buf.push_byte('-')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? raw.clone()
+}
+
+priv fn combine_make_model(make: str, model: str) -> str {
+    if make.is_empty() {
+        return model.clone()
+    }
+    if model.is_empty() {
+        return make.clone()
+    }
+    if model.len() >= make.len()
+        && explorer.core.listing.cmp_ascii_ci(model[0..make.len()], make) == .Equal
+    {
+        return model.clone()
+    }
+    "$make $model"
+}
+
+priv fn locate_exif_tiff_slice(header: [u8]) -> Option<[u8]> {
+    if header.len() >= 8u64 {
+        let is_le = header[0u64] == 0x49u8 && header[1u64] == 0x49u8
+        let is_be = header[0u64] == 0x4Du8 && header[1u64] == 0x4Du8
+        if (is_le || is_be) && read_u16_end(header, 2u64, is_le) == 0x002Au16 {
+            return .Some(header)
+        }
+    }
+    // Check JPEG APP1 ("Exif\0\0") container.
+    if header.len() >= 4u64 && header[0u64] == 0xFFu8 && header[1u64] == 0xD8u8 {
+        let p: u64 = 2u64
+        let n = header.len()
+        while p + 4u64 <= n {
+            if header[p] != 0xFFu8 {
+                break
+            }
+            while p < n && header[p] == 0xFFu8 {
+                p += 1u64
+            }
+            if p >= n {
+                break
+            }
+            let marker = header[p]
+            p += 1u64
+            if marker == 0xDAu8 || marker == 0xD9u8 {
+                break
+            }
+            if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD8u8) {
+                continue
+            }
+            if p + 2u64 > n {
+                break
+            }
+            let seg_len = (header[p].to_u64() << 8) | header[p + 1u64].to_u64()
+            if seg_len < 2u64 || p + seg_len > n {
+                break
+            }
+            if marker == 0xE1u8 && seg_len >= 16u64 {
+                let pay = p + 2u64
+                if header[pay] == 'E'
+                    && header[pay + 1u64] == 'x'
+                    && header[pay + 2u64] == 'i'
+                    && header[pay + 3u64] == 'f'
+                    && header[pay + 4u64] == 0u8
+                    && header[pay + 5u64] == 0u8
+                {
+                    return .Some(header[(pay + 6u64)..(p + seg_len)])
+                }
+            }
+            p += seg_len
+        }
+    }
+    .None
+}
+
+/// Parses camera EXIF metadata from a TIFF/RAW header or JPEG APP1 `Exif\0\0` segment.
+/// Returns `.None` when no recognized EXIF fields are present.
+pub fn parse_exif_meta(header: [u8]) -> Option<ExifMeta> {
+    let .Some(tiff) = locate_exif_tiff_slice(header) else {
+        return .None
+    }
+    if tiff.len() < 8u64 {
+        return .None
+    }
+    let le = if tiff[0u64] == 0x49u8 && tiff[1u64] == 0x49u8 {
+        true
+    } else if tiff[0u64] == 0x4Du8 && tiff[1u64] == 0x4Du8 {
+        false
+    } else {
+        return .None
+    }
+    if read_u16_end(tiff, 2u64, le) != 0x002Au16 {
+        return .None
+    }
+    let ifd0_off = read_u32_end(tiff, 4u64, le).to_u64()
+    if ifd0_off == 0u64 || ifd0_off + 2u64 > tiff.len() {
+        return .None
+    }
+
+    let make = ""
+    let model = ""
+    let lens = ""
+    let focal = ""
+    let aperture = ""
+    let shutter = ""
+    let iso = ""
+    let taken = ""
+    let exif_ifd_off: u64 = 0u64
+
+    let c0 = read_u16_end(tiff, ifd0_off, le).to_u64()
+    if c0 > 512u64 {
+        return .None
+    }
+    for i in 0u64..c0 {
+        let ent = ifd0_off + 2u64 + i * 12u64
+        if ent + 12u64 > tiff.len() {
+            break
+        }
+        let tag = read_u16_end(tiff, ent, le)
+        let ftype = read_u16_end(tiff, ent + 2u64, le)
+        let fcount = read_u32_end(tiff, ent + 4u64, le).to_u64()
+        let val_off = ent + 8u64
+        if tag == 0x010Fu16 {
+            make = read_exif_ascii(tiff, ftype, fcount, val_off, le)
+        } else if tag == 0x0110u16 {
+            model = read_exif_ascii(tiff, ftype, fcount, val_off, le)
+        } else if tag == 0x8769u16 && fcount >= 1u64 {
+            exif_ifd_off = read_u32_end(tiff, val_off, le).to_u64()
+        }
+    }
+
+    if exif_ifd_off != 0u64 && exif_ifd_off + 2u64 <= tiff.len() {
+        let c1 = read_u16_end(tiff, exif_ifd_off, le).to_u64()
+        if c1 <= 512u64 {
+            for i in 0u64..c1 {
+                let ent = exif_ifd_off + 2u64 + i * 12u64
+                if ent + 12u64 > tiff.len() {
+                    break
+                }
+                let tag = read_u16_end(tiff, ent, le)
+                let ftype = read_u16_end(tiff, ent + 2u64, le)
+                let fcount = read_u32_end(tiff, ent + 4u64, le).to_u64()
+                let val_off = ent + 8u64
+                if tag == 0x829Au16 {
+                    if read_exif_rational(tiff, ftype, fcount, val_off, le) is .Some((n, d)) {
+                        shutter = format_exposure_time(n, d)
+                    }
+                } else if tag == 0x829Du16 {
+                    if read_exif_rational(tiff, ftype, fcount, val_off, le) is .Some((n, d)) {
+                        aperture = format_fnumber(n, d)
+                    }
+                } else if tag == 0x8827u16 && fcount >= 1u64 {
+                    let v = read_tag_u16(tiff, ftype, val_off, le)
+                    if v > 0u16 {
+                        iso = "ISO $v"
+                    }
+                } else if tag == 0x9003u16 {
+                    let dt = read_exif_ascii(tiff, ftype, fcount, val_off, le)
+                    if !dt.is_empty() {
+                        taken = format_exif_date(dt)
+                    }
+                } else if tag == 0x920Au16 {
+                    if read_exif_rational(tiff, ftype, fcount, val_off, le) is .Some((n, d)) {
+                        focal = format_focal_length(n, d)
+                    }
+                } else if tag == 0xA434u16 {
+                    lens = read_exif_ascii(tiff, ftype, fcount, val_off, le)
+                }
+            }
+        }
+    }
+
+    let meta = ExifMeta {
+        camera: combine_make_model(make, model),
+        lens,
+        focal_length: focal,
+        aperture,
+        shutter,
+        iso,
+        date_taken: taken,
+    }
+    if meta.is_empty() {
+        .None
+    } else {
+        .Some(move meta)
     }
 }

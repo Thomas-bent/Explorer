@@ -108,6 +108,8 @@ pub const DRAG_BADGE_W: f32 = 260.0
 pub const DRAG_BADGE_H: f32 = 28.0
 pub const JOB_BAR_W: f32 = 84.0
 pub const JOB_BAR_H: f32 = 4.0
+pub const QUICK_LOOK_BAR_H: f32 = 40.0
+pub const QUICK_LOOK_FOOTER_H: f32 = 36.0
 
 /// Typography sizes (pt).
 pub const FONT_TITLE_PT: f32 = 12.0
@@ -688,6 +690,36 @@ pub fn style_job_cancel(p: Palette) -> ui.Style {
         border_w: HAIRLINE_W,
         border: .Some(p.hairline),
         radius: RADIUS_KEYCAP,
+    }
+}
+
+pub fn style_ext_badge(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.raised),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline),
+        radius: RADIUS_KEYCAP,
+    }
+}
+
+pub fn style_ql_backdrop() -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x000000, 0.72)),
+        overlay: true,
+        blocks_input: true,
+    }
+}
+
+pub fn style_ql_bar(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.chrome) }
+}
+
+pub fn style_ql_stage(p: Palette) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.bg),
+        border_w: HAIRLINE_W,
+        border: .Some(p.hairline_strong),
+        radius: RADIUS_PANEL,
     }
 }
 

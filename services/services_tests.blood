@@ -687,3 +687,53 @@ test "live win32 background copy and folder_sizes workers roundtrip in temp dir"
         assert sdone is .Some(sd) && sd.items.len() == 1u64 && sd.items[0u64].result.bytes == 12u64 && sd.items[0u64].result.files == 1u64
     }
 }
+
+test "memory job service prioritizes media requests, cancels generation, and attaches exif" {
+    let backend = MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    provide { JobService.MemoryShared(move fs_a, move jobs_a) } {
+        let (t_id, g1) = JobService.enqueue_media(.Thumbnail, "C:\\a.mp4", 100, 160u32, false, true, false)
+        let (p_id, _) = JobService.enqueue_media(.QuickLook, "C:\\b.arw", 100, 1280u32, true, false, true)
+        assert t_id > 0u64 && p_id > 0u64 && g1 > 0u64
+        assert backend.pending_media_count() == 2u64
+
+        // QuickLook (priority 1) completes before Thumbnail (priority 3).
+        assert backend.complete_next_media_job() == .Some(p_id)
+        let qd = JobService.take_completed_media()
+        assert qd is .Some(m) && m.ok && m.format == "ARW" && m.exif is .Some(_)
+
+        // Generation cancellation clears queued requests immediately.
+        let g2 = JobService.cancel_media_jobs()
+        assert g2 > g1
+        assert backend.pending_media_count() == 0u64
+        assert JobService.take_completed_media() == .None
+    }
+}
+
+test "live win32 Slot D STA media worker decodes image and parses exif off ui thread" {
+    provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, JobService.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-explorer-media-")?
+        defer tmp.close()?
+        let jpg = image.jpeg_encode(
+            image.Image {
+                w: 32u32,
+                h: 16u32,
+                pixels: Vec.filled(32u64 * 16u64 * 4u64, 0x70u8),
+            },
+            85u32,
+        )?
+        let img_path = explorer.core.nav.join_path(tmp.path(), "photo.jpg")
+        explorer.win32.write_file_bytes(img_path, jpg.view_of())?
+
+        let (jid, gen) = JobService.enqueue_media(.QuickLook, img_path, 1735689600, 1280u32, false, false, true)
+        assert jid > 0u64 && gen > 0u64
+
+        let _ = explorer.win32.WinFsSys.job_wait_done_raw(3000u32)
+        let got = JobService.take_completed_media()
+        assert got is .Some(m) && m.job_id == jid && m.ok && m.tex_w == 32u32 && m.tex_h == 16u32 && m.rgba.len() == 32u64 * 16u64 * 4u64
+        let next_gen = JobService.cancel_media_jobs()
+        assert next_gen > gen
+    }
+}

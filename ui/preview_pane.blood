@@ -240,6 +240,30 @@ pub fn draw_preview_pane<Msg>(
                             }
                             _ => ()
                         }
+                        if data.exif is .Some(ex) && !ex.is_empty() {
+                            v.rect("exif_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+                            if !ex.camera.is_empty() {
+                                draw_meta_row(mut v, "ex_cam", explorer.core.strings.EXIF_CAMERA, ex.camera, meta_key_st, meta_val_st)
+                            }
+                            if !ex.lens.is_empty() {
+                                draw_meta_row(mut v, "ex_lens", explorer.core.strings.EXIF_LENS, ex.lens, meta_key_st, meta_val_st)
+                            }
+                            if !ex.focal_length.is_empty() {
+                                draw_meta_row(mut v, "ex_focal", explorer.core.strings.EXIF_FOCAL, ex.focal_length, meta_key_st, meta_val_st)
+                            }
+                            if !ex.aperture.is_empty() {
+                                draw_meta_row(mut v, "ex_ap", explorer.core.strings.EXIF_APERTURE, ex.aperture, meta_key_st, meta_val_st)
+                            }
+                            if !ex.shutter.is_empty() {
+                                draw_meta_row(mut v, "ex_sh", explorer.core.strings.EXIF_SHUTTER, ex.shutter, meta_key_st, meta_val_st)
+                            }
+                            if !ex.iso.is_empty() {
+                                draw_meta_row(mut v, "ex_iso", explorer.core.strings.EXIF_ISO, ex.iso, meta_key_st, meta_val_st)
+                            }
+                            if !ex.date_taken.is_empty() {
+                                draw_meta_row(mut v, "ex_dt", explorer.core.strings.EXIF_TAKEN, ex.date_taken, meta_key_st, meta_val_st)
+                            }
+                        }
                     }
                 }
             }

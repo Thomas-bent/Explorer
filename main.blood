@@ -54,6 +54,30 @@ priv fn sync_thumbnail_textures(mut sh: ui.Window, mut s: explorer.ui.shell.Shel
     }
 }
 
+priv fn sync_quick_look_textures(mut sh: ui.Window, mut s: explorer.ui.shell.ShellState) needs { ui.WindowHost } {
+    for rid in s.quick_look_to_release {
+        if !rid.is_none() {
+            sh.release_image(rid)
+        }
+    }
+    s.quick_look_to_release.clear()
+    for i in 0u64..s.quick_look_cache.len() {
+        if s.quick_look_cache[i].dirty {
+            let tw = s.quick_look_cache[i].tex_w.to_u64()
+            let th = s.quick_look_cache[i].tex_h.to_u64()
+            if tw > 0u64 && th > 0u64 && s.quick_look_cache[i].rgba.len() == tw * th * 4u64 {
+                s.quick_look_cache[i].image_id = sh.replace_image(
+                    s.quick_look_cache[i].image_id,
+                    s.quick_look_cache[i].rgba.view_of(),
+                    tw,
+                    th,
+                )
+            }
+            s.quick_look_cache[i].dirty = false
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         std.Unsafe,
@@ -121,6 +145,16 @@ pub fn main() -> u8 {
                     sh.release_image(t.image_id)
                 }
             }
+            for rid in state.quick_look_to_release {
+                if !rid.is_none() {
+                    sh.release_image(rid)
+                }
+            }
+            for qc in state.quick_look_cache {
+                if !qc.image_id.is_none() {
+                    sh.release_image(qc.image_id)
+                }
+            }
         }
         loop {
             if !sh.is_open() || scene.quit { break }
@@ -140,6 +174,7 @@ pub fn main() -> u8 {
             }
             sync_preview_texture(mut sh, mut state)
             sync_thumbnail_textures(mut sh, mut state)
+            sync_quick_look_textures(mut sh, mut state)
             let kind = scene.step_host_with(state, mut sh, explorer.ui.shell.draw)
             let active = scene.wants_frame()
             if !(kind is .Idle) || sh.has_pending_submit() {

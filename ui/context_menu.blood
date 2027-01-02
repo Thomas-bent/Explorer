@@ -25,6 +25,7 @@ pub struct ContextMenuState {
 @derive(Copy)
 pub struct MenuCallbacks<Msg> {
     pub on_open: Msg
+    pub on_quick_look: Msg
     pub on_open_archive: Msg
     pub on_extract_here: Msg
     pub on_extract_to_folder: Msg
@@ -120,7 +121,7 @@ pub fn draw_context_menu<Msg>(
 
     let is_row = menu.target is .Row { .. }
     let est_h: f32 = if is_row {
-        let base_h: f32 = if menu.pin_visible { 532.0 } else { 500.0 }
+        let base_h: f32 = if menu.pin_visible { 564.0 } else { 532.0 }
         if menu.archive_visible { base_h + 104.0 } else { base_h }
     } else {
         let base_h: f32 = if menu.pin_visible { 292.0 } else { 260.0 }
@@ -166,6 +167,7 @@ pub fn draw_context_menu<Msg>(
             if is_row {
                 let rw = !menu.in_archive
                 draw_menu_item(mut v, ItemRowSpec { key: "mi_open", label: explorer.core.strings.OPEN, shortcut: "Enter", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open)
+                draw_menu_item(mut v, ItemRowSpec { key: "mi_quick_look", label: explorer.core.strings.QUICK_LOOK, shortcut: "Space", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_quick_look)
                 if menu.archive_visible {
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_open_arch", label: explorer.core.strings.OPEN_ARCHIVE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_open_archive)
                     draw_menu_item(mut v, ItemRowSpec { key: "mi_extract_here", label: explorer.core.strings.EXTRACT_HERE, shortcut: "", enabled: true, danger: false }, item_st, item_dis_st, text_st, danger_st, muted_st, move cbs.on_extract_here)

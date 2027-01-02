@@ -153,12 +153,22 @@ priv fn all_strings() -> Vec<str> {
         JOB_MOVING,
         JOB_DELETING,
         JOB_SIZING,
+        QUICK_LOOK,
+        CLOSE,
+        EXIF_CAMERA,
+        EXIF_LENS,
+        EXIF_FOCAL,
+        EXIF_APERTURE,
+        EXIF_SHUTTER,
+        EXIF_ISO,
+        EXIF_TAKEN,
+        MEDIA_LOADING,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 135
+    assert entries.len() == 145
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

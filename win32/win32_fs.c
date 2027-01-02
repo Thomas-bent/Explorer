@@ -8,6 +8,7 @@
 #include <objbase.h>
 #include <shobjidl.h>
 #include <wingdi.h>
+#include <wincodec.h>
 
 // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
 #define EXPLORER_FILETIME_TO_UNIX_EPOCH 116444736000000000ULL
@@ -1878,6 +1879,7 @@ cleanup:
 static SRWLOCK g_job_id_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_job_done_cv = CONDITION_VARIABLE_INIT;
 static uint64_t g_next_job_id = 1ULL;
+static int media_is_busy_c(void);
 
 static void notify_job_done(void) {
     AcquireSRWLockExclusive(&g_job_id_lock);
@@ -2907,7 +2909,8 @@ int32_t explorer_win_job_wait_done(uint32_t timeout_ms) {
     AcquireSRWLockShared(&g_size_job_lock);
     int size_busy = g_size_active.running;
     ReleaseSRWLockShared(&g_size_job_lock);
-    if (!file_busy && !size_busy) {
+    int media_busy = media_is_busy_c();
+    if (!file_busy && !size_busy && !media_busy) {
         idle = 1;
     } else {
         SleepConditionVariableSRW(&g_job_done_cv, &g_job_id_lock, (DWORD)timeout_ms, 0);
@@ -2917,8 +2920,1112 @@ int32_t explorer_win_job_wait_done(uint32_t timeout_ms) {
         AcquireSRWLockShared(&g_size_job_lock);
         size_busy = g_size_active.running;
         ReleaseSRWLockShared(&g_size_job_lock);
-        idle = (!file_busy && !size_busy) ? 1 : 0;
+        media_busy = media_is_busy_c();
+        idle = (!file_busy && !size_busy && !media_busy) ? 1 : 0;
     }
     ReleaseSRWLockExclusive(&g_job_id_lock);
     return idle;
+}
+
+// =============================================================================
+// Slot D: Persistent STA async media worker thread (WIC + IShellItemImageFactory)
+// =============================================================================
+
+static const CLSID EXPLORER_CLSID_WICImagingFactory = {
+    0xcacaf262u, 0x9370u, 0x4615u,
+    { 0xa1u, 0x3bu, 0x9fu, 0x55u, 0x39u, 0xdau, 0x4cu, 0x0au }
+};
+
+static const IID EXPLORER_IID_IWICImagingFactory = {
+    0xec5ec8a9u, 0xc395u, 0x4314u,
+    { 0x9cu, 0x77u, 0x54u, 0xd7u, 0xa9u, 0x35u, 0xffu, 0x70u }
+};
+
+static const WICPixelFormatGUID EXPLORER_GUID_WICPixelFormat32bppRGBA = {
+    0xf5c7ad2du, 0x6a8du, 0x43ddu,
+    { 0xa7u, 0xa8u, 0xa2u, 0x99u, 0x35u, 0x26u, 0x1au, 0xe9u }
+};
+
+#define EXPLORER_MEDIA_QUEUE_CAP 32
+#define EXPLORER_MEDIA_DONE_CAP 64
+
+typedef struct MediaReq {
+    uint64_t job_id;
+    uint64_t gen;
+    uint32_t purpose; // 0=Thumbnail, 1=Preview, 2=QuickLook, 3=Preload
+    uint32_t priority; // 1=Preview/QuickLook, 2=Preload, 3=Thumbnail
+    uint64_t seq;
+    uint8_t *path_utf8;
+    size_t path_len;
+    int64_t modified_s;
+    uint32_t max_dim;
+    int is_raw;
+    int is_shell_only;
+    int want_exif;
+} MediaReq;
+
+typedef struct MediaDone {
+    uint64_t job_id;
+    uint64_t gen;
+    uint32_t purpose;
+    uint8_t *path_utf8;
+    size_t path_len;
+    int64_t modified_s;
+    int ok;
+    uint32_t orig_w;
+    uint32_t orig_h;
+    uint32_t tex_w;
+    uint32_t tex_h;
+    char fmt[16];
+    uint32_t fmt_len;
+    uint8_t *exif_buf;
+    size_t exif_len;
+    uint8_t *rgba_buf;
+    size_t rgba_len;
+} MediaDone;
+
+static SRWLOCK g_media_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_media_cv = CONDITION_VARIABLE_INIT;
+static int g_media_thread_started = 0;
+static uint64_t g_media_gen = 1ULL;
+static uint64_t g_media_seq = 1ULL;
+static MediaReq g_media_queue[EXPLORER_MEDIA_QUEUE_CAP];
+static size_t g_media_queue_len = 0;
+static MediaDone g_media_done[EXPLORER_MEDIA_DONE_CAP];
+static size_t g_media_done_len = 0;
+static int g_media_busy = 0;
+
+static int media_is_busy_c(void) {
+    AcquireSRWLockShared(&g_media_lock);
+    int busy = g_media_busy || (g_media_queue_len > 0);
+    ReleaseSRWLockShared(&g_media_lock);
+    return busy;
+}
+
+static void free_media_req_contents(MediaReq *r) {
+    free(r->path_utf8);
+    memset(r, 0, sizeof(*r));
+}
+
+static void free_media_done_contents(MediaDone *d) {
+    free(d->path_utf8);
+    free(d->exif_buf);
+    free(d->rgba_buf);
+    memset(d, 0, sizeof(*d));
+}
+
+static uint16_t read_u16_end_c(const uint8_t *b, size_t off, int le) {
+    if (le) {
+        return (uint16_t)((uint16_t)b[off] | ((uint16_t)b[off + 1] << 8));
+    }
+    return (uint16_t)(((uint16_t)b[off] << 8) | (uint16_t)b[off + 1]);
+}
+
+static uint32_t read_u32_end_c(const uint8_t *b, size_t off, int le) {
+    if (le) {
+        return (uint32_t)b[off]
+            | ((uint32_t)b[off + 1] << 8)
+            | ((uint32_t)b[off + 2] << 16)
+            | ((uint32_t)b[off + 3] << 24);
+    }
+    return ((uint32_t)b[off] << 24)
+        | ((uint32_t)b[off + 1] << 16)
+        | ((uint32_t)b[off + 2] << 8)
+        | (uint32_t)b[off + 3];
+}
+
+static uint8_t *read_file_slice_c(const wchar_t *wpath, uint64_t offset, size_t max_bytes, size_t *out_len) {
+    *out_len = 0;
+    if (!wpath || max_bytes == 0 || offset > 0x7FFFFFFFFFFFFFFFULL) {
+        return NULL;
+    }
+    HANDLE h = CreateFileW(
+        wpath,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    if (offset > 0ULL) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)offset;
+        if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
+            CloseHandle(h);
+            return NULL;
+        }
+    }
+    uint8_t *buf = (uint8_t *)malloc(max_bytes);
+    if (!buf) {
+        CloseHandle(h);
+        return NULL;
+    }
+    size_t total = 0;
+    while (total < max_bytes) {
+        size_t rem = max_bytes - total;
+        DWORD chunk = (rem > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (DWORD)rem;
+        DWORD got = 0;
+        if (!ReadFile(h, buf + total, chunk, &got, NULL) || got == 0) {
+            break;
+        }
+        total += (size_t)got;
+    }
+    CloseHandle(h);
+    if (total == 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = total;
+    return buf;
+}
+
+static int is_jpeg_soi_c(const uint8_t *b, size_t n, size_t off) {
+    if (off + 4 > n) return 0;
+    if (b[off] != 0xFFu || b[off + 1] != 0xD8u || b[off + 2] != 0xFFu) return 0;
+    uint8_t m = b[off + 3];
+    return (m == 0xE0u || m == 0xE1u || m == 0xDBu || m == 0xC0u || m == 0xC4u || m == 0xFEu);
+}
+
+static uint16_t parse_tiff_orientation_c(const uint8_t *b, size_t n) {
+    const uint8_t *tiff = b;
+    size_t tn = n;
+    if (n >= 4 && b[0] == 0xFFu && b[1] == 0xD8u) {
+        size_t p = 2;
+        int found = 0;
+        while (p + 4 <= n) {
+            if (b[p] != 0xFFu) break;
+            while (p < n && b[p] == 0xFFu) p++;
+            if (p >= n) break;
+            uint8_t m = b[p++];
+            if (m == 0xDAu || m == 0xD9u) break;
+            if (m == 0x01u || (m >= 0xD0u && m <= 0xD8u)) continue;
+            if (p + 2 > n) break;
+            size_t slen = ((size_t)b[p] << 8) | (size_t)b[p + 1];
+            if (slen < 2 || p + slen > n) break;
+            if (m == 0xE1u && slen >= 16 && memcmp(b + p + 2, "Exif\0\0", 6) == 0) {
+                tiff = b + p + 8;
+                tn = slen - 8;
+                found = 1;
+                break;
+            }
+            p += slen;
+        }
+        if (!found) return 1u;
+    }
+    if (tn < 8) return 1u;
+    int le = 0;
+    if (tiff[0] == 0x49u && tiff[1] == 0x49u) le = 1;
+    else if (tiff[0] == 0x4Du && tiff[1] == 0x4Du) le = 0;
+    else return 1u;
+    if (read_u16_end_c(tiff, 2, le) != 0x002Au) return 1u;
+    size_t off = (size_t)read_u32_end_c(tiff, 4, le);
+    if (off == 0 || off + 2 > tn) return 1u;
+    uint16_t count = read_u16_end_c(tiff, off, le);
+    if (count > 512u) return 1u;
+    for (uint16_t i = 0; i < count; i++) {
+        size_t ent = off + 2 + (size_t)i * 12u;
+        if (ent + 12 > tn) break;
+        uint16_t tag = read_u16_end_c(tiff, ent, le);
+        if (tag == 0x0112u) {
+            uint16_t ftype = read_u16_end_c(tiff, ent + 2, le);
+            uint16_t o = (ftype == 3u) ? read_u16_end_c(tiff, ent + 8, le)
+                                       : (uint16_t)read_u32_end_c(tiff, ent + 8, le);
+            if (o >= 1u && o <= 8u) return o;
+        }
+    }
+    return 1u;
+}
+
+static int find_tiff_largest_jpeg_c(
+    const uint8_t *hdr,
+    size_t hn,
+    uint64_t file_size,
+    uint64_t *out_off,
+    uint64_t *out_len,
+    uint16_t *out_orient
+) {
+    *out_off = 0;
+    *out_len = 0;
+    *out_orient = 1u;
+    if (hn < 8) return 0;
+    int le = 0;
+    if (hdr[0] == 0x49u && hdr[1] == 0x49u) le = 1;
+    else if (hdr[0] == 0x4Du && hdr[1] == 0x4Du) le = 0;
+    else return 0;
+    if (read_u16_end_c(hdr, 2, le) != 0x002Au) return 0;
+
+    uint64_t bound = (file_size > 0ULL) ? file_size : (uint64_t)hn;
+    uint64_t queue[64];
+    uint64_t visited[64];
+    size_t q_len = 0, q_idx = 0, v_len = 0;
+    queue[q_len++] = (uint64_t)read_u32_end_c(hdr, 4, le);
+    int found_orient = 0;
+    uint64_t best_off = 0, best_len = 0;
+    const uint64_t max_jpg = 12ULL * 1024ULL * 1024ULL;
+
+    while (q_idx < q_len && v_len < 64) {
+        uint64_t off = queue[q_idx++];
+        if (off == 0 || off + 2 > (uint64_t)hn) continue;
+        int seen = 0;
+        for (size_t k = 0; k < v_len; k++) {
+            if (visited[k] == off) { seen = 1; break; }
+        }
+        if (seen) continue;
+        visited[v_len++] = off;
+
+        uint16_t count = read_u16_end_c(hdr, (size_t)off, le);
+        if (count == 0 || count > 512u) continue;
+
+        uint64_t joff = 0, jlen = 0, soff = 0, slen = 0;
+        uint16_t comp = 0;
+        for (uint16_t i = 0; i < count; i++) {
+            size_t ent = (size_t)off + 2 + (size_t)i * 12u;
+            if (ent + 12 > hn) break;
+            uint16_t tag = read_u16_end_c(hdr, ent, le);
+            uint16_t ftype = read_u16_end_c(hdr, ent + 2, le);
+            uint32_t fcount = read_u32_end_c(hdr, ent + 4, le);
+            if (tag == 0x0112u && !found_orient && fcount >= 1u) {
+                uint16_t o = (ftype == 3u) ? read_u16_end_c(hdr, ent + 8, le)
+                                           : (uint16_t)read_u32_end_c(hdr, ent + 8, le);
+                if (o >= 1u && o <= 8u) { *out_orient = o; found_orient = 1; }
+            } else if (tag == 0x0103u && fcount >= 1u) {
+                comp = (ftype == 3u) ? read_u16_end_c(hdr, ent + 8, le)
+                                     : (uint16_t)read_u32_end_c(hdr, ent + 8, le);
+            } else if (tag == 0x0201u && fcount == 1u) {
+                joff = (ftype == 3u) ? (uint64_t)read_u16_end_c(hdr, ent + 8, le)
+                                     : (uint64_t)read_u32_end_c(hdr, ent + 8, le);
+            } else if (tag == 0x0202u && fcount == 1u) {
+                jlen = (ftype == 3u) ? (uint64_t)read_u16_end_c(hdr, ent + 8, le)
+                                     : (uint64_t)read_u32_end_c(hdr, ent + 8, le);
+            } else if (tag == 0x0111u && fcount >= 1u) {
+                if (fcount == 1u) {
+                    soff = (ftype == 3u) ? (uint64_t)read_u16_end_c(hdr, ent + 8, le)
+                                         : (uint64_t)read_u32_end_c(hdr, ent + 8, le);
+                } else {
+                    size_t ao = (size_t)read_u32_end_c(hdr, ent + 8, le);
+                    if ((ftype == 4u || ftype == 13u) && ao + 4 <= hn) soff = read_u32_end_c(hdr, ao, le);
+                    else if (ftype == 3u && ao + 2 <= hn) soff = read_u16_end_c(hdr, ao, le);
+                }
+            } else if (tag == 0x0117u && fcount >= 1u) {
+                if (fcount == 1u) {
+                    slen = (ftype == 3u) ? (uint64_t)read_u16_end_c(hdr, ent + 8, le)
+                                         : (uint64_t)read_u32_end_c(hdr, ent + 8, le);
+                } else {
+                    size_t ao = (size_t)read_u32_end_c(hdr, ent + 8, le);
+                    if ((ftype == 4u || ftype == 13u) && ao + 4 <= hn) slen = read_u32_end_c(hdr, ao, le);
+                    else if (ftype == 3u && ao + 2 <= hn) slen = read_u16_end_c(hdr, ao, le);
+                }
+            } else if (tag == 0x014Au) {
+                if (fcount == 1u && q_len < 64) {
+                    uint64_t sub = (uint64_t)read_u32_end_c(hdr, ent + 8, le);
+                    if (sub != 0) queue[q_len++] = sub;
+                } else if (fcount > 1u && fcount <= 32u && (ftype == 4u || ftype == 13u)) {
+                    size_t ao = (size_t)read_u32_end_c(hdr, ent + 8, le);
+                    if (ao <= hn && (size_t)fcount * 4 <= hn - ao) {
+                        for (uint32_t k = 0; k < fcount && q_len < 64; k++) {
+                            uint64_t sub = (uint64_t)read_u32_end_c(hdr, ao + (size_t)k * 4, le);
+                            if (sub != 0) queue[q_len++] = sub;
+                        }
+                    }
+                }
+            }
+        }
+        if (joff > 0 && jlen >= 16 && jlen <= max_jpg && joff < bound && jlen <= bound - joff) {
+            if (jlen > best_len) { best_off = joff; best_len = jlen; }
+        }
+        int looks_jpg = (comp == 6u || comp == 7u || (soff < hn && is_jpeg_soi_c(hdr, hn, (size_t)soff)));
+        if (looks_jpg && soff > 0 && slen >= 16 && slen <= max_jpg && soff < bound && slen <= bound - soff) {
+            if (slen > best_len) { best_off = soff; best_len = slen; }
+        }
+        size_t next_pos = (size_t)off + 2 + (size_t)count * 12u;
+        if (next_pos + 4 <= hn && q_len < 64) {
+            uint64_t next_ifd = (uint64_t)read_u32_end_c(hdr, next_pos, le);
+            if (next_ifd != 0) queue[q_len++] = next_ifd;
+        }
+    }
+    if (best_len == 0) return 0;
+    *out_off = best_off;
+    *out_len = best_len;
+    return 1;
+}
+
+static int find_jpeg_end_c(const uint8_t *b, size_t n, size_t start, size_t *out_end) {
+    if (!is_jpeg_soi_c(b, n, start)) return 0;
+    size_t p = start + 2;
+    while (p + 1 < n) {
+        if (b[p] != 0xFFu) return 0;
+        while (p < n && b[p] == 0xFFu) p++;
+        if (p >= n) return 0;
+        uint8_t m = b[p++];
+        if (m == 0xD9u) { *out_end = p; return 1; }
+        if (m == 0xDAu) {
+            if (p + 2 > n) return 0;
+            size_t slen = ((size_t)b[p] << 8) | (size_t)b[p + 1];
+            if (slen < 2 || p + slen > n) return 0;
+            p += slen;
+            while (p + 1 < n) {
+                if (b[p] == 0xFFu) {
+                    uint8_t nb = b[p + 1];
+                    if (nb == 0xD9u) { *out_end = p + 2; return 1; }
+                    if (nb == 0x00u || nb == 0xFFu || (nb >= 0xD0u && nb <= 0xD7u)) {
+                        p += (nb == 0xFFu) ? 1u : 2u;
+                        continue;
+                    }
+                    return 0;
+                }
+                p++;
+            }
+            return 0;
+        }
+        if (m == 0x01u || (m >= 0xD0u && m <= 0xD8u)) continue;
+        if (p + 2 > n) return 0;
+        size_t slen = ((size_t)b[p] << 8) | (size_t)b[p + 1];
+        if (slen < 2 || p + slen > n) return 0;
+        p += slen;
+    }
+    return 0;
+}
+
+static int scan_largest_jpeg_c(const uint8_t *b, size_t n, size_t *out_start, size_t *out_len) {
+    size_t best_s = 0, best_l = 0;
+    size_t i = 0;
+    while (i + 4 <= n) {
+        if (is_jpeg_soi_c(b, n, i)) {
+            size_t end_p = 0;
+            if (find_jpeg_end_c(b, n, i, &end_p)) {
+                size_t len = end_p - i;
+                if (len > best_l) { best_s = i; best_l = len; }
+                i = end_p;
+                continue;
+            }
+        }
+        i++;
+    }
+    if (best_l == 0) return 0;
+    *out_start = best_s;
+    *out_len = best_l;
+    return 1;
+}
+
+static uint8_t *apply_orientation_c(
+    uint32_t w,
+    uint32_t h,
+    uint8_t *src,
+    uint16_t orient,
+    uint32_t *out_w,
+    uint32_t *out_h
+) {
+    *out_w = w;
+    *out_h = h;
+    if (!src || w == 0 || h == 0 || (orient != 3u && orient != 6u && orient != 8u)) {
+        return src;
+    }
+    size_t total = (size_t)w * (size_t)h * 4u;
+    uint8_t *dst = (uint8_t *)malloc(total);
+    if (!dst) return src;
+    if (orient == 3u) {
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t dy = h - 1u - y;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t dx = w - 1u - x;
+                memcpy(dst + ((size_t)dy * w + dx) * 4u, src + ((size_t)y * w + x) * 4u, 4u);
+            }
+        }
+    } else if (orient == 6u) {
+        uint32_t dw = h;
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t dx = h - 1u - y;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t dy = x;
+                memcpy(dst + ((size_t)dy * dw + dx) * 4u, src + ((size_t)y * w + x) * 4u, 4u);
+            }
+        }
+        *out_w = h;
+        *out_h = w;
+    } else {
+        uint32_t dw = h;
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t dx = y;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t dy = w - 1u - x;
+                memcpy(dst + ((size_t)dy * dw + dx) * 4u, src + ((size_t)y * w + x) * 4u, 4u);
+            }
+        }
+        *out_w = h;
+        *out_h = w;
+    }
+    free(src);
+    return dst;
+}
+
+static int decode_wic_decoder_c(
+    IWICImagingFactory *wic,
+    IWICBitmapDecoder *decoder,
+    uint32_t max_dim,
+    uint16_t orient,
+    uint32_t *out_orig_w,
+    uint32_t *out_orig_h,
+    uint32_t *out_tex_w,
+    uint32_t *out_tex_h,
+    uint8_t **out_rgba,
+    size_t *out_rgba_len
+) {
+    *out_orig_w = 0; *out_orig_h = 0;
+    *out_tex_w = 0; *out_tex_h = 0;
+    *out_rgba = NULL; *out_rgba_len = 0;
+    if (!wic || !decoder) return 0;
+
+    int ok = 0;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *conv = NULL;
+    uint8_t *rgba = NULL;
+
+    HRESULT hr = decoder->lpVtbl->GetFrame(decoder, 0, &frame);
+    if (FAILED(hr) || !frame) goto done;
+
+    UINT fw = 0, fh = 0;
+    hr = frame->lpVtbl->GetSize(frame, &fw, &fh);
+    if (FAILED(hr) || fw == 0 || fh == 0 || fw > 32768u || fh > 32768u) goto done;
+
+    UINT dst_w = fw, dst_h = fh;
+    IWICBitmapSource *src = (IWICBitmapSource *)frame;
+    if (max_dim > 0u && (fw > max_dim || fh > max_dim)) {
+        double sx = (double)max_dim / (double)fw;
+        double sy = (double)max_dim / (double)fh;
+        double sc = (sx < sy) ? sx : sy;
+        dst_w = (UINT)((double)fw * sc);
+        dst_h = (UINT)((double)fh * sc);
+        if (dst_w < 1u) dst_w = 1u;
+        if (dst_h < 1u) dst_h = 1u;
+        hr = wic->lpVtbl->CreateBitmapScaler(wic, &scaler);
+        if (SUCCEEDED(hr) && scaler) {
+            hr = scaler->lpVtbl->Initialize(scaler, src, dst_w, dst_h, WICBitmapInterpolationModeFant);
+            if (SUCCEEDED(hr)) {
+                src = (IWICBitmapSource *)scaler;
+            } else {
+                dst_w = fw; dst_h = fh;
+            }
+        } else {
+            dst_w = fw; dst_h = fh;
+        }
+    }
+
+    hr = wic->lpVtbl->CreateFormatConverter(wic, &conv);
+    if (FAILED(hr) || !conv) goto done;
+    hr = conv->lpVtbl->Initialize(
+        conv,
+        src,
+        &EXPLORER_GUID_WICPixelFormat32bppRGBA,
+        WICBitmapDitherTypeNone,
+        NULL,
+        0.0,
+        WICBitmapPaletteTypeCustom
+    );
+    if (FAILED(hr)) goto done;
+
+    if ((uint64_t)dst_w * (uint64_t)dst_h > 16ULL * 1024ULL * 1024ULL) goto done;
+    size_t stride = (size_t)dst_w * 4u;
+    size_t buf_len = stride * (size_t)dst_h;
+    rgba = (uint8_t *)malloc(buf_len);
+    if (!rgba) goto done;
+
+    hr = conv->lpVtbl->CopyPixels(conv, NULL, (UINT)stride, (UINT)buf_len, rgba);
+    if (FAILED(hr)) {
+        free(rgba);
+        rgba = NULL;
+        goto done;
+    }
+
+    uint32_t final_w = dst_w, final_h = dst_h;
+    rgba = apply_orientation_c(dst_w, dst_h, rgba, orient, &final_w, &final_h);
+    int swap = (orient == 6u || orient == 8u);
+    *out_orig_w = swap ? (uint32_t)fh : (uint32_t)fw;
+    *out_orig_h = swap ? (uint32_t)fw : (uint32_t)fh;
+    *out_tex_w = final_w;
+    *out_tex_h = final_h;
+    *out_rgba = rgba;
+    *out_rgba_len = buf_len;
+    rgba = NULL;
+    ok = 1;
+
+done:
+    if (rgba) free(rgba);
+    if (conv) conv->lpVtbl->Release(conv);
+    if (scaler) scaler->lpVtbl->Release(scaler);
+    if (frame) frame->lpVtbl->Release(frame);
+    return ok;
+}
+
+static int decode_wic_bytes_c(
+    IWICImagingFactory *wic,
+    const uint8_t *data,
+    size_t len,
+    uint32_t max_dim,
+    uint16_t orient,
+    uint32_t *out_ow,
+    uint32_t *out_oh,
+    uint32_t *out_tw,
+    uint32_t *out_th,
+    uint8_t **out_rgba,
+    size_t *out_rgba_len
+) {
+    if (!wic || !data || len == 0 || len > 0x7FFFFFFFu) return 0;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    int ok = 0;
+    if (SUCCEEDED(wic->lpVtbl->CreateStream(wic, &stream)) && stream) {
+        if (SUCCEEDED(stream->lpVtbl->InitializeFromMemory(stream, (WICInProcPointer)data, (DWORD)len))) {
+            if (SUCCEEDED(wic->lpVtbl->CreateDecoderFromStream(
+                    wic, (IStream *)stream, NULL, WICDecodeMetadataCacheOnDemand, &decoder)) && decoder) {
+                ok = decode_wic_decoder_c(wic, decoder, max_dim, orient, out_ow, out_oh, out_tw, out_th, out_rgba, out_rgba_len);
+                decoder->lpVtbl->Release(decoder);
+            }
+        }
+        stream->lpVtbl->Release(stream);
+    }
+    return ok;
+}
+
+static int decode_wic_file_c(
+    IWICImagingFactory *wic,
+    const wchar_t *wpath,
+    uint32_t max_dim,
+    uint16_t orient,
+    uint32_t *out_ow,
+    uint32_t *out_oh,
+    uint32_t *out_tw,
+    uint32_t *out_th,
+    uint8_t **out_rgba,
+    size_t *out_rgba_len
+) {
+    if (!wic || !wpath) return 0;
+    IWICBitmapDecoder *decoder = NULL;
+    int ok = 0;
+    if (SUCCEEDED(wic->lpVtbl->CreateDecoderFromFilename(
+            wic, wpath, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) && decoder) {
+        ok = decode_wic_decoder_c(wic, decoder, max_dim, orient, out_ow, out_oh, out_tw, out_th, out_rgba, out_rgba_len);
+        decoder->lpVtbl->Release(decoder);
+    }
+    return ok;
+}
+
+// STA-already-initialized Shell thumbnail extractor (no nested CoInitializeEx).
+static int shell_thumb_sta_c(
+    const wchar_t *wpath,
+    uint32_t max_dim,
+    int thumbnail_only,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint8_t **out_rgba,
+    size_t *out_rgba_len
+) {
+    *out_w = 0; *out_h = 0; *out_rgba = NULL; *out_rgba_len = 0;
+    if (!wpath || max_dim == 0) return 0;
+    if (max_dim > 2048u) max_dim = 2048u;
+
+    int ok = 0;
+    IShellItemImageFactory *factory = NULL;
+    HBITMAP hbmp = NULL;
+    uint8_t *tmp_bgra = NULL;
+    uint8_t *out_buf = NULL;
+
+    HRESULT hr = SHCreateItemFromParsingName(
+        wpath, NULL, &EXPLORER_IID_IShellItemImageFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) goto done;
+
+    SIZE sz;
+    sz.cx = (LONG)max_dim;
+    sz.cy = (LONG)max_dim;
+    hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
+    if (FAILED(hr) || !hbmp) {
+        hbmp = NULL;
+        hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_THUMBNAILONLY, &hbmp);
+    }
+    if (!thumbnail_only && (FAILED(hr) || !hbmp)) {
+        hbmp = NULL;
+        hr = factory->lpVtbl->GetImage(factory, sz, SIIGBF_BIGGERSIZEOK, &hbmp);
+    }
+    if (FAILED(hr) || !hbmp) { hbmp = NULL; goto done; }
+
+    BITMAP bm;
+    memset(&bm, 0, sizeof(bm));
+    if (GetObjectW(hbmp, sizeof(bm), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight == 0) goto done;
+    uint32_t src_w = (uint32_t)bm.bmWidth;
+    uint32_t src_h = (uint32_t)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
+    if (src_w == 0 || src_h == 0 || src_w > 4096u || src_h > 4096u) goto done;
+
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = (LONG)src_w;
+    bi.bmiHeader.biHeight = -(LONG)src_h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    size_t src_bytes = (size_t)src_w * (size_t)src_h * 4u;
+    uint32_t dst_w = src_w, dst_h = src_h;
+    int need_scale = (src_w > max_dim || src_h > max_dim);
+    if (need_scale) {
+        double sx = (double)max_dim / (double)src_w;
+        double sy = (double)max_dim / (double)src_h;
+        double sc = (sx < sy) ? sx : sy;
+        dst_w = (uint32_t)((double)src_w * sc);
+        dst_h = (uint32_t)((double)src_h * sc);
+        if (dst_w < 1u) dst_w = 1u;
+        if (dst_h < 1u) dst_h = 1u;
+        tmp_bgra = (uint8_t *)malloc(src_bytes);
+        if (!tmp_bgra) goto done;
+    }
+    size_t dst_bytes = (size_t)dst_w * (size_t)dst_h * 4u;
+    out_buf = (uint8_t *)malloc(dst_bytes);
+    if (!out_buf) goto done;
+
+    HDC hdc = GetDC(NULL);
+    if (!hdc) goto done;
+    int lines = GetDIBits(hdc, hbmp, 0, src_h, need_scale ? tmp_bgra : out_buf, &bi, DIB_RGB_COLORS);
+    ReleaseDC(NULL, hdc);
+    if (lines != (int)src_h) goto done;
+
+    size_t dst_count = (size_t)dst_w * (size_t)dst_h;
+    int any_alpha = 0;
+    if (need_scale) {
+        for (uint32_t y = 0; y < dst_h; y++) {
+            uint32_t sy = (uint32_t)(((uint64_t)y * (uint64_t)src_h) / (uint64_t)dst_h);
+            for (uint32_t x = 0; x < dst_w; x++) {
+                uint32_t sx = (uint32_t)(((uint64_t)x * (uint64_t)src_w) / (uint64_t)dst_w);
+                const uint8_t *sp = tmp_bgra + ((size_t)sy * src_w + sx) * 4u;
+                uint8_t *dp = out_buf + ((size_t)y * dst_w + x) * 4u;
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
+                if (sp[3] != 0) any_alpha = 1;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < dst_count; i++) {
+            uint8_t *p = out_buf + i * 4u;
+            uint8_t b = p[0]; p[0] = p[2]; p[2] = b;
+            if (p[3] != 0) any_alpha = 1;
+        }
+    }
+    if (!any_alpha) {
+        for (size_t i = 0; i < dst_count; i++) {
+            out_buf[i * 4u + 3u] = 255u;
+        }
+    }
+
+    *out_w = dst_w;
+    *out_h = dst_h;
+    *out_rgba = out_buf;
+    *out_rgba_len = dst_bytes;
+    out_buf = NULL;
+    ok = 1;
+
+done:
+    if (out_buf) free(out_buf);
+    if (tmp_bgra) free(tmp_bgra);
+    if (hbmp) DeleteObject(hbmp);
+    if (factory) factory->lpVtbl->Release(factory);
+    return ok;
+}
+
+static void media_format_from_path(const uint8_t *path, size_t len, int is_raw, char out_fmt[16], uint32_t *out_len) {
+    size_t dot = len;
+    for (size_t i = 0; i < len; i++) {
+        if (path[i] == '.' ) dot = i;
+        else if (path[i] == '\\' || path[i] == '/') dot = len;
+    }
+    if (dot < len && dot + 1 < len) {
+        size_t elen = len - (dot + 1);
+        if (elen > 8) elen = 8;
+        for (size_t i = 0; i < elen; i++) {
+            uint8_t c = path[dot + 1 + i];
+            if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 32u);
+            out_fmt[i] = (char)c;
+        }
+        out_fmt[elen] = '\0';
+        *out_len = (uint32_t)elen;
+        return;
+    }
+    const char *fb = is_raw ? "RAW" : "IMAGE";
+    size_t fl = strlen(fb);
+    memcpy(out_fmt, fb, fl + 1);
+    *out_len = (uint32_t)fl;
+}
+
+static DWORD WINAPI media_worker_proc(LPVOID param) {
+    (void)param;
+    DWORD old_mode = 0;
+    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+
+    IWICImagingFactory *wic = NULL;
+    CoCreateInstance(
+        &EXPLORER_CLSID_WICImagingFactory,
+        NULL,
+        CLSCTX_INPROC_SERVER,
+        &EXPLORER_IID_IWICImagingFactory,
+        (void **)&wic
+    );
+
+    for (;;) {
+        MediaReq req;
+        memset(&req, 0, sizeof(req));
+        AcquireSRWLockExclusive(&g_media_lock);
+        while (g_media_queue_len == 0) {
+            SleepConditionVariableSRW(&g_media_cv, &g_media_lock, INFINITE, 0);
+        }
+        // Pick highest priority (smallest priority number), oldest seq tie-break.
+        size_t best_i = 0;
+        for (size_t i = 1; i < g_media_queue_len; i++) {
+            if (g_media_queue[i].priority < g_media_queue[best_i].priority
+                || (g_media_queue[i].priority == g_media_queue[best_i].priority
+                    && g_media_queue[i].seq < g_media_queue[best_i].seq)) {
+                best_i = i;
+            }
+        }
+        req = g_media_queue[best_i];
+        g_media_queue_len--;
+        if (best_i < g_media_queue_len) {
+            g_media_queue[best_i] = g_media_queue[g_media_queue_len];
+        }
+        uint64_t cur_gen = g_media_gen;
+        g_media_busy = 1;
+        ReleaseSRWLockExclusive(&g_media_lock);
+
+        if (req.gen != cur_gen) {
+            free_media_req_contents(&req);
+            AcquireSRWLockExclusive(&g_media_lock);
+            g_media_busy = 0;
+            ReleaseSRWLockExclusive(&g_media_lock);
+            notify_job_done();
+            continue;
+        }
+
+        MediaDone res;
+        memset(&res, 0, sizeof(res));
+        res.job_id = req.job_id;
+        res.gen = req.gen;
+        res.purpose = req.purpose;
+        res.modified_s = req.modified_s;
+        media_format_from_path(req.path_utf8, req.path_len, req.is_raw, res.fmt, &res.fmt_len);
+
+        wchar_t *wpath = utf8_to_wide_alloc(req.path_utf8, req.path_len, 0);
+        uint8_t *hdr = NULL;
+        size_t hdr_len = 0;
+        uint16_t orient = 1u;
+
+        if (wpath) {
+            if (!req.is_shell_only && (req.want_exif || req.is_raw || req.purpose != 0u)) {
+                size_t want_h = req.is_raw ? (256u * 1024u) : (128u * 1024u);
+                hdr = read_file_slice_c(wpath, 0ULL, want_h, &hdr_len);
+                if (hdr && hdr_len > 0) {
+                    orient = parse_tiff_orientation_c(hdr, hdr_len);
+                }
+            }
+
+            if (req.purpose == 0u) {
+                // Thumbnail: Windows shell cache first (fast for JPG/PNG/MP4/PDF/HEIC/RAW).
+                uint32_t sw = 0, sh = 0;
+                uint8_t *srgba = NULL;
+                size_t sbytes = 0;
+                if (shell_thumb_sta_c(wpath, req.max_dim, 1, &sw, &sh, &srgba, &sbytes)) {
+                    res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                    res.rgba_buf = srgba; res.rgba_len = sbytes;
+                } else if (!req.is_shell_only) {
+                    if (req.is_raw) {
+                        uint64_t fsz = file_size_w(wpath);
+                        uint64_t joff = 0, jlen = 0;
+                        uint16_t r_orient = orient;
+                        if (hdr && find_tiff_largest_jpeg_c(hdr, hdr_len, fsz, &joff, &jlen, &r_orient)) {
+                            size_t got_l = 0;
+                            uint8_t *jpg = read_file_slice_c(wpath, joff, (size_t)jlen, &got_l);
+                            if (jpg) {
+                                res.ok = decode_wic_bytes_c(wic, jpg, got_l, req.max_dim, r_orient,
+                                    &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                                free(jpg);
+                            }
+                        }
+                        if (!res.ok) {
+                            size_t sc_len = 0;
+                            uint8_t *sc = read_file_slice_c(wpath, 0ULL, 4u * 1024u * 1024u, &sc_len);
+                            if (sc) {
+                                size_t js = 0, jl = 0;
+                                if (scan_largest_jpeg_c(sc, sc_len, &js, &jl)) {
+                                    res.ok = decode_wic_bytes_c(wic, sc + js, jl, req.max_dim, r_orient,
+                                        &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                                }
+                                free(sc);
+                            }
+                        }
+                        if (!res.ok && shell_thumb_sta_c(wpath, req.max_dim, 0, &sw, &sh, &srgba, &sbytes)) {
+                            res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                            res.rgba_buf = srgba; res.rgba_len = sbytes;
+                        }
+                    } else {
+                        res.ok = decode_wic_file_c(wic, wpath, req.max_dim, orient,
+                            &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                        if (!res.ok && shell_thumb_sta_c(wpath, req.max_dim, 0, &sw, &sh, &srgba, &sbytes)) {
+                            res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                            res.rgba_buf = srgba; res.rgba_len = sbytes;
+                        }
+                    }
+                }
+            } else {
+                // Preview / QuickLook / Preload.
+                uint32_t sw = 0, sh = 0;
+                uint8_t *srgba = NULL;
+                size_t sbytes = 0;
+                if (req.is_shell_only) {
+                    if (shell_thumb_sta_c(wpath, req.max_dim, 1, &sw, &sh, &srgba, &sbytes)) {
+                        res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                        res.rgba_buf = srgba; res.rgba_len = sbytes;
+                    }
+                } else if (req.is_raw) {
+                    uint64_t fsz = file_size_w(wpath);
+                    uint64_t joff = 0, jlen = 0;
+                    uint16_t r_orient = orient;
+                    if (hdr && find_tiff_largest_jpeg_c(hdr, hdr_len, fsz, &joff, &jlen, &r_orient)) {
+                        size_t got_l = 0;
+                        uint8_t *jpg = read_file_slice_c(wpath, joff, (size_t)jlen, &got_l);
+                        if (jpg) {
+                            res.ok = decode_wic_bytes_c(wic, jpg, got_l, req.max_dim, r_orient,
+                                &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                            free(jpg);
+                        }
+                    }
+                    if (!res.ok) {
+                        size_t sc_len = 0;
+                        uint8_t *sc = read_file_slice_c(wpath, 0ULL, 4u * 1024u * 1024u, &sc_len);
+                        if (sc) {
+                            size_t js = 0, jl = 0;
+                            if (scan_largest_jpeg_c(sc, sc_len, &js, &jl)) {
+                                res.ok = decode_wic_bytes_c(wic, sc + js, jl, req.max_dim, r_orient,
+                                    &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                            }
+                            free(sc);
+                        }
+                    }
+                    if (!res.ok && shell_thumb_sta_c(wpath, req.max_dim, 0, &sw, &sh, &srgba, &sbytes)) {
+                        res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                        res.rgba_buf = srgba; res.rgba_len = sbytes;
+                    }
+                } else {
+                    res.ok = decode_wic_file_c(wic, wpath, req.max_dim, orient,
+                        &res.orig_w, &res.orig_h, &res.tex_w, &res.tex_h, &res.rgba_buf, &res.rgba_len);
+                    if (!res.ok && shell_thumb_sta_c(wpath, req.max_dim, 0, &sw, &sh, &srgba, &sbytes)) {
+                        res.ok = 1; res.orig_w = sw; res.orig_h = sh; res.tex_w = sw; res.tex_h = sh;
+                        res.rgba_buf = srgba; res.rgba_len = sbytes;
+                    }
+                }
+            }
+            free(wpath);
+        }
+
+        if (req.want_exif && hdr && hdr_len > 0) {
+            size_t cap_e = (hdr_len > 128u * 1024u) ? (128u * 1024u) : hdr_len;
+            res.exif_buf = (uint8_t *)malloc(cap_e);
+            if (res.exif_buf) {
+                memcpy(res.exif_buf, hdr, cap_e);
+                res.exif_len = cap_e;
+            }
+        }
+        free(hdr);
+
+        // Transfer path ownership into done item.
+        res.path_utf8 = req.path_utf8;
+        res.path_len = req.path_len;
+        req.path_utf8 = NULL;
+        free_media_req_contents(&req);
+
+        AcquireSRWLockExclusive(&g_media_lock);
+        if (res.gen == g_media_gen) {
+            if (g_media_done_len >= EXPLORER_MEDIA_DONE_CAP) {
+                free_media_done_contents(&g_media_done[0]);
+                memmove(&g_media_done[0], &g_media_done[1], (EXPLORER_MEDIA_DONE_CAP - 1) * sizeof(MediaDone));
+                g_media_done_len = EXPLORER_MEDIA_DONE_CAP - 1;
+            }
+            g_media_done[g_media_done_len++] = res;
+            memset(&res, 0, sizeof(res));
+        }
+        g_media_busy = 0;
+        ReleaseSRWLockExclusive(&g_media_lock);
+        free_media_done_contents(&res);
+        notify_job_done();
+    }
+
+    if (wic) wic->lpVtbl->Release(wic);
+    if (need_uninit) CoUninitialize();
+    SetThreadErrorMode(old_mode, NULL);
+    return 0;
+}
+
+static int ensure_media_worker_locked(void) {
+    if (g_media_thread_started) return 1;
+    HANDLE ht = CreateThread(NULL, 0, media_worker_proc, NULL, 0, NULL);
+    if (!ht) return 0;
+    CloseHandle(ht);
+    g_media_thread_started = 1;
+    return 1;
+}
+
+static uint32_t media_priority_for_purpose(uint32_t purpose) {
+    if (purpose == 1u || purpose == 2u) return 1u; // Preview / QuickLook
+    if (purpose == 3u) return 2u;                  // Preload
+    return 3u;                                     // Thumbnail
+}
+
+int32_t explorer_win_job_enqueue_media(
+    uint32_t purpose,
+    const uint8_t *path_utf8,
+    size_t path_len,
+    int64_t modified_s,
+    uint32_t max_dim,
+    uint32_t is_raw,
+    uint32_t is_shell_only,
+    uint32_t want_exif,
+    uint64_t *out_job_id,
+    uint64_t *out_gen
+) {
+    if (out_job_id) *out_job_id = 0ULL;
+    if (out_gen) *out_gen = 0ULL;
+    if (!path_utf8 || path_len == 0 || max_dim == 0u || purpose > 3u) {
+        return 1;
+    }
+
+    uint64_t job_id = alloc_job_id();
+    uint32_t prio = media_priority_for_purpose(purpose);
+
+    AcquireSRWLockExclusive(&g_media_lock);
+    if (!ensure_media_worker_locked()) {
+        ReleaseSRWLockExclusive(&g_media_lock);
+        return 1;
+    }
+    // Deduplicate identical (path, max_dim, purpose).
+    for (size_t i = 0; i < g_media_queue_len; i++) {
+        if (g_media_queue[i].purpose == purpose
+            && g_media_queue[i].max_dim == max_dim
+            && g_media_queue[i].path_len == path_len
+            && memcmp(g_media_queue[i].path_utf8, path_utf8, path_len) == 0) {
+            if (out_job_id) *out_job_id = g_media_queue[i].job_id;
+            if (out_gen) *out_gen = g_media_queue[i].gen;
+            ReleaseSRWLockExclusive(&g_media_lock);
+            return 0;
+        }
+    }
+    uint8_t *pcopy = (uint8_t *)malloc(path_len);
+    if (!pcopy) {
+        ReleaseSRWLockExclusive(&g_media_lock);
+        return 1;
+    }
+    memcpy(pcopy, path_utf8, path_len);
+
+    if (g_media_queue_len >= EXPLORER_MEDIA_QUEUE_CAP) {
+        // Drop lowest-priority oldest item.
+        size_t drop_i = 0;
+        for (size_t i = 1; i < g_media_queue_len; i++) {
+            if (g_media_queue[i].priority > g_media_queue[drop_i].priority
+                || (g_media_queue[i].priority == g_media_queue[drop_i].priority
+                    && g_media_queue[i].seq < g_media_queue[drop_i].seq)) {
+                drop_i = i;
+            }
+        }
+        free_media_req_contents(&g_media_queue[drop_i]);
+        g_media_queue_len--;
+        if (drop_i < g_media_queue_len) {
+            g_media_queue[drop_i] = g_media_queue[g_media_queue_len];
+        }
+    }
+
+    MediaReq *slot = &g_media_queue[g_media_queue_len++];
+    slot->job_id = job_id;
+    slot->gen = g_media_gen;
+    slot->purpose = purpose;
+    slot->priority = prio;
+    slot->seq = g_media_seq++;
+    slot->path_utf8 = pcopy;
+    slot->path_len = path_len;
+    slot->modified_s = modified_s;
+    slot->max_dim = max_dim;
+    slot->is_raw = is_raw ? 1 : 0;
+    slot->is_shell_only = is_shell_only ? 1 : 0;
+    slot->want_exif = want_exif ? 1 : 0;
+
+    if (out_job_id) *out_job_id = job_id;
+    if (out_gen) *out_gen = g_media_gen;
+    WakeConditionVariable(&g_media_cv);
+    ReleaseSRWLockExclusive(&g_media_lock);
+    return 0;
+}
+
+uint64_t explorer_win_job_cancel_media(void) {
+    AcquireSRWLockExclusive(&g_media_lock);
+    g_media_gen++;
+    if (g_media_gen == 0ULL) g_media_gen = 1ULL;
+    for (size_t i = 0; i < g_media_queue_len; i++) {
+        free_media_req_contents(&g_media_queue[i]);
+    }
+    g_media_queue_len = 0;
+    for (size_t i = 0; i < g_media_done_len; i++) {
+        free_media_done_contents(&g_media_done[i]);
+    }
+    g_media_done_len = 0;
+    uint64_t new_gen = g_media_gen;
+    ReleaseSRWLockExclusive(&g_media_lock);
+    return new_gen;
+}
+
+// format: [u64 job_id][u64 gen][u32 purpose][u32 path_len][path][i64 modified_s]
+//         [u32 ok][u32 ow][u32 oh][u32 tw][u32 th][u32 fmt_len][fmt]
+//         [u32 exif_len][exif][u32 rgba_len][rgba]
+// Returns 0 ok, 1 empty, 2 buffer too small (*out_len = required).
+int32_t explorer_win_job_take_completed_media(uint8_t *out_buf, size_t out_cap, uint64_t *out_len) {
+    if (out_len) *out_len = 0;
+    AcquireSRWLockExclusive(&g_media_lock);
+    if (g_media_done_len == 0) {
+        ReleaseSRWLockExclusive(&g_media_lock);
+        return 1;
+    }
+    MediaDone *d = &g_media_done[0];
+    size_t need = 8u + 8u + 4u + 4u + d->path_len + 8u
+        + 4u + 4u + 4u + 4u + 4u
+        + 4u + (size_t)d->fmt_len
+        + 4u + d->exif_len
+        + 4u + d->rgba_len;
+    if (out_len) *out_len = (uint64_t)need;
+    if (!out_buf || out_cap < need) {
+        ReleaseSRWLockExclusive(&g_media_lock);
+        return 2;
+    }
+    size_t pos = 0;
+    write_u64_le(out_buf + pos, d->job_id); pos += 8;
+    write_u64_le(out_buf + pos, d->gen); pos += 8;
+    write_u32_le(out_buf + pos, d->purpose); pos += 4;
+    write_u32_le(out_buf + pos, (uint32_t)d->path_len); pos += 4;
+    write_bytes_slice(out_buf, &pos, d->path_utf8, d->path_len);
+    write_u64_le(out_buf + pos, (uint64_t)d->modified_s); pos += 8;
+    write_u32_le(out_buf + pos, d->ok ? 1u : 0u); pos += 4;
+    write_u32_le(out_buf + pos, d->orig_w); pos += 4;
+    write_u32_le(out_buf + pos, d->orig_h); pos += 4;
+    write_u32_le(out_buf + pos, d->tex_w); pos += 4;
+    write_u32_le(out_buf + pos, d->tex_h); pos += 4;
+    write_u32_le(out_buf + pos, d->fmt_len); pos += 4;
+    write_bytes_slice(out_buf, &pos, d->fmt, d->fmt_len);
+    write_u32_le(out_buf + pos, (uint32_t)d->exif_len); pos += 4;
+    write_bytes_slice(out_buf, &pos, d->exif_buf, d->exif_len);
+    write_u32_le(out_buf + pos, (uint32_t)d->rgba_len); pos += 4;
+    write_bytes_slice(out_buf, &pos, d->rgba_buf, d->rgba_len);
+
+    free_media_done_contents(d);
+    g_media_done_len--;
+    if (g_media_done_len > 0) {
+        memmove(&g_media_done[0], &g_media_done[1], g_media_done_len * sizeof(MediaDone));
+    }
+    ReleaseSRWLockExclusive(&g_media_lock);
+    return 0;
 }

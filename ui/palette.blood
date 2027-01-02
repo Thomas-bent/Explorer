@@ -22,6 +22,7 @@ pub enum UiPaletteAction {
     ExtractHere
     ExtractToFolder
     CalcFolderSizes
+    QuickLook
     Undo
     Redo
 }
@@ -114,6 +115,11 @@ pub fn build_ui_palette_items(
         label: explorer.core.strings.CALC_FOLDER_SIZES,
         hint: "Ctrl+Shift+U",
         action: .CalcFolderSizes,
+    })
+    out.push(UiPaletteItem {
+        label: explorer.core.strings.QUICK_LOOK,
+        hint: "Space",
+        action: .QuickLook,
     })
     out.push(UiPaletteItem {
         label: explorer.core.strings.UNDO,
