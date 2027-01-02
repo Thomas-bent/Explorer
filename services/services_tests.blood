@@ -381,10 +381,27 @@ test "memory preview service handles folder, text, image, and binary entries" {
         }
         let bp = PreviewService.load_preview(bin)
         assert bp.kind is .Binary { .. }
+
+        let raw = explorer.core.model.FileEntry {
+            name: "DSC00168.ARW",
+            full_path: "C:\\Users\\dev\\Downloads\\DSC00168.ARW",
+            kind: .File,
+            size_bytes: 24956108,
+            modified_unix_s: 1735665000,
+            extension: "arw",
+            is_hidden: false,
+            is_system: false,
+        }
+        let rp = PreviewService.load_preview(raw)
+        assert rp.kind is .Image { format: "ARW", .. }
+        let rt = PreviewService.load_thumbnail(raw, 160u32)
+        assert rt.kind is .Image { format: "ARW", .. }
+        let bt = PreviewService.load_thumbnail(bin, 160u32)
+        assert bt.kind is .Empty
     }
 }
 
-test "live win32 preview reads text head and decodes PNG in isolated temp dir" {
+test "live win32 preview reads text head and decodes RAW embedded JPEG via range read" {
     provide { std.sys.Host, std.Unsafe, explorer.win32.WinFsSys, PreviewService.Live } {
         let tmp = std.r#test.TempDir.with_prefix("blood-explorer-prev-")?
         defer tmp.close()?
@@ -402,6 +419,57 @@ test "live win32 preview reads text head and decodes PNG in isolated temp dir" {
         }
         let pv = PreviewService.load_preview(entry)
         assert pv.kind is .Text { total_lines: 2, truncated: false, .. }
+
+        // Build a synthetic ARW (TIFF-IFD with embedded JPEG placed at offset 50).
+        let jpg = image.jpeg_encode(
+            image.Image {
+                w: 8u32,
+                h: 4u32,
+                pixels: Vec.filled(8u64 * 4u64 * 4u64, 0x90u8),
+            },
+            80u32,
+        )?
+        // Entry 1: Orientation (0x0112), SHORT(3), count=1, val=6 (90 CW)
+        // Entry 2: JPEGInterchangeFormat (0x0201), LONG(4), count=1, val=50 (0x32)
+        // Entry 3: JPEGInterchangeFormatLength (0x0202), LONG(4), count=1, val=jpg.len()
+        // Total = 8 + 2 + 3*12 + 4 = 50
+        let arw: Vec<u8> = []
+        let hdr_bytes: [u8; 50] = [
+            0x49u8, 0x49u8, 0x2Au8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8,
+            0x03u8, 0x00u8,
+            0x12u8, 0x01u8, 0x03u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x06u8, 0x00u8, 0x00u8, 0x00u8,
+            0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x32u8, 0x00u8, 0x00u8, 0x00u8,
+            0x02u8, 0x02u8, 0x04u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+            (jpg.len() & 0xFFu64).to_u8(),
+            ((jpg.len() >> 8) & 0xFFu64).to_u8(),
+            ((jpg.len() >> 16) & 0xFFu64).to_u8(),
+            ((jpg.len() >> 24) & 0xFFu64).to_u8(),
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]
+        for b in hdr_bytes {
+            arw.push(b)
+        }
+        for b in jpg {
+            arw.push(b)
+        }
+        let arw_path = explorer.core.nav.join_path(tmp.path(), "DSC00168.ARW")
+        explorer.win32.write_file_bytes(arw_path, arw.view_of())?
+
+        let ranged = explorer.win32.read_file_range(arw_path, 50u64, 4u64)
+        assert ranged is .Some(rb) && rb.len() == 4u64 && rb[0u64] == 0xFFu8 && rb[1u64] == 0xD8u8
+
+        let arw_entry = explorer.core.model.FileEntry {
+            name: "DSC00168.ARW",
+            full_path: arw_path,
+            kind: .File,
+            size_bytes: arw.len(),
+            modified_unix_s: 1735689600,
+            extension: "arw",
+            is_hidden: false,
+            is_system: false,
+        }
+        let apv = PreviewService.load_preview(arw_entry)
+        assert apv.kind is .Image { width: 4u32, height: 8u32, format: "ARW", .. }
     }
 }
 

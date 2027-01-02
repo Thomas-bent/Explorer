@@ -283,6 +283,91 @@ pub fn breadcrumbs(path: str) -> Vec<explorer.core.model.Breadcrumb> {
     out
 }
 
+/// Rendered breadcrumb entry after width-aware leading collapse.
+@derive(Eq, Show)
+pub struct VisibleCrumb {
+    pub label: str
+    pub path: str
+    pub is_ellipsis: bool
+}
+
+priv fn clamp_nonneg_f32(v: f32) -> f32 {
+    if v < 0.0 { 0.0 } else { v }
+}
+
+priv fn crumb_width_at(widths: [f32], idx: u64) -> f32 {
+    if idx < widths.len() {
+        clamp_nonneg_f32(widths[idx])
+    } else {
+        0.0
+    }
+}
+
+/// Collapses leading breadcrumb segments into `"..."` when the full chain exceeds `avail_w`.
+/// The ellipsis entry's `path` points to the last collapsed ancestor. Always preserves
+/// at least the final active folder crumb.
+pub fn collapse_breadcrumbs(
+    crumbs: [explorer.core.model.Breadcrumb],
+    widths: [f32],
+    avail_w: f32,
+    sep_w: f32,
+    ellipsis_w: f32,
+) -> Vec<VisibleCrumb> {
+    let n = crumbs.len()
+    let out: Vec<VisibleCrumb> = []
+    if n == 0 {
+        return out
+    }
+    let sep = clamp_nonneg_f32(sep_w)
+    let ell = clamp_nonneg_f32(ellipsis_w)
+
+    let total: f32 = 0.0
+    for i in 0..n {
+        if i > 0 {
+            total += sep
+        }
+        total += crumb_width_at(widths, i)
+    }
+
+    if n == 1 || total <= avail_w {
+        for i in 0..n {
+            out.push(VisibleCrumb {
+                label: crumbs[i].label.clone(),
+                path: crumbs[i].path.clone(),
+                is_ellipsis: false,
+            })
+        }
+        return out
+    }
+
+    let first_keep = n - 1
+    let used = ell + sep + crumb_width_at(widths, first_keep)
+    while first_keep > 1 {
+        let cand = first_keep - 1
+        let next_used = used + sep + crumb_width_at(widths, cand)
+        if next_used <= avail_w {
+            used = next_used
+            first_keep = cand
+        } else {
+            break
+        }
+    }
+
+    out.push(VisibleCrumb {
+        label: "...",
+        path: crumbs[first_keep - 1].path.clone(),
+        is_ellipsis: true,
+    })
+    for i in first_keep..n {
+        out.push(VisibleCrumb {
+            label: crumbs[i].label.clone(),
+            path: crumbs[i].path.clone(),
+            is_ellipsis: false,
+        })
+    }
+    out
+}
+
 /// Extracts the lowercase ASCII file extension without a leading dot.
 /// Returns `""` for folders, trailing dots, or dotfiles without another dot.
 pub fn file_extension_lower(name: str, kind: explorer.core.model.EntryKind) -> str {

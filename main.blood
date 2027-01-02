@@ -94,6 +94,9 @@ pub fn main() -> u8 {
         explorer.ui.shell.sync_titlebar_rects(state)
         let boot_cmds = ui.Cmds<explorer.ui.shell.ShellMsg>.new()
         boot_cmds.after(std.time.millis(350), .WatchTick)
+        if state.view_mode == .Grid {
+            boot_cmds.after(std.time.millis(16), .ThumbTick)
+        }
         ui.dispatch_enqueue(mut scene, move boot_cmds)
         let ev = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let text = ui.OutlineText {}

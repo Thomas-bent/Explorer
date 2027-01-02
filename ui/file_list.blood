@@ -230,6 +230,14 @@ pub struct PaneViewData {
     pub pane_width_pt: f32
 }
 
+/// Uploaded thumbnail texture handle paired with its source dimensions for aspect-fit rendering.
+@derive(Copy, Eq)
+pub struct ThumbInfo {
+    pub id: ui.ImageId
+    pub tex_w: u32
+    pub tex_h: u32
+}
+
 /// Renders one Details or Grid View pane (optional split header, sortable header or card grid).
 pub fn draw_pane<Msg>(
     mut v: ui.View<Msg>,
@@ -239,7 +247,7 @@ pub fn draw_pane<Msg>(
     clipboard: explorer.core.selection.FileClipboard,
     git_status: explorer.core.dev_info.GitDirStatus,
     folder_sizes: Map<str, explorer.core.dev_info.FolderSizeResult>,
-    thumb_ids: Map<str, ui.ImageId>,
+    thumb_ids: Map<str, ThumbInfo>,
     error: Option<explorer.core.model.FsError>,
     vlist: ui.VList,
     p: explorer.ui.tokens.Palette,
@@ -451,10 +459,7 @@ pub fn draw_pane<Msg>(
                             } else {
                                 .Clean
                             }
-                            let thumb_id: ui.ImageId = match thumb_ids.get_cloned(lower_key(entry.full_path)) {
-                                .Some(tid) => tid
-                                .None => ui.ImageId.none()
-                            }
+                            let thumb_info: Option<ThumbInfo> = thumb_ids.get_cloned(lower_key(entry.full_path))
                             v.col_at(
                                 "card",
                                 i,
@@ -478,10 +483,21 @@ pub fn draw_pane<Msg>(
                                         style: thumb_box_st,
                                     },
                                 ) { mut v =>
-                                    if !thumb_id.is_none() {
-                                        v.image("thumb", ui.Size.new(explorer.ui.tokens.GRID_THUMB_W - 4.0, explorer.ui.tokens.GRID_THUMB_H - 4.0), thumb_id)
-                                    } else {
-                                        explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                    match thumb_info {
+                                        .Some(ti) => {
+                                            if !ti.id.is_none() && ti.tex_w > 0u32 && ti.tex_h > 0u32 {
+                                                let (tw, th) = explorer.core.preview.fit_image_box(
+                                                    ti.tex_w,
+                                                    ti.tex_h,
+                                                    explorer.ui.tokens.GRID_THUMB_W - 4.0,
+                                                    explorer.ui.tokens.GRID_THUMB_H - 4.0,
+                                                )
+                                                v.image("thumb", ui.Size.new(tw, th), ti.id)
+                                            } else {
+                                                explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                            }
+                                        }
+                                        .None => explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
                                     }
                                 }
                                 v.row(

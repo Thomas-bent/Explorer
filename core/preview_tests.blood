@@ -70,3 +70,142 @@ test "decode_image_preview decodes and downscales a real PNG via image pkg" {
     // Downscaled to max_dim=2 -> 2x1 -> 8 RGBA bytes matching (tw, th).
     assert rgba.len() == tw.to_u64() * th.to_u64() * 4u64
 }
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn push_ifd_entry_le(mut out: Vec<u8>, tag: u16, ftype: u16, fcount: u32, val: u32) {
+    push_u16_le(mut out, tag)
+    push_u16_le(mut out, ftype)
+    push_u32_le(mut out, fcount)
+    push_u32_le(mut out, val)
+}
+
+test "raw extension classification and TIFF IFD embedded JPEG parser with EXIF orientation" {
+    assert is_raw_image_extension("arw")
+    assert is_raw_image_extension("CR2")
+    assert is_raw_image_extension("heic")
+    assert is_image_extension("ARW")
+    assert !is_raw_image_extension("png")
+
+    // Encode a small 8x4 JPEG to embed inside a synthetic little-endian TIFF-IFD (like Sony ARW).
+    let src = image.Image {
+        w: 8u32,
+        h: 4u32,
+        pixels: Vec.filled(8u64 * 4u64 * 4u64, 0xC0u8),
+    }
+    let jpg_small = image.jpeg_encode(src, 40u32)?
+    let jpg_large = image.jpeg_encode(
+        image.Image {
+            w: 16u32,
+            h: 8u32,
+            pixels: Vec.filled(16u64 * 8u64 * 4u64, 0x80u8),
+        },
+        90u32,
+    )?
+    assert jpg_large.len() > jpg_small.len()
+
+    // Layout:
+    // 0..8: TIFF header II*\0, ifd0_off = 8
+    // 8: IFD0 with 2 entries: Orientation=6 (0x0112), SubIFDs=ifd_sub_off (0x014A) + next_ifd=ifd1_off
+    //    8 + 2 + 24 + 4 = 38
+    // 38: IFD1 with 2 entries: JPEGInterchangeFormat=small_off, Length=small_len, next_ifd=0
+    //    38 + 2 + 24 + 4 = 68
+    // 68: SubIFD with 2 entries: JPEGInterchangeFormat=large_off, Length=large_len, next_ifd=0
+    //    68 + 2 + 24 + 4 = 98
+    // 98: jpg_small
+    // 98 + jpg_small.len(): jpg_large
+    let small_off: u32 = 98u32
+    let large_off: u32 = small_off + jpg_small.len().to_u32()
+
+    let tiff: Vec<u8> = []
+    tiff.push(0x49u8)
+    tiff.push(0x49u8)
+    push_u16_le(mut tiff, 0x002Au16)
+    push_u32_le(mut tiff, 8u32)
+
+    // IFD0 at 8
+    push_u16_le(mut tiff, 2u16)
+    push_ifd_entry_le(mut tiff, 0x0112u16, 3u16, 1u32, 6u32) // Orientation = 6 (90 CW)
+    push_ifd_entry_le(mut tiff, 0x014Au16, 4u16, 1u32, 68u32) // SubIFDs -> 68
+    push_u32_le(mut tiff, 38u32) // next IFD -> IFD1 at 38
+
+    // IFD1 at 38 (smaller preview)
+    push_u16_le(mut tiff, 2u16)
+    push_ifd_entry_le(mut tiff, 0x0201u16, 4u16, 1u32, small_off)
+    push_ifd_entry_le(mut tiff, 0x0202u16, 4u16, 1u32, jpg_small.len().to_u32())
+    push_u32_le(mut tiff, 0u32)
+
+    // SubIFD at 68 (larger preview)
+    push_u16_le(mut tiff, 2u16)
+    push_ifd_entry_le(mut tiff, 0x0201u16, 4u16, 1u32, large_off)
+    push_ifd_entry_le(mut tiff, 0x0202u16, 4u16, 1u32, jpg_large.len().to_u32())
+    push_u32_le(mut tiff, 0u32)
+
+    assert tiff.len() == 98u64
+    for b in jpg_small {
+        tiff.push(b)
+    }
+    for b in jpg_large {
+        tiff.push(b)
+    }
+
+    let (ranges, orient) = find_tiff_jpeg_previews(tiff.view_of(), tiff.len())
+    assert orient == 6u16
+    assert ranges.len() == 2u64
+    // Sorted largest-first
+    let (r0_off, r0_len) = ranges[0u64]
+    let (r1_off, r1_len) = ranges[1u64]
+    assert r0_off == large_off.to_u64()
+    assert r0_len == jpg_large.len()
+    assert r1_off == small_off.to_u64()
+    assert r1_len == jpg_small.len()
+
+    // Fallback scanner picks the largest embedded JPEG stream.
+    let .Some(found) = extract_largest_embedded_jpeg(tiff.view_of()) else {
+        assert false
+        return
+    }
+    assert found.len() == jpg_large.len()
+    let .Some((dw, dh, tw, th, rgba, fmt)) = decode_image_preview(found.view_of(), 512u32) else {
+        assert false
+        return
+    }
+    assert dw == 16u32
+    assert dh == 8u32
+    assert fmt == "JPEG"
+    let (rw, rh, rrgba) = apply_exif_orientation(tw, th, move rgba, orient)
+    assert rw == 8u32
+    assert rh == 16u32
+    assert rrgba.len() == rw.to_u64() * rh.to_u64() * 4u64
+}
+
+test "apply_exif_orientation rotates pixel coordinates accurately for 3, 6, and 8" {
+    // 2x1 image: pixel (0,0)=R, pixel (1,0)=B
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8]
+    let (w3, h3, p3) = apply_exif_orientation(2u32, 1u32, px.clone(), 3u16)
+    assert w3 == 2u32 && h3 == 1u32
+    assert p3[0u64] == 0u8 && p3[2u64] == 255u8
+    assert p3[4u64] == 255u8 && p3[6u64] == 0u8
+
+    // 90 CW: (0,0)->(0,0), (1,0)->(0,1)
+    let (w6, h6, p6) = apply_exif_orientation(2u32, 1u32, px.clone(), 6u16)
+    assert w6 == 1u32 && h6 == 2u32
+    assert p6[0u64] == 255u8 && p6[2u64] == 0u8
+    assert p6[4u64] == 0u8 && p6[6u64] == 255u8
+
+    // 270 CW: (0,0)->(0,1), (1,0)->(0,0)
+    let (w8, h8, p8) = apply_exif_orientation(2u32, 1u32, px.clone(), 8u16)
+    assert w8 == 1u32 && h8 == 2u32
+    assert p8[0u64] == 0u8 && p8[2u64] == 255u8
+    assert p8[4u64] == 255u8 && p8[6u64] == 0u8
+}

@@ -1255,3 +1255,95 @@ test "shell Grid View toggles via Ctrl+Shift+2/1, persists, navigates 2D with ar
         assert s.tabs[0u64].pane.vlist.rows.height(0u64) == ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
     }
 }
+
+test "shell collapses long breadcrumbs without overflow, previews Sony ARW RAW as Image, and streams visible-first grid thumbs" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_p = backend.fs_handle()
+    let fs_arc = backend.fs_handle()
+    let fs_dev = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.MemoryShared(move fs_p),
+        explorer.services.ArchiveService.MemoryShared(move fs_arc),
+        explorer.services.DevService.MemoryShared(move fs_dev),
+    } {
+        // 1. Long nested path collapses breadcrumbs into `...` with 0 layout lint findings.
+        let deep = "C:\\Users\\dev\\Documents\\Benutzerdefinierte Office-Vorlagen"
+        explorer.services.FsService.create_dir(deep) ?? ()
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        dispatch(mut s, .NavigateTo { path: deep.clone() })
+        let collapsed = explorer.ui.tokens.visible_breadcrumbs(deep, 1200.0)
+        assert collapsed.len() >= 2u64
+        assert collapsed[0u64].is_ellipsis
+        assert collapsed[0u64].label == "..."
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // Narrow 880 pt viewport also collapses cleanly with 0 layout lint findings.
+        let wn = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 880.0, 760.0)
+        wn.prefer(.Instant)
+        let _ = wn.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(wn, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 880.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // 2. Preview Pane on Sony RAW `DSC00168.ARW` returns PreviewKind.Image (not Binary).
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads" })
+        let arw_ix: u64 = 0u64
+        let found_arw = false
+        for i in 0u64..s.tabs[0u64].pane.entries.len() {
+            if s.tabs[0u64].pane.entries[i].name == "DSC00168.ARW" {
+                arw_ix = i
+                found_arw = true
+                break
+            }
+        }
+        assert found_arw
+        dispatch(mut s, .SelectRow { pane: .Primary, index: arw_ix, mods: ui.Mods {} })
+        dispatch(mut s, .TogglePreview)
+        assert s.preview.kind is .Image { format: "ARW", .. }
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // 3. Visible-first progressive Grid thumbnails in an 80-photo folder (including .ARW).
+        let photos = "C:\\Users\\dev\\Documents\\Empty"
+        for k in 0u64..80u64 {
+            let num = if k < 10u64 { "0${k}" } else { "${k}" }
+            let ext = if k % 2u64 == 0u64 { "ARW" } else { "jpg" }
+            explorer.services.FsService.create_file("${photos}\\DSC00${num}.${ext}") ?? ()
+        }
+        dispatch(mut s, .TogglePreview)
+        dispatch(mut s, .NavigateTo { path: photos.clone() })
+        dispatch(mut s, .SetViewMode { mode: .Grid })
+        // First batch loads exactly 6 visible items (starting at index 0, never evicted).
+        assert s.thumbs.len() == 6u64
+        assert s.thumbs[0u64].key == explorer.ui.file_list.lower_key("${photos}\\DSC0000.ARW")
+        // Pump ThumbTick to progressively fill remaining visible items.
+        for _tick in 0u64..4u64 {
+            dispatch(mut s, .ThumbTick)
+        }
+        assert s.thumbs.len() >= 18u64
+        assert s.thumbs[0u64].key == explorer.ui.file_list.lower_key("${photos}\\DSC0000.ARW")
+        // Scrolling down loads newly visible rows (wait: wait for visible batch > before_scroll).
+        let before_scroll = s.thumbs.len()
+        dispatch(mut s, .ScrollList { pane: .Primary, dy: 800.0 })
+        assert s.thumbs.len() > before_scroll
+    }
+}
