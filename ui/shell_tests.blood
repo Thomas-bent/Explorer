@@ -1157,3 +1157,101 @@ test "shell displays Git status badges, branch status bar, and calculates folder
         assert w.slab.shown.find(git_bar_id) is .Some(_)
     }
 }
+
+test "shell Grid View toggles via Ctrl+Shift+2/1, persists, navigates 2D with arrows, opens folders, and lints cleanly" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_p = backend.fs_handle()
+    let fs_arc = backend.fs_handle()
+    let fs_dev = backend.fs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    let cfg_a = backend.config_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.MemoryShared(move cfg_a),
+        explorer.services.PreviewService.MemoryShared(move fs_p),
+        explorer.services.ArchiveService.MemoryShared(move fs_arc),
+        explorer.services.DevService.MemoryShared(move fs_dev),
+    } {
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\projects\\explorer" })
+        assert s.view_mode == .Details
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+
+        // Ctrl+Shift+2 switches to Grid View (7 visible items).
+        send_key(mut w, mut s, .Char { ch: 50u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.view_mode == .Grid
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+
+        // 2D arrow navigation: Right moves 0 -> 1, Left moves 1 -> 0, Down moves to next row (or clamps cleanly).
+        send_key(mut w, mut s, .Right, ui.Mods {})
+        assert s.tabs[0u64].pane.selection.is_selected(1u64)
+        send_key(mut w, mut s, .Left, ui.Mods {})
+        assert s.tabs[0u64].pane.selection.is_selected(0u64)
+        send_key(mut w, mut s, .Down, ui.Mods {})
+        assert s.tabs[0u64].pane.selection.count() == 1u64
+        send_key(mut w, mut s, .Up, ui.Mods {})
+        assert s.tabs[0u64].pane.selection.is_selected(0u64)
+
+        // Light mode + Split View + Preview Pane in Grid View all pass layout lint.
+        dispatch(mut s, .ToggleTheme)
+        dispatch(mut s, .ToggleSplitView)
+        dispatch(mut s, .TogglePreview)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+
+        // Persistence across fresh ShellState.initial().
+        let s2 = explorer.ui.shell.ShellState.initial()
+        assert s2.view_mode == .Grid
+
+        // Toolbar toggle & Ctrl+Shift+1 switch back to Details.
+        dispatch(mut s, .ToggleViewMode)
+        assert s.view_mode == .Details
+        send_key(mut w, mut s, .Char { ch: 50u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.view_mode == .Grid
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 49u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.view_mode == .Details
+
+        // Opening a folder in Grid View descends cleanly.
+        dispatch(mut s, .SetViewMode { mode: .Grid })
+        dispatch(mut s, .OpenRow { pane: .Primary, index: 0u64 })
+        assert explorer.core.nav.current(s.tabs[0u64].pane.history) == "C:\\Users\\dev\\Documents\\projects\\explorer\\core"
+
+        // Regression (#174): Grid View scrolling advances vlist.offset() past 0 and restores Details shape.
+        for k in 0u64..49u64 {
+            let name = if k < 10u64 { "f0${k}" } else { "f${k}" }
+            explorer.services.FsService.create_dir("C:\\Users\\dev\\Documents\\Empty\\${name}") ?? ()
+        }
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Documents\\Empty" })
+        dispatch(mut s, .SetViewMode { mode: .Grid })
+        assert s.tabs[0u64].pane.vlist.offset() == 0i64
+        assert s.tabs[0u64].pane.vlist.rows.height(0u64) == ui.engine.units(explorer.ui.tokens.GRID_ROW_STRIDE)
+        dispatch(mut s, .ScrollList { pane: .Primary, dy: 240.0 })
+        let scrolled_off = s.tabs[0u64].pane.vlist.offset()
+        assert scrolled_off > 0i64
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert s.tabs[0u64].pane.vlist.offset() == scrolled_off
+        dispatch(mut s, .SetViewMode { mode: .Details })
+        assert s.tabs[0u64].pane.vlist.len() == 49u64
+        assert s.tabs[0u64].pane.vlist.rows.height(0u64) == ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
+    }
+}

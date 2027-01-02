@@ -191,7 +191,7 @@ jobs:
           $pkg = Join-Path $env:RUNNER_TEMP "pkg"
           New-Item -ItemType Directory -Path $pkg, dist -Force | Out-Null
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-msi.ps1 `
-            -Version $version -ExePath explorer.exe -LicensePath LICENSE -OutPath "dist/$msiName"
+            -Version $version -ExePath explorer.exe -LicensePath LICENSE -IconPath "assets/blood-explorer.ico" -OutPath "dist/$msiName"
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 failed ($LASTEXITCODE)" }
           Copy-Item explorer.exe, LICENSE, tools/install.ps1, tools/uninstall.ps1 -Destination $pkg
           Compress-Archive -Path (Join-Path $pkg "*") -DestinationPath (Join-Path dist $zipName) -Force

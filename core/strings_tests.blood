@@ -138,12 +138,15 @@ priv fn all_strings() -> Vec<str> {
         FOLDER_SIZES_DONE,
         GIT_PREFIX,
         GIT_CHANGED,
+        VIEW_DETAILS,
+        VIEW_GRID,
+        TOGGLE_VIEW_MODE,
     ]
 }
 
 test "ui copy constants are calm and non-empty" {
     let entries = all_strings()
-    assert entries.len() == 120
+    assert entries.len() == 123
     for entry in entries {
         assert is_calm_ascii_copy(entry)
     }

@@ -87,3 +87,23 @@ test "titlebar_client_rects covers tabs and add button clamped before caption bu
     // Zero width available returns empty rect list.
     assert titlebar_client_rects(2, 36.0, 200.0, 160.0, 4.0, 28.0, 180.0).is_empty()
 }
+
+test "grid columns, row count, and 2D navigation clamp safely" {
+    assert grid_columns_for_width(50.0, 124.0, 8.0) == 1u64
+    // (520 + 8) / (124 + 8) = 528 / 132 = 4
+    assert grid_columns_for_width(520.0, 124.0, 8.0) == 4u64
+    assert grid_row_count(0u64, 4u64) == 0u64
+    assert grid_row_count(1u64, 4u64) == 1u64
+    assert grid_row_count(10u64, 4u64) == 3u64
+
+    // 10 items, 4 cols -> rows: [0,1,2,3], [4,5,6,7], [8,9]
+    assert grid_move_index(0u64, 10u64, 4u64, 1, 0) == 1u64
+    assert grid_move_index(0u64, 10u64, 4u64, -1, 0) == 0u64
+    assert grid_move_index(2u64, 10u64, 4u64, 0, 1) == 6u64
+    // Down from index 6 onto partial final row clamps to 9.
+    assert grid_move_index(6u64, 10u64, 4u64, 0, 1) == 9u64
+    assert grid_move_index(9u64, 10u64, 4u64, 0, 1) == 9u64
+    assert grid_move_index(5u64, 10u64, 4u64, 0, -1) == 1u64
+    assert grid_move_index(1u64, 10u64, 4u64, 0, -1) == 1u64
+    assert grid_move_index(0u64, 0u64, 4u64, 1, 1) == 0u64
+}

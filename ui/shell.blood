@@ -60,6 +60,16 @@ pub struct ColResizeState {
     pub orig_widths: explorer.core.config.ColumnWidths
 }
 
+pub struct ThumbCacheEntry {
+    pub key: str
+    pub modified_s: i64
+    pub tex_w: u32
+    pub tex_h: u32
+    pub rgba: Vec<u8>
+    pub image_id: ui.ImageId
+    pub dirty: bool
+}
+
 pub struct ShellState {
     pub theme: explorer.ui.tokens.ThemeMode = .Dark
     pub tabs: Vec<TabItem>
@@ -101,6 +111,9 @@ pub struct ShellState {
     pub preview_modified_s: i64 = 0i64
     pub preview_image_id: ui.ImageId = ui.ImageId.none()
     pub preview_dirty_upload: bool = false
+    pub view_mode: explorer.core.config.ViewMode = .Details
+    pub thumbs: Vec<ThumbCacheEntry>
+    pub thumbs_to_release: Vec<ui.ImageId>
     pub caption_inset_right: f32 = explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT
 }
 
@@ -109,6 +122,9 @@ pub enum ShellMsg {
     ToggleTheme
     ToggleHidden
     TogglePreview
+    ToggleViewMode
+    SetViewMode { mode: explorer.core.config.ViewMode }
+    GridMove { dx: i64, dy: i64 }
     TogglePinMenuTarget
     TogglePinPath { path: str }
     UnpinPath { path: str }
@@ -186,6 +202,7 @@ pub enum ShellMsg {
 priv const WATCH_SLOT_PRIMARY: u64 = 0u64
 priv const WATCH_SLOT_SECONDARY: u64 = 1u64
 priv const SEARCH_MAX_RESULTS: u64 = 250u64
+priv const THUMB_CACHE_MAX: u64 = 32u64
 
 priv fn set_feedback(mut s: ShellState, msg: str, is_error: bool) {
     s.status_message = msg.clone()
@@ -414,9 +431,11 @@ priv fn current_config(s: ShellState) -> explorer.core.config.AppConfig {
         col_type_w: s.col_widths.type_w,
         col_size_w: s.col_widths.size_w,
         preview_open: s.preview_open,
+        view_mode: "details",
     }
     explorer.core.config.apply_sort_spec(mut cfg, active_sort)
     explorer.core.config.apply_column_widths(mut cfg, s.col_widths)
+    explorer.core.config.apply_view_mode(mut cfg, s.view_mode)
     cfg
 }
 
@@ -525,9 +544,14 @@ pub fn ShellState.initial() -> ShellState needs {
         preview_modified_s: 0i64,
         preview_image_id: ui.ImageId.none(),
         preview_dirty_upload: false,
+        view_mode: explorer.core.config.view_mode_from_config(cfg),
+        thumbs: [],
+        thumbs_to_release: [],
         caption_inset_right: explorer.ui.tokens.WIN_CAPTION_INSET_RIGHT,
     }
     sync_preview(mut state)
+    sync_vlists_for_mode(mut state)
+    sync_thumbnails(mut state)
     state
 }
 
@@ -1169,7 +1193,7 @@ priv fn hit_test_drop_target(s: ShellState, x: f32, y: f32, origin_pane: explore
         } else {
             0.0
         }
-        let list_top = explorer.ui.tokens.TOP_CHROME_H + header_extra + explorer.ui.tokens.TABLE_HEADER_H + explorer.ui.tokens.HAIRLINE_W
+        let list_top = explorer.ui.tokens.TOP_CHROME_H + header_extra + if s.view_mode == .Details { explorer.ui.tokens.TABLE_HEADER_H + explorer.ui.tokens.HAIRLINE_W } else { 0.0 }
         if y >= list_top {
             let entries: Vec<explorer.core.model.FileEntry> = match pane_side {
                 .Primary => if s.tabs.len() > 0u64 {
@@ -1181,22 +1205,57 @@ priv fn hit_test_drop_target(s: ShellState, x: f32, y: f32, origin_pane: explore
                     e
                 }
             }
-            let scroll_off: f32 = if active_side(s) == pane_side && search_active(s) {
-                ui.engine.points(s.search_vlist.offset())
-            } else {
-                match pane_side {
-                    .Primary => if s.tabs.len() > 0u64 { ui.engine.points(s.tabs[active_tab_index(s)].pane.vlist.offset()) } else { 0.0 }
-                    .Secondary => ui.engine.points(s.secondary_pane.vlist.offset())
+            if s.view_mode == .Grid {
+                let pane_x0 = if s.split_view && pane_side == .Secondary {
+                    explorer.ui.tokens.SIDEBAR_W + (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 + explorer.ui.tokens.HAIRLINE_W
+                } else {
+                    explorer.ui.tokens.SIDEBAR_W
                 }
-            }
-            let row_f = (y - list_top + scroll_off) / explorer.ui.tokens.FILE_ROW_H
-            if row_f >= 0.0 {
-                let row_ix = row_f.to_u64()
-                if row_ix < entries.len() && entries[row_ix].kind == .Folder {
-                    return .Some(DropTarget {
-                        dir: entries[row_ix].full_path.clone(),
-                        label: entries[row_ix].name.clone(),
-                    })
+                let pane_w = if s.split_view { (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { panes_w }
+                let inner_w = if pane_w > 24.0 { pane_w - 24.0 } else { explorer.ui.tokens.GRID_CARD_W }
+                let cols = explorer.core.tabs.grid_columns_for_width(inner_w, explorer.ui.tokens.GRID_CARD_W, explorer.ui.tokens.GRID_CARD_GAP)
+                let scroll_off: f32 = if active_side(s) == pane_side && search_active(s) {
+                    ui.engine.points(s.search_vlist.offset())
+                } else {
+                    match pane_side {
+                        .Primary => if s.tabs.len() > 0u64 { ui.engine.points(s.tabs[active_tab_index(s)].pane.vlist.offset()) } else { 0.0 }
+                        .Secondary => ui.engine.points(s.secondary_pane.vlist.offset())
+                    }
+                }
+                let rel_x = x - pane_x0 - explorer.ui.tokens.SPACE_3
+                let rel_y = y - list_top - explorer.ui.tokens.SPACE_2 + scroll_off
+                if rel_x >= 0.0 && rel_y >= 0.0 {
+                    let col_stride = explorer.ui.tokens.GRID_CARD_W + explorer.ui.tokens.GRID_CARD_GAP
+                    let col_ix = (rel_x / col_stride).to_u64()
+                    let row_ix = (rel_y / explorer.ui.tokens.GRID_ROW_STRIDE).to_u64()
+                    if col_ix < cols {
+                        let idx = row_ix * cols + col_ix
+                        if idx < entries.len() && entries[idx].kind == .Folder {
+                            return .Some(DropTarget {
+                                dir: entries[idx].full_path.clone(),
+                                label: entries[idx].name.clone(),
+                            })
+                        }
+                    }
+                }
+            } else {
+                let scroll_off: f32 = if active_side(s) == pane_side && search_active(s) {
+                    ui.engine.points(s.search_vlist.offset())
+                } else {
+                    match pane_side {
+                        .Primary => if s.tabs.len() > 0u64 { ui.engine.points(s.tabs[active_tab_index(s)].pane.vlist.offset()) } else { 0.0 }
+                        .Secondary => ui.engine.points(s.secondary_pane.vlist.offset())
+                    }
+                }
+                let row_f = (y - list_top + scroll_off) / explorer.ui.tokens.FILE_ROW_H
+                if row_f >= 0.0 {
+                    let row_ix = row_f.to_u64()
+                    if row_ix < entries.len() && entries[row_ix].kind == .Folder {
+                        return .Some(DropTarget {
+                            dir: entries[row_ix].full_path.clone(),
+                            label: entries[row_ix].name.clone(),
+                        })
+                    }
                 }
             }
         }
@@ -1478,6 +1537,115 @@ priv fn sync_preview(mut s: ShellState) needs {
     s.preview_dirty_upload = true
 }
 
+priv fn active_pane_width_pt(s: ShellState) -> f32 {
+    let preview_w = if s.preview_open { explorer.ui.tokens.PREVIEW_PANE_W } else { 0.0 }
+    let panes_w = s.win_width_pt - explorer.ui.tokens.SIDEBAR_W - preview_w
+    if s.split_view { (panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { panes_w }
+}
+
+priv fn grid_cols_for_active(s: ShellState) -> u64 {
+    let pw = active_pane_width_pt(s)
+    let inner_w = if pw > 24.0 { pw - 24.0 } else { explorer.ui.tokens.GRID_CARD_W }
+    explorer.core.tabs.grid_columns_for_width(inner_w, explorer.ui.tokens.GRID_CARD_W, explorer.ui.tokens.GRID_CARD_GAP)
+}
+
+priv fn find_thumb_idx(thumbs: [ThumbCacheEntry], key: str, modified_s: i64) -> Option<u64> {
+    for i in 0u64..thumbs.len() {
+        if thumbs[i].key == key && thumbs[i].modified_s == modified_s {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sync_thumbnails(mut s: ShellState) needs { explorer.services.PreviewService } {
+    if s.view_mode != .Grid {
+        return
+    }
+    let entries = active_effective_entries(s)
+    for e in entries {
+        if e.kind != .File || !explorer.core.preview.is_image_extension(e.extension) || explorer.core.archive.is_archive_path(e.full_path) {
+            continue
+        }
+        let k = explorer.ui.file_list.lower_key(e.full_path)
+        if find_thumb_idx(s.thumbs.view_of(), k, e.modified_unix_s) is .Some(_) {
+            continue
+        }
+        let pv = explorer.services.PreviewService.load_preview(e)
+        if pv.kind is .Image { tex_w, tex_h, rgba, .. } {
+            if tex_w > 0u32 && tex_h > 0u32 && rgba.len() == tex_w.to_u64() * tex_h.to_u64() * 4u64 {
+                if s.thumbs.len() >= THUMB_CACHE_MAX {
+                    if s.thumbs.try_remove(0u64) is .Some(evicted) {
+                        if !evicted.image_id.is_none() {
+                            s.thumbs_to_release.push(evicted.image_id)
+                        }
+                    }
+                }
+                s.thumbs.push(ThumbCacheEntry {
+                    key: k,
+                    modified_s: e.modified_unix_s,
+                    tex_w,
+                    tex_h,
+                    rgba: move rgba,
+                    image_id: ui.ImageId.none(),
+                    dirty: true,
+                })
+            }
+        }
+    }
+}
+
+priv fn build_thumb_id_map(thumbs: [ThumbCacheEntry]) -> Map<str, ui.ImageId> {
+    let out: Map<str, ui.ImageId> = Map.new()
+    for t in thumbs {
+        if !t.image_id.is_none() {
+            out.insert(t.key.clone(), t.image_id)
+        }
+    }
+    out
+}
+
+priv fn ensure_vlist_for_mode(mut vl: ui.VList, entry_count: u64, view_mode: explorer.core.config.ViewMode, cols: u64, view_h: f32) {
+    match view_mode {
+        .Details => {
+            let want_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
+            if vl.len() != entry_count || (entry_count > 0u64 && vl.rows.height(0u64) != want_u) {
+                vl = explorer.ui.file_list.make_vlist(entry_count, view_h)
+            }
+        }
+        .Grid => {
+            let rows = explorer.core.tabs.grid_row_count(entry_count, cols)
+            let want_u = ui.engine.units(explorer.ui.tokens.GRID_ROW_STRIDE)
+            if vl.len() != rows || (rows > 0u64 && vl.rows.height(0u64) != want_u) {
+                vl = explorer.ui.file_list.make_grid_vlist(rows, view_h)
+            }
+        }
+    }
+}
+
+priv fn sync_vlists_for_mode(mut s: ShellState) {
+    let list_view_h = explorer.core.tabs.content_list_height_pt(
+        s.win_height_pt,
+        explorer.ui.tokens.TOP_CHROME_H,
+        explorer.ui.tokens.STATUS_BAR_H,
+        if s.view_mode == .Details { explorer.ui.tokens.TABLE_HEADER_H + explorer.ui.tokens.HAIRLINE_W } else { 0.0 },
+        explorer.ui.tokens.PANE_HEADER_H + explorer.ui.tokens.HAIRLINE_W + 2.0,
+        s.split_view,
+    )
+    let cols = grid_cols_for_active(s)
+    if s.tabs.len() > 0u64 {
+        let ix = active_tab_index(s)
+        let n = s.tabs[ix].pane.entries.len()
+        ensure_vlist_for_mode(mut s.tabs[ix].pane.vlist, n, s.view_mode, cols, list_view_h)
+    }
+    let sn = s.secondary_pane.entries.len()
+    ensure_vlist_for_mode(mut s.secondary_pane.vlist, sn, s.view_mode, cols, list_view_h)
+    if search_active(s) {
+        let fn_count = active_effective_entries(s).len()
+        ensure_vlist_for_mode(mut s.search_vlist, fn_count, s.view_mode, cols, list_view_h)
+    }
+}
+
 priv fn archive_file_for_extract(s: ShellState) -> Option<str> {
     if s.context_menu is .Some(menu) {
         match menu.target {
@@ -1582,6 +1750,10 @@ priv fn execute_palette_action(
         }
         .TogglePreview => {
             s.preview_open = !s.preview_open
+            persist_config(s)
+        }
+        .ToggleViewMode => {
+            s.view_mode = s.view_mode.toggle()
             persist_config(s)
         }
         .OpenTerminal => {
@@ -1822,6 +1994,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
     let each_pane_w = if s.split_view { (avail_panes_w - explorer.ui.tokens.HAIRLINE_W) * 0.5 } else { avail_panes_w }
     let min_full_w = s.col_widths.modified_w + s.col_widths.type_w + s.col_widths.size_w + explorer.ui.tokens.COL_NAME_MIN_W + 40.0
     let compact_cols = each_pane_w < min_full_w
+    let thumb_ids = build_thumb_id_map(s.thumbs.view_of())
 
     v.stack("win_stack", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
@@ -1848,11 +2021,20 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 v.key(.Char { ch: 104u32 }, ui.Mods { cmd: true }, .ToggleHidden)
                 v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenPalette)
                 v.key(.Char { ch: 112u32 }, ui.Mods { opt: true }, .TogglePreview)
+                v.key(.Char { ch: 49u32 }, ui.Mods { cmd: true, shift: true }, .SetViewMode { mode: .Details })
+                v.key(.Char { ch: 50u32 }, ui.Mods { cmd: true, shift: true }, .SetViewMode { mode: .Grid })
                 v.key(.Left, ui.Mods { opt: true }, .NavBack)
                 v.key(.Right, ui.Mods { opt: true }, .NavForward)
                 v.key(.Up, ui.Mods { opt: true }, .NavUp)
-                v.key(.Up, ui.Mods {}, .KeyMove { delta: -1 })
-                v.key(.Down, ui.Mods {}, .KeyMove { delta: 1 })
+                if s.view_mode == .Grid {
+                    v.key(.Left, ui.Mods {}, .GridMove { dx: -1, dy: 0 })
+                    v.key(.Right, ui.Mods {}, .GridMove { dx: 1, dy: 0 })
+                    v.key(.Up, ui.Mods {}, .GridMove { dx: 0, dy: -1 })
+                    v.key(.Down, ui.Mods {}, .GridMove { dx: 0, dy: 1 })
+                } else {
+                    v.key(.Up, ui.Mods {}, .KeyMove { delta: -1 })
+                    v.key(.Down, ui.Mods {}, .KeyMove { delta: 1 })
+                }
                 v.key(.Home, ui.Mods {}, .KeyHome)
                 v.key(.End, ui.Mods {}, .KeyEnd)
                 let page = explorer.ui.file_list.page_rows_for_height(list_view_h).to_i64()
@@ -1897,6 +2079,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                     editing_path: s.editing_path,
                     split_view: s.split_view,
                     preview_open: s.preview_open,
+                    grid_view: s.view_mode == .Grid,
                     search_tree: s.search_mode == .RecursiveTree,
                     search_focused: s.search_focused,
                 },
@@ -1916,6 +2099,7 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                 |toggle_mode| if toggle_mode { ShellMsg.ToggleSearchMode } else { ShellMsg.ClearSearch },
                 .OpenPalette,
                 .NewFolder,
+                .ToggleViewMode,
                 .ToggleSplitView,
                 .TogglePreview,
                 .ToggleTheme,
@@ -1960,11 +2144,14 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 col_widths: s.col_widths,
                                 resizing_col,
                                 compact_cols,
+                                view_mode: s.view_mode,
+                                pane_width_pt: each_pane_w,
                             },
                             s.tabs[ix].pane.selection,
                             s.clipboard,
                             s.tabs[ix].pane.git_status,
                             s.tabs[ix].pane.folder_sizes,
+                            thumb_ids,
                             primary_err,
                             if side == .Primary && search_active(s) { s.search_vlist } else { s.tabs[ix].pane.vlist },
                             p,
@@ -2006,11 +2193,14 @@ pub fn draw(s: ShellState, mut v: ui.View<ShellMsg>) {
                                 col_widths: s.col_widths,
                                 resizing_col,
                                 compact_cols,
+                                view_mode: s.view_mode,
+                                pane_width_pt: each_pane_w,
                             },
                             s.secondary_pane.selection,
                             s.clipboard,
                             s.secondary_pane.git_status,
                             s.secondary_pane.folder_sizes,
+                            thumb_ids,
                             secondary_err,
                             if side == .Secondary && search_active(s) { s.search_vlist } else { s.secondary_pane.vlist },
                             p,
@@ -2165,6 +2355,42 @@ pub fn on(
         .TogglePreview => {
             s.preview_open = !s.preview_open
             persist_config(s)
+        }
+        .ToggleViewMode => {
+            s.view_mode = s.view_mode.toggle()
+            persist_config(s)
+        }
+        .SetViewMode { mode } => {
+            if s.view_mode != mode {
+                s.view_mode = mode
+                persist_config(s)
+            }
+        }
+        .GridMove { dx, dy } => {
+            let count = active_effective_entries(s).len()
+            if count > 0u64 {
+                let cols = grid_cols_for_active(s)
+                if s.split_view && s.active_pane == .Secondary {
+                    let cur = focused_or_first(s.secondary_pane.selection) ?? 0u64
+                    let next = explorer.core.tabs.grid_move_index(cur, count, cols, dx, dy)
+                    s.secondary_pane.selection = explorer.core.selection.SelectionState.single(next)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, next / cols)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.secondary_pane.vlist, next / cols)
+                    }
+                } else if s.tabs.len() > 0u64 {
+                    let ix = active_tab_index(s)
+                    let cur = focused_or_first(s.tabs[ix].pane.selection) ?? 0u64
+                    let next = explorer.core.tabs.grid_move_index(cur, count, cols, dx, dy)
+                    s.tabs[ix].pane.selection = explorer.core.selection.SelectionState.single(next)
+                    if search_active(s) {
+                        explorer.ui.file_list.ensure_row_visible(mut s.search_vlist, next / cols)
+                    } else {
+                        explorer.ui.file_list.ensure_row_visible(mut s.tabs[ix].pane.vlist, next / cols)
+                    }
+                }
+            }
         }
         .TogglePinMenuTarget => {
             let target_dir: Option<str> = match s.context_menu {
@@ -3125,5 +3351,7 @@ pub fn on(
         .Noop => ()
     }
     sync_preview(mut s)
+    sync_vlists_for_mode(mut s)
+    sync_thumbnails(mut s)
     move cmds
 }

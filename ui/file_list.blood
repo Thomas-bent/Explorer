@@ -14,6 +14,22 @@ pub fn lower_key(raw: str) -> str {
     std.bytes.to_str(out.view_of()) ?? norm
 }
 
+/// Constructs a fixed-stride `ui.VList` sized for `row_count` Grid View rows.
+pub fn make_grid_vlist(row_count: u64, view_h: f32) -> ui.VList {
+    let row_u = ui.engine.units(explorer.ui.tokens.GRID_ROW_STRIDE)
+    let cap = if row_count > 0u64 { row_count } else { 1u64 }
+    let heights = Vec.filled(row_count, row_u)
+    let heads = Vec.filled(row_count, false)
+    ui.VList.from(
+        cap,
+        0u64,
+        heights,
+        heads,
+        view_h,
+        explorer.ui.tokens.GRID_ROW_STRIDE,
+    )
+}
+
 /// Constructs a fixed-height `ui.VList` sized for `count` rows at `FILE_ROW_H`.
 pub fn make_vlist(count: u64, view_h: f32) -> ui.VList {
     let row_u = ui.engine.units(explorer.ui.tokens.FILE_ROW_H)
@@ -210,9 +226,11 @@ pub struct PaneViewData {
     pub col_widths: explorer.core.config.ColumnWidths
     pub resizing_col: Option<u8>
     pub compact_cols: bool
+    pub view_mode: explorer.core.config.ViewMode
+    pub pane_width_pt: f32
 }
 
-/// Renders one Details pane (optional split header, sortable column header, and virtualized rows).
+/// Renders one Details or Grid View pane (optional split header, sortable header or card grid).
 pub fn draw_pane<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -221,6 +239,7 @@ pub fn draw_pane<Msg>(
     clipboard: explorer.core.selection.FileClipboard,
     git_status: explorer.core.dev_info.GitDirStatus,
     folder_sizes: Map<str, explorer.core.dev_info.FolderSizeResult>,
+    thumb_ids: Map<str, ui.ImageId>,
     error: Option<explorer.core.model.FsError>,
     vlist: ui.VList,
     p: explorer.ui.tokens.Palette,
@@ -268,6 +287,14 @@ pub fn draw_pane<Msg>(
     let git_add_st = v.style(explorer.ui.tokens.style_positive_text(p, explorer.ui.tokens.font_mono_preview()))
     let git_del_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_mono_preview()))
     let git_untrk_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_mono_preview()))
+    let card_st = v.style(explorer.ui.tokens.style_grid_card(p))
+    let card_sel_st = v.style(explorer.ui.tokens.style_grid_card_selected(p, data.display.is_active))
+    let card_cut_st = v.style(explorer.ui.tokens.style_grid_card_cut(p, explorer.ui.tokens.GridCardFlags { selected: false, focused: data.display.is_active }))
+    let card_cut_sel_st = v.style(explorer.ui.tokens.style_grid_card_cut(p, explorer.ui.tokens.GridCardFlags { selected: true, focused: data.display.is_active }))
+    let card_hid_st = v.style(explorer.ui.tokens.style_grid_card_hidden(p, explorer.ui.tokens.GridCardFlags { selected: false, focused: data.display.is_active }))
+    let card_hid_sel_st = v.style(explorer.ui.tokens.style_grid_card_hidden(p, explorer.ui.tokens.GridCardFlags { selected: true, focused: data.display.is_active }))
+    let thumb_box_st = v.style(explorer.ui.tokens.style_grid_thumb_box(p))
+    let card_drop_st = v.style(explorer.ui.tokens.style_drop_target(p))
 
     let wheel_mask = ui.InputMask.of(.Wheel)
     let row_mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel)
@@ -311,30 +338,32 @@ pub fn draw_pane<Msg>(
             v.rect("pane_hdr_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
         }
 
-        v.row(
-            "col_header",
-            ui.Box {
-                h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
-                gap: 0.0,
-                align: .Center,
-                style: surface_st,
-                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
-            },
-        ) { mut v =>
-            draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, data.sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
-            if !data.compact_cols {
-                let r0 = data.resizing_col == .Some(0u8)
-                draw_resize_handle(mut v, "resize_mod", 0u8, r0, is_resizing, resize_handle_st, if r0 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
-                draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, data.sort, ui.Sizing.fixed(data.col_widths.modified_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
-                let r1 = data.resizing_col == .Some(1u8)
-                draw_resize_handle(mut v, "resize_type", 1u8, r1, is_resizing, resize_handle_st, if r1 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
-                draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, data.sort, ui.Sizing.fixed(data.col_widths.type_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+        if data.view_mode == .Details {
+            v.row(
+                "col_header",
+                ui.Box {
+                    h: ui.Sizing.fixed(explorer.ui.tokens.TABLE_HEADER_H),
+                    gap: 0.0,
+                    align: .Center,
+                    style: surface_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                draw_sort_cell(mut v, "col_name", explorer.core.strings.COL_NAME, .Name, data.sort, .Fill, false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Name))
+                if !data.compact_cols {
+                    let r0 = data.resizing_col == .Some(0u8)
+                    draw_resize_handle(mut v, "resize_mod", 0u8, r0, is_resizing, resize_handle_st, if r0 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
+                    draw_sort_cell(mut v, "col_modified", explorer.core.strings.COL_MODIFIED, .Modified, data.sort, ui.Sizing.fixed(data.col_widths.modified_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Modified))
+                    let r1 = data.resizing_col == .Some(1u8)
+                    draw_resize_handle(mut v, "resize_type", 1u8, r1, is_resizing, resize_handle_st, if r1 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
+                    draw_sort_cell(mut v, "col_type", explorer.core.strings.COL_TYPE, .Type, data.sort, ui.Sizing.fixed(data.col_widths.type_w), false, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Type))
+                }
+                let r2 = data.resizing_col == .Some(2u8)
+                draw_resize_handle(mut v, "resize_size", 2u8, r2, is_resizing, resize_handle_st, if r2 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
+                draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, data.sort, ui.Sizing.fixed(data.col_widths.size_w), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
             }
-            let r2 = data.resizing_col == .Some(2u8)
-            draw_resize_handle(mut v, "resize_size", 2u8, r2, is_resizing, resize_handle_st, if r2 { resize_bar_act_st } else { resize_bar_st }, on_col_resize)
-            draw_sort_cell(mut v, "col_size", explorer.core.strings.COL_SIZE, .Size, data.sort, ui.Sizing.fixed(data.col_widths.size_w), true, p, hdr_cell_st, hdr_text_st, hdr_active_st, on_sort(.Size))
+            v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
         }
-        v.rect("col_rule", ui.Box { h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
 
         if error is .Some(err) {
             v.col(
@@ -364,6 +393,158 @@ pub fn draw_pane<Msg>(
             ) { mut v =>
                 explorer.ui.icons.icon(mut v, "empty_ico", .Folder, p.text3)
                 v.text("empty_label", data.empty_label, muted_st)
+            }
+        } else if data.view_mode == .Grid {
+            let inner_w = if data.pane_width_pt > 24.0 { data.pane_width_pt - 24.0 } else { explorer.ui.tokens.GRID_CARD_W }
+            let cols = explorer.core.tabs.grid_columns_for_width(inner_w, explorer.ui.tokens.GRID_CARD_W, explorer.ui.tokens.GRID_CARD_GAP)
+            let row_count = explorer.core.tabs.grid_row_count(data.entries.len(), cols)
+            let stride_u = ui.engine.units(explorer.ui.tokens.GRID_ROW_STRIDE)
+            let at = if vlist.len() == row_count && (row_count == 0u64 || vlist.rows.height(0u64) == stride_u) {
+                shown_for_height(vlist, data.list_view_h)
+            } else {
+                let fallback_vl = make_grid_vlist(row_count, data.list_view_h)
+                shown_for_height(fallback_vl, data.list_view_h)
+            }
+            let end_r = if at.end < row_count { at.end } else { row_count }
+            let first_r = if at.first < end_r { at.first } else { end_r }
+            v.list("grid_list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, explorer.ui.tokens.SPACE_2) }, at) { mut v =>
+                for r in first_r..end_r {
+                    let row_start = r * cols
+                    v.row_at(
+                        "grid_row",
+                        r,
+                        ui.Box {
+                            w: .Fill,
+                            h: ui.Sizing.fixed(explorer.ui.tokens.GRID_ROW_STRIDE),
+                            gap: explorer.ui.tokens.GRID_CARD_GAP,
+                            align: .Start,
+                        },
+                    ) { mut v =>
+                        for c in 0u64..cols {
+                            let i = row_start + c
+                            if i >= data.entries.len() { break }
+                            let entry = data.entries[i]
+                            let is_sel = selection.is_selected(i)
+                            let is_cut = clipboard.contains_cut_path(entry.full_path)
+                            let is_hidden_entry = entry.is_hidden || entry.is_system
+                            let is_folder = entry.kind == .Folder
+                            let is_drop = is_folder && match data.drop_target_dir {
+                                .Some(td) => explorer.core.listing.cmp_ascii_ci(explorer.core.nav.normalize_path(td), explorer.core.nav.normalize_path(entry.full_path)) == .Equal
+                                .None => false
+                            }
+                            let c_st = if is_drop {
+                                card_drop_st
+                            } else if is_cut {
+                                if is_sel { card_cut_sel_st } else { card_cut_st }
+                            } else if is_hidden_entry {
+                                if is_sel { card_hid_sel_st } else { card_hid_st }
+                            } else if is_sel {
+                                card_sel_st
+                            } else {
+                                card_st
+                            }
+                            let ico: explorer.ui.icons.Icon = if is_folder { .Folder } else { .File }
+                            let ico_color = if is_folder { p.accent_ink } else { p.text3 }
+                            let n_st = if is_folder { name_folder_st } else { name_file_st }
+                            let git_badge: explorer.core.dev_info.GitBadge = if git_status.in_repo {
+                                git_status.badge_for(entry.name)
+                            } else {
+                                .Clean
+                            }
+                            let thumb_id: ui.ImageId = match thumb_ids.get_cloned(lower_key(entry.full_path)) {
+                                .Some(tid) => tid
+                                .None => ui.ImageId.none()
+                            }
+                            v.col_at(
+                                "card",
+                                i,
+                                ui.Box {
+                                    w: ui.Sizing.fixed(explorer.ui.tokens.GRID_CARD_W),
+                                    h: ui.Sizing.fixed(explorer.ui.tokens.GRID_CARD_H),
+                                    gap: explorer.ui.tokens.SPACE_1,
+                                    align: .Center,
+                                    justify: .Center,
+                                    style: c_st,
+                                    pad: ui.Insets.all(explorer.ui.tokens.SPACE_2),
+                                },
+                            ) { mut v =>
+                                v.row(
+                                    "thumb_box",
+                                    ui.Box {
+                                        w: ui.Sizing.fixed(explorer.ui.tokens.GRID_THUMB_W),
+                                        h: ui.Sizing.fixed(explorer.ui.tokens.GRID_THUMB_H),
+                                        align: .Center,
+                                        justify: .Center,
+                                        style: thumb_box_st,
+                                    },
+                                ) { mut v =>
+                                    if !thumb_id.is_none() {
+                                        v.image("thumb", ui.Size.new(explorer.ui.tokens.GRID_THUMB_W - 4.0, explorer.ui.tokens.GRID_THUMB_H - 4.0), thumb_id)
+                                    } else {
+                                        explorer.ui.icons.icon(mut v, "ico", ico, ico_color)
+                                    }
+                                }
+                                v.row(
+                                    "lbl_row",
+                                    ui.Box { w: .Fill, h: ui.Sizing.fixed(18.0), gap: explorer.ui.tokens.SPACE_1, align: .Center, justify: .Center },
+                                ) { mut v =>
+                                    v.text_box("name", entry.name, .Fill, ui.Sizing.fixed(16.0), n_st)
+                                    if git_badge != .Clean {
+                                        let b_st = match git_badge {
+                                            .Modified | .Renamed => git_mod_st
+                                            .Added => git_add_st
+                                            .Deleted | .Conflicted => git_del_st
+                                            _ => git_untrk_st
+                                        }
+                                        v.text("git_badge", git_badge.code(), b_st)
+                                    }
+                                }
+                            }
+                            v.on_input_masked(row_mask) { move ev =>
+                                match ev.kind {
+                                    .Down { button: .Left, clicks } => {
+                                        if clicks >= 2u32 {
+                                            ui.Reply.Send(on_open(i))
+                                        } else {
+                                            ui.Reply.Send(on_row_down(i, ev.mods, ev.rect.x + ev.x, ev.rect.y + ev.y))
+                                        }
+                                    }
+                                    .Down { button: .Right, .. } => {
+                                        ui.Reply.Send(on_row_menu(i, ev.rect.x + ev.x, ev.rect.y + ev.y))
+                                    }
+                                    .Move => {
+                                        if data.pointer_down {
+                                            ui.Reply.Send(on_drag_step(0u8, ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.cmd))
+                                        } else {
+                                            ui.Reply.Pass
+                                        }
+                                    }
+                                    .Up { button: .Left } => {
+                                        if data.pointer_down {
+                                            ui.Reply.Send(on_drag_step(1u8, ev.rect.x + ev.x, ev.rect.y + ev.y, ev.mods.cmd))
+                                        } else {
+                                            ui.Reply.Pass
+                                        }
+                                    }
+                                    .Cancel => {
+                                        if data.pointer_down {
+                                            ui.Reply.Send(on_drag_step(2u8, 0.0, 0.0, false))
+                                        } else {
+                                            ui.Reply.Pass
+                                        }
+                                    }
+                                    _ => ui.Reply.Pass,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v.on_input_masked(wheel_mask) { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => ui.Reply.Send(on_scroll(dy)),
+                    _ => ui.Reply.Pass,
+                }
             }
         } else {
             let at = if vlist.len() == data.entries.len() {

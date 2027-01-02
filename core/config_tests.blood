@@ -125,4 +125,10 @@ test "column widths clamp safely, persist, and decode v0.2.1 JSON without new ke
 
     let with_prev = AppConfig { preview_open: true, ..AppConfig.default() }
     assert decode_config(encode_config(with_prev)).preview_open
+    assert view_mode_from_config(legacy) == .Details
+
+    let vm_cfg = AppConfig.default()
+    apply_view_mode(mut vm_cfg, ViewMode.Details.toggle())
+    assert view_mode_from_config(decode_config(encode_config(vm_cfg))) == .Grid
+    assert ViewMode.Grid.toggle() == .Details
 }
