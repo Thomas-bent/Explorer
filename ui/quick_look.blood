@@ -1,0 +1,328 @@
+/// Flat Graphite Steel full-window Quick-Look lightbox overlay (`Space`).
+namespace explorer.ui.quick_look
+
+/// Display snapshot passed into `draw_quick_look`.
+pub struct QuickLookView {
+    pub index: u64
+    pub total: u64
+    pub name: str
+    pub is_archive: bool
+    pub preview: explorer.core.preview.PreviewData
+    pub image_id: ui.ImageId
+    pub loading: bool
+}
+
+/// Renders the centered Quick-Look overlay with top action bar, fitted stage, and EXIF footer.
+pub fn draw_quick_look<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    view: QuickLookView,
+    vp: ui.Size,
+    on_close: |bool| -> Msg,
+    on_step: |i64| -> Msg,
+    on_open_default: |bool| -> Msg,
+    on_recycle: |bool| -> Msg,
+) {
+    let backdrop_st = v.style(explorer.ui.tokens.style_ql_backdrop())
+    let bar_st = v.style(explorer.ui.tokens.style_ql_bar(p))
+    let stage_st = v.style(explorer.ui.tokens.style_ql_stage(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let title_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_body_medium()))
+    let body_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let meta_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_tabular()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
+    let mono_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_mono_preview()))
+    let btn_st = v.style(explorer.ui.tokens.style_control_bordered(p))
+    let btn_txt_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_caption_medium()))
+    let btn_dis_st = v.style(explorer.ui.tokens.style_control_disabled(p))
+    let close_st = v.style(explorer.ui.tokens.style_tab_close(p))
+    let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_meta()))
+
+    let max_stage_w = if vp.w > 120.0 { vp.w - 96.0 } else { 200.0 }
+    let max_stage_h = if vp.h > 180.0 { vp.h - 140.0 } else { 160.0 }
+    let counter_label = if view.total > 0u64 {
+        "${view.index + 1u64} / ${view.total}"
+    } else {
+        "0 / 0"
+    }
+
+    v.col(
+        "ql_backdrop",
+        ui.Box { w: .Fill, h: .Fill, style: backdrop_st },
+    ) { mut v =>
+        v.on_click(on_close(false))
+        v.key(.Escape, ui.Mods {}, on_close(true))
+        v.key(.Char { ch: 32u32 }, ui.Mods {}, on_close(true))
+        v.key(.Right, ui.Mods {}, on_step(1))
+        v.key(.Down, ui.Mods {}, on_step(1))
+        v.key(.Left, ui.Mods {}, on_step(-1))
+        v.key(.Up, ui.Mods {}, on_step(-1))
+        v.key(.Enter, ui.Mods {}, on_open_default(true))
+        v.key(.Delete, ui.Mods {}, on_recycle(true))
+
+        // Top action bar (40 px).
+        v.row(
+            "ql_top_bar",
+            ui.Box {
+                w: .Fill,
+                h: ui.Sizing.fixed(explorer.ui.tokens.QUICK_LOOK_BAR_H),
+                gap: explorer.ui.tokens.SPACE_3,
+                align: .Center,
+                style: bar_st,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+            },
+        ) { mut v =>
+            v.text("ql_title", view.name, title_st)
+            v.text("ql_counter", counter_label, muted_st)
+            v.rect("ql_top_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+            v.row(
+                "ql_btn_prev",
+                ui.Box {
+                    w: ui.Sizing.fixed(28.0),
+                    h: ui.Sizing.fixed(24.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: btn_st,
+                },
+            ) { mut v =>
+                v.on_click(on_step(-1))
+                explorer.ui.icons.icon(mut v, "ico", .Back, p.text2)
+            }
+            v.row(
+                "ql_btn_next",
+                ui.Box {
+                    w: ui.Sizing.fixed(28.0),
+                    h: ui.Sizing.fixed(24.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: btn_st,
+                },
+            ) { mut v =>
+                v.on_click(on_step(1))
+                explorer.ui.icons.icon(mut v, "ico", .Forward, p.text2)
+            }
+            v.row(
+                "ql_btn_recycle",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(24.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: if view.is_archive { btn_dis_st } else { btn_st },
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                if !view.is_archive {
+                    v.on_click(on_recycle(false))
+                }
+                v.text("lbl", explorer.core.strings.DELETE, if view.is_archive { muted_st } else { btn_txt_st })
+            }
+            v.row(
+                "ql_btn_open",
+                ui.Box {
+                    w: .Hug,
+                    h: ui.Sizing.fixed(24.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: btn_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                },
+            ) { mut v =>
+                v.on_click(on_open_default(false))
+                v.text("lbl", explorer.core.strings.OPEN, btn_txt_st)
+            }
+            v.row(
+                "ql_btn_close",
+                ui.Box {
+                    w: ui.Sizing.fixed(24.0),
+                    h: ui.Sizing.fixed(24.0),
+                    align: .Center,
+                    justify: .Center,
+                    style: close_st,
+                },
+            ) { mut v =>
+                v.on_click(on_close(false))
+                explorer.ui.icons.icon(mut v, "x", .Close, p.text2)
+            }
+        }
+        v.rect("ql_top_rule", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+        // Center stage.
+        v.col(
+            "ql_stage_wrap",
+            ui.Box {
+                w: .Fill,
+                h: .Fill,
+                align: .Center,
+                justify: .Center,
+                pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+            },
+        ) { mut v =>
+            match view.preview.kind {
+                .Image { width, height, .. } => {
+                    let (raw_w, raw_h) = explorer.core.preview.fit_image_box(
+                        if width > 0u32 { width } else { 320u32 },
+                        if height > 0u32 { height } else { 240u32 },
+                        max_stage_w,
+                        max_stage_h,
+                    )
+                    let box_w = if !view.image_id.is_none() {
+                        raw_w + 2.0
+                    } else if raw_w + 2.0 < 220.0 {
+                        220.0
+                    } else {
+                        raw_w + 2.0
+                    }
+                    let box_h = if !view.image_id.is_none() {
+                        raw_h + 2.0
+                    } else if raw_h + 2.0 < 120.0 {
+                        120.0
+                    } else {
+                        raw_h + 2.0
+                    }
+                    v.row(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(box_w),
+                            h: ui.Sizing.fixed(box_h),
+                            align: .Center,
+                            justify: .Center,
+                            style: stage_st,
+                        },
+                    ) { mut v =>
+                        if !view.image_id.is_none() {
+                            v.image("ql_img", ui.Size.new(raw_w, raw_h), view.image_id)
+                        } else {
+                            v.text("ql_loading", explorer.core.strings.MEDIA_LOADING, muted_st)
+                        }
+                    }
+                }
+                .Text { lines, truncated, .. } => {
+                    let box_w = if max_stage_w < 860.0 { max_stage_w } else { 860.0 }
+                    let fit_lines_f = (max_stage_h - 32.0) / 16.0
+                    let cap_lines: u64 = if fit_lines_f > 2.0 { fit_lines_f.to_u64() } else { 2u64 }
+                    let max_show = if lines.len() < cap_lines { lines.len() } else { cap_lines }
+                    v.col(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(box_w),
+                            h: .Hug,
+                            gap: 1.0,
+                            style: stage_st,
+                            pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+                        },
+                    ) { mut v =>
+                        for i in 0u64..max_show {
+                            let ln = if lines[i].is_empty() { " " } else { lines[i] }
+                            v.text_box("ln_${i}", ln, .Fill, ui.Sizing.fixed(15.0), mono_st)
+                        }
+                        if truncated || lines.len() > max_show {
+                            v.text("ql_trunc", explorer.core.strings.PREVIEW_TRUNCATED, muted_st)
+                        }
+                    }
+                }
+                .Folder { item_count, folder_count, file_count } => {
+                    v.col(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(360.0),
+                            h: ui.Sizing.fixed(168.0),
+                            gap: explorer.ui.tokens.SPACE_2,
+                            align: .Center,
+                            justify: .Center,
+                            style: stage_st,
+                        },
+                    ) { mut v =>
+                        explorer.ui.icons.icon(mut v, "ico", .Folder, p.accent_ink)
+                        v.text("count", "${item_count} ${explorer.core.strings.STATUS_ITEMS}", body_st)
+                        v.text("detail", "${folder_count} folders, ${file_count} files", meta_st)
+                    }
+                }
+                .Binary { header_hex } => {
+                    v.col(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(420.0),
+                            h: .Hug,
+                            gap: explorer.ui.tokens.SPACE_2,
+                            align: .Center,
+                            justify: .Center,
+                            style: stage_st,
+                            pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+                        },
+                    ) { mut v =>
+                        if view.loading {
+                            v.text("lbl", explorer.core.strings.MEDIA_LOADING, muted_st)
+                        } else {
+                            v.text("lbl", explorer.core.strings.PREVIEW_BINARY, body_st)
+                            if !header_hex.is_empty() {
+                                v.text_box("hex", header_hex, .Fill, .Hug, mono_st)
+                            }
+                        }
+                    }
+                }
+                .Error { message } => {
+                    v.col(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(360.0),
+                            h: ui.Sizing.fixed(140.0),
+                            align: .Center,
+                            justify: .Center,
+                            style: stage_st,
+                            pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+                        },
+                    ) { mut v =>
+                        v.text_box("err", message, .Fill, .Hug, err_st)
+                    }
+                }
+                .Empty => {
+                    v.col(
+                        "ql_stage",
+                        ui.Box {
+                            w: ui.Sizing.fixed(320.0),
+                            h: ui.Sizing.fixed(140.0),
+                            align: .Center,
+                            justify: .Center,
+                            style: stage_st,
+                        },
+                    ) { mut v =>
+                        v.text("lbl", if view.loading { explorer.core.strings.MEDIA_LOADING } else { explorer.core.strings.PREVIEW_EMPTY }, muted_st)
+                    }
+                }
+            }
+        }
+
+        // Bottom info + EXIF footer (36 px).
+        v.rect("ql_bot_rule", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+        v.row(
+            "ql_footer",
+            ui.Box {
+                w: .Fill,
+                h: ui.Sizing.fixed(explorer.ui.tokens.QUICK_LOOK_FOOTER_H),
+                gap: explorer.ui.tokens.SPACE_3,
+                align: .Center,
+                style: bar_st,
+                pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+            },
+        ) { mut v =>
+            let left_info = match view.preview.kind {
+                .Image { width, height, format, .. } => {
+                    if width > 0u32 && height > 0u32 {
+                        "${width} x ${height} px  ·  ${format}  ·  ${view.preview.size_label}"
+                    } else {
+                        view.preview.size_label
+                    }
+                }
+                _ => "${view.preview.type_label}  ·  ${view.preview.size_label}"
+            }
+            v.text("ql_info_left", left_info, meta_st)
+            v.rect("ql_bot_sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+            if view.preview.exif is .Some(ex) && !ex.is_empty() {
+                v.text("ql_exif", ex.summary_line(), meta_st)
+            } else if !view.preview.modified_label.is_empty() {
+                v.text("ql_mod", view.preview.modified_label, muted_st)
+            }
+        }
+    }
+}

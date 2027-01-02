@@ -1025,13 +1025,16 @@ priv fn mem_load_preview(
         }
         return explorer.core.preview.PreviewData.from_entry(entry, move kind)
     }
-    if explorer.core.preview.is_image_extension(entry.extension) {
-        let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension) {
-            raw_format_label(entry.extension)
+    if explorer.core.preview.is_thumbnail_extension(entry.extension) {
+        let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension)
+            || explorer.core.preview.is_video_extension(entry.extension)
+            || explorer.core.preview.is_pdf_extension(entry.extension)
+        {
+            media_format_label(entry.extension)
         } else {
             "PNG"
         }
-        return explorer.core.preview.PreviewData.from_entry(
+        let pv = explorer.core.preview.PreviewData.from_entry(
             entry,
             .Image {
                 width: 16u32,
@@ -1042,6 +1045,13 @@ priv fn mem_load_preview(
                 format: fmt_label,
             },
         )
+        if explorer.core.preview.is_raw_image_extension(entry.extension)
+            || explorer.core.listing.cmp_ascii_ci(entry.extension, "jpg") == .Equal
+            || explorer.core.listing.cmp_ascii_ci(entry.extension, "jpeg") == .Equal
+        {
+            pv.exif = .Some(sample_exif_meta())
+        }
+        return move pv
     }
     if explorer.core.preview.is_text_extension(entry.extension) {
         let lines: Vec<str> = if entry.name == "main.blood" {
@@ -1065,15 +1075,30 @@ priv fn mem_load_preview(
     )
 }
 
+priv fn sample_exif_meta() -> explorer.core.preview.ExifMeta {
+    explorer.core.preview.ExifMeta {
+        camera: "SONY ILCE-7M4",
+        lens: "FE 35mm F1.4 GM",
+        focal_length: "35 mm",
+        aperture: "f/2.8",
+        shutter: "1/500 s",
+        iso: "ISO 400",
+        date_taken: "2026-12-30 11:28",
+    }
+}
+
 priv fn mem_load_thumbnail(
     entry: explorer.core.model.FileEntry,
     max_dim: u32,
 ) -> explorer.core.preview.PreviewData {
-    if entry.kind == .Folder || !explorer.core.preview.is_image_extension(entry.extension) || max_dim == 0u32 {
+    if entry.kind == .Folder || !explorer.core.preview.is_thumbnail_extension(entry.extension) || max_dim == 0u32 {
         return explorer.core.preview.PreviewData.from_entry(entry, .Empty)
     }
-    let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension) {
-        raw_format_label(entry.extension)
+    let fmt_label = if explorer.core.preview.is_raw_image_extension(entry.extension)
+        || explorer.core.preview.is_video_extension(entry.extension)
+        || explorer.core.preview.is_pdf_extension(entry.extension)
+    {
+        media_format_label(entry.extension)
     } else {
         "PNG"
     }
@@ -1365,6 +1390,19 @@ pub struct PendingSizeJob {
     pub cancelled: bool
 }
 
+/// Pending async media decode request queued in `MemoryJobState`.
+pub struct PendingMediaJob {
+    pub job_id: u64
+    pub gen: u64
+    pub purpose: explorer.core.jobs.MediaPurpose
+    pub path: str
+    pub modified_s: i64
+    pub max_dim: u32
+    pub is_raw: bool
+    pub is_shell_only: bool
+    pub want_exif: bool
+}
+
 /// Deterministic in-memory background job state for headless tests.
 pub struct MemoryJobState {
     pub next_id: u64
@@ -1374,6 +1412,9 @@ pub struct MemoryJobState {
     pub completed_git: Vec<explorer.core.jobs.GitJobDone>
     pub active_size: Option<PendingSizeJob>
     pub completed_sizes: Option<explorer.core.jobs.FolderSizesJobDone>
+    pub media_gen: u64
+    pub pending_media: Vec<PendingMediaJob>
+    pub completed_media: Vec<explorer.core.jobs.MediaJobDone>
 }
 
 priv fn empty_job_state() -> MemoryJobState {
@@ -1385,6 +1426,9 @@ priv fn empty_job_state() -> MemoryJobState {
         completed_git: [],
         active_size: .None,
         completed_sizes: .None,
+        media_gen: 1u64,
+        pending_media: [],
+        completed_media: [],
     }
 }
 
@@ -1564,6 +1608,97 @@ priv fn mem_take_completed_folder_sizes(mut st: MemoryJobState) -> Option<explor
     out
 }
 
+priv fn mem_enqueue_media(
+    mut st: MemoryJobState,
+    purpose: explorer.core.jobs.MediaPurpose,
+    path: str,
+    modified_s: i64,
+    max_dim: u32,
+    is_raw: bool,
+    is_shell_only: bool,
+    want_exif: bool,
+) -> (u64, u64) {
+    let norm = explorer.core.nav.normalize_path(path)
+    if norm.is_empty() || max_dim == 0u32 {
+        return (0u64, 0u64)
+    }
+    for pm in st.pending_media {
+        if pm.purpose == purpose && pm.max_dim == max_dim && pm.path == norm {
+            return (pm.job_id, pm.gen)
+        }
+    }
+    let id = mem_alloc_job_id(mut st)
+    let gen = st.media_gen
+    st.pending_media.push(PendingMediaJob {
+        job_id: id,
+        gen,
+        purpose,
+        path: norm,
+        modified_s,
+        max_dim,
+        is_raw,
+        is_shell_only,
+        want_exif,
+    })
+    (id, gen)
+}
+
+priv fn mem_cancel_media(mut st: MemoryJobState) -> u64 {
+    st.media_gen += 1u64
+    if st.media_gen == 0u64 {
+        st.media_gen = 1u64
+    }
+    st.pending_media.clear()
+    st.completed_media.clear()
+    st.media_gen
+}
+
+priv fn mem_take_completed_media(mut st: MemoryJobState) -> Option<explorer.core.jobs.MediaJobDone> {
+    if st.completed_media.is_empty() {
+        return .None
+    }
+    match (try st.completed_media.remove(0u64)) {
+        .Ok(item) => .Some(move item),
+        .Err(_) => .None,
+    }
+}
+
+priv fn mem_media_ext(path: str) -> str {
+    let name = explorer.core.nav.folder_name(path)
+    explorer.core.nav.file_extension_lower(name, .File)
+}
+
+priv fn mem_build_media_done(job: PendingMediaJob) -> explorer.core.jobs.MediaJobDone {
+    let ext = mem_media_ext(job.path)
+    let fmt = if job.is_raw || job.is_shell_only {
+        media_format_label(ext)
+    } else if !ext.is_empty() {
+        media_format_label(ext)
+    } else {
+        "PNG"
+    }
+    let exif: Option<explorer.core.preview.ExifMeta> = if job.want_exif && (job.is_raw || ext == "jpg" || ext == "jpeg") {
+        .Some(sample_exif_meta())
+    } else {
+        .None
+    }
+    explorer.core.jobs.MediaJobDone {
+        job_id: job.job_id,
+        gen: job.gen,
+        purpose: job.purpose,
+        path: job.path.clone(),
+        modified_s: job.modified_s,
+        width: 16u32,
+        height: 16u32,
+        tex_w: 16u32,
+        tex_h: 16u32,
+        rgba: sample_image_rgba_16(),
+        format: fmt,
+        exif,
+        ok: true,
+    }
+}
+
 /// Default standalone in-memory `JobService` for simple headless tests.
 pub layer JobService.Memory: JobService {
     let state: std.sync.Mutex<MemoryJobState> = std.sync.Mutex.new(empty_job_state())
@@ -1598,6 +1733,28 @@ pub layer JobService.Memory: JobService {
 
     fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
         state.with { mut st => mem_take_completed_folder_sizes(mut st) }
+    }
+
+    fn enqueue_media(
+        purpose: explorer.core.jobs.MediaPurpose,
+        path: str,
+        modified_s: i64,
+        max_dim: u32,
+        is_raw: bool,
+        is_shell_only: bool,
+        want_exif: bool,
+    ) -> (u64, u64) {
+        state.with { mut st =>
+            mem_enqueue_media(mut st, purpose, path, modified_s, max_dim, is_raw, is_shell_only, want_exif)
+        }
+    }
+
+    fn cancel_media_jobs() -> u64 {
+        state.with { mut st => mem_cancel_media(mut st) }
+    }
+
+    fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> {
+        state.with { mut st => mem_take_completed_media(mut st) }
     }
 }
 
@@ -1654,6 +1811,32 @@ pub layer JobService.MemoryShared(
     fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
         std.sync.Shared.with_mutex(jobs) { mut st =>
             mem_take_completed_folder_sizes(mut st)
+        }
+    }
+
+    fn enqueue_media(
+        purpose: explorer.core.jobs.MediaPurpose,
+        path: str,
+        modified_s: i64,
+        max_dim: u32,
+        is_raw: bool,
+        is_shell_only: bool,
+        want_exif: bool,
+    ) -> (u64, u64) {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_enqueue_media(mut st, purpose, path, modified_s, max_dim, is_raw, is_shell_only, want_exif)
+        }
+    }
+
+    fn cancel_media_jobs() -> u64 {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_cancel_media(mut st)
+        }
+    }
+
+    fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> {
+        std.sync.Shared.with_mutex(jobs) { mut st =>
+            mem_take_completed_media(mut st)
         }
     }
 }

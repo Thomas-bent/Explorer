@@ -1,6 +1,6 @@
 namespace explorer.services
 
-/// Service boundary for non-blocking background file operations, Git status, and folder sizes.
+/// Service boundary for non-blocking background file operations, Git status, folder sizes, and media decode.
 pub service JobService {
     fn start_file_op(kind: explorer.core.jobs.JobKind, label: str, pairs: [(str, str)]) -> u64
     fn start_git_status(dir_path: str) -> u64
@@ -10,6 +10,17 @@ pub service JobService {
     fn take_completed_file_op() -> Option<explorer.core.jobs.JobProgress>
     fn take_completed_git() -> Option<explorer.core.jobs.GitJobDone>
     fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone>
+    fn enqueue_media(
+        purpose: explorer.core.jobs.MediaPurpose,
+        path: str,
+        modified_s: i64,
+        max_dim: u32,
+        is_raw: bool,
+        is_shell_only: bool,
+        want_exif: bool,
+    ) -> (u64, u64)
+    fn cancel_media_jobs() -> u64
+    fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone>
 }
 
 /// Live Windows background worker layer backed by `explorer.win32.WinFsSys`.
@@ -44,5 +55,25 @@ pub layer JobService.Live: JobService needs { explorer.win32.WinFsSys } {
 
     fn take_completed_folder_sizes() -> Option<explorer.core.jobs.FolderSizesJobDone> {
         explorer.win32.job_take_completed_folder_sizes()
+    }
+
+    fn enqueue_media(
+        purpose: explorer.core.jobs.MediaPurpose,
+        path: str,
+        modified_s: i64,
+        max_dim: u32,
+        is_raw: bool,
+        is_shell_only: bool,
+        want_exif: bool,
+    ) -> (u64, u64) {
+        explorer.win32.job_enqueue_media(purpose, path, modified_s, max_dim, is_raw, is_shell_only, want_exif)
+    }
+
+    fn cancel_media_jobs() -> u64 {
+        explorer.win32.job_cancel_media()
+    }
+
+    fn take_completed_media() -> Option<explorer.core.jobs.MediaJobDone> {
+        explorer.win32.job_take_completed_media()
     }
 }

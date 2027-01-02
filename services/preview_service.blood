@@ -23,12 +23,25 @@ priv fn raw_format_label(ext: str) -> str {
     else { "RAW" }
 }
 
+priv fn media_format_label(ext: str) -> str {
+    if explorer.core.listing.cmp_ascii_ci(ext, "mp4") == .Equal { "MP4" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "mkv") == .Equal { "MKV" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "mov") == .Equal { "MOV" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "avi") == .Equal { "AVI" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "webm") == .Equal { "WEBM" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "wmv") == .Equal { "WMV" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "m4v") == .Equal { "M4V" }
+    else if explorer.core.listing.cmp_ascii_ci(ext, "pdf") == .Equal { "PDF" }
+    else { raw_format_label(ext) }
+}
+
 priv fn decode_jpeg_with_orientation(
     entry: explorer.core.model.FileEntry,
     jpg_bytes: [u8],
     max_dim: u32,
     orientation: u16,
     format_name: str,
+    move exif: Option<explorer.core.preview.ExifMeta>,
 ) -> Option<explorer.core.preview.PreviewData> {
     let .Some((w, h, tw, th, rgba, _fmt)) = explorer.core.preview.decode_image_preview(jpg_bytes, max_dim) else {
         return .None
@@ -37,7 +50,7 @@ priv fn decode_jpeg_with_orientation(
     let swap_dims = orientation == 6u16 || orientation == 8u16
     let out_w = if swap_dims { h } else { w }
     let out_h = if swap_dims { w } else { h }
-    .Some(explorer.core.preview.PreviewData.from_entry(
+    let pv = explorer.core.preview.PreviewData.from_entry(
         entry,
         .Image {
             width: out_w,
@@ -47,7 +60,9 @@ priv fn decode_jpeg_with_orientation(
             rgba: move rrgba,
             format: format_name.clone(),
         },
-    ))
+    )
+    pv.exif = move exif
+    .Some(move pv)
 }
 
 priv fn live_load_raw_preview(
@@ -58,8 +73,10 @@ priv fn live_load_raw_preview(
     let header_cap: u64 = 256u64 * 1024u64
     let max_embedded_len: u64 = 12u64 * 1024u64 * 1024u64
     let orientation: u16 = 1u16
+    let exif: Option<explorer.core.preview.ExifMeta> = .None
 
     if explorer.win32.read_file_head(entry.full_path, header_cap) is .Some(header) {
+        exif = explorer.core.preview.parse_exif_meta(header.view_of())
         let (ranges, parsed_orient) = explorer.core.preview.find_tiff_jpeg_previews(
             header.view_of(),
             entry.size_bytes,
@@ -70,7 +87,7 @@ priv fn live_load_raw_preview(
                 continue
             }
             if explorer.win32.read_file_range(entry.full_path, off, len) is .Some(jpg) {
-                if decode_jpeg_with_orientation(entry, jpg.view_of(), max_dim, orientation, fmt_name) is .Some(pv) {
+                if decode_jpeg_with_orientation(entry, jpg.view_of(), max_dim, orientation, fmt_name, exif.clone()) is .Some(pv) {
                     return .Some(move pv)
                 }
             }
@@ -81,7 +98,7 @@ priv fn live_load_raw_preview(
     let scan_cap: u64 = 4u64 * 1024u64 * 1024u64
     if explorer.win32.read_file_head(entry.full_path, scan_cap) is .Some(chunk) {
         if explorer.core.preview.extract_largest_embedded_jpeg(chunk.view_of()) is .Some(jpg) {
-            if decode_jpeg_with_orientation(entry, jpg.view_of(), max_dim, orientation, fmt_name) is .Some(pv) {
+            if decode_jpeg_with_orientation(entry, jpg.view_of(), max_dim, orientation, fmt_name, exif.clone()) is .Some(pv) {
                 return .Some(move pv)
             }
         }
@@ -89,10 +106,12 @@ priv fn live_load_raw_preview(
 
     // Fallback 2: Windows Shell thumbnail provider (handles codecs like HEIC/RAW).
     if explorer.win32.shell_thumbnail(entry.full_path, max_dim) is .Some((sw, sh, srgba)) {
-        return .Some(explorer.core.preview.PreviewData.from_entry(
+        let pv = explorer.core.preview.PreviewData.from_entry(
             entry,
             .Image { width: sw, height: sh, tex_w: sw, tex_h: sh, rgba: move srgba, format: fmt_name },
-        ))
+        )
+        pv.exif = move exif
+        return .Some(move pv)
     }
     .None
 }
@@ -145,31 +164,59 @@ priv fn live_load_preview(
         return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: hex })
     }
 
+    if explorer.core.preview.is_video_extension(entry.extension)
+        || explorer.core.preview.is_pdf_extension(entry.extension)
+    {
+        if explorer.win32.shell_thumbnail(entry.full_path, 512u32) is .Some((sw, sh, srgba)) {
+            return explorer.core.preview.PreviewData.from_entry(
+                entry,
+                .Image {
+                    width: sw,
+                    height: sh,
+                    tex_w: sw,
+                    tex_h: sh,
+                    rgba: move srgba,
+                    format: media_format_label(entry.extension),
+                },
+            )
+        }
+        return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: "" })
+    }
+
     if explorer.core.preview.is_image_extension(entry.extension) {
         let max_img_bytes: u64 = 4u64 * 1024u64 * 1024u64
         if entry.size_bytes <= max_img_bytes {
             if explorer.win32.read_file_head(entry.full_path, max_img_bytes) is .Some(bytes) {
+                let exif = explorer.core.preview.parse_exif_meta(bytes.view_of())
                 if explorer.core.preview.decode_image_preview(bytes.view_of(), 512u32) is .Some((w, h, tw, th, rgba, fmt)) {
-                    return explorer.core.preview.PreviewData.from_entry(
+                    let pv = explorer.core.preview.PreviewData.from_entry(
                         entry,
                         .Image { width: w, height: h, tex_w: tw, tex_h: th, rgba: move rgba, format: fmt },
                     )
+                    pv.exif = move exif
+                    return move pv
                 }
                 if explorer.win32.shell_thumbnail(entry.full_path, 512u32) is .Some((sw, sh, srgba)) {
-                    return explorer.core.preview.PreviewData.from_entry(
+                    let pv = explorer.core.preview.PreviewData.from_entry(
                         entry,
                         .Image { width: sw, height: sh, tex_w: sw, tex_h: sh, rgba: move srgba, format: "IMAGE" },
                     )
+                    pv.exif = move exif
+                    return move pv
                 }
                 let hex = explorer.core.preview.format_hex_header(bytes.view_of(), 32u64)
                 return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: hex })
             }
         }
         if explorer.win32.shell_thumbnail(entry.full_path, 512u32) is .Some((sw, sh, srgba)) {
-            return explorer.core.preview.PreviewData.from_entry(
+            let pv = explorer.core.preview.PreviewData.from_entry(
                 entry,
                 .Image { width: sw, height: sh, tex_w: sw, tex_h: sh, rgba: move srgba, format: "IMAGE" },
             )
+            if explorer.win32.read_file_head(entry.full_path, 128u64 * 1024u64) is .Some(hdr) {
+                pv.exif = explorer.core.preview.parse_exif_meta(hdr.view_of())
+            }
+            return move pv
         }
         return explorer.core.preview.PreviewData.from_entry(entry, .Binary { header_hex: "" })
     }
@@ -198,18 +245,24 @@ priv fn live_load_thumbnail(
     entry: explorer.core.model.FileEntry,
     max_dim: u32,
 ) -> explorer.core.preview.PreviewData needs { explorer.win32.WinFsSys } {
-    if entry.kind == .Folder || !explorer.core.preview.is_image_extension(entry.extension) || max_dim == 0u32 {
+    if entry.kind == .Folder || !explorer.core.preview.is_thumbnail_extension(entry.extension) || max_dim == 0u32 {
         return explorer.core.preview.PreviewData.from_entry(entry, .Empty)
     }
     let is_raw = explorer.core.preview.is_raw_image_extension(entry.extension)
-    let fmt_label = if is_raw { raw_format_label(entry.extension) } else { "IMAGE" }
+    let is_shell_only = explorer.core.preview.is_video_extension(entry.extension)
+        || explorer.core.preview.is_pdf_extension(entry.extension)
+    let fmt_label = if is_raw || is_shell_only { media_format_label(entry.extension) } else { "IMAGE" }
 
-    // Fast path: Windows Shell thumbnail cache handles cached JPEGs/PNGs/RAWs without reading full files.
+    // Fast path: Windows Shell thumbnail cache handles cached JPEGs/PNGs/MP4/PDF/RAW without reading full files.
     if explorer.win32.shell_thumbnail(entry.full_path, max_dim) is .Some((sw, sh, srgba)) {
         return explorer.core.preview.PreviewData.from_entry(
             entry,
             .Image { width: sw, height: sh, tex_w: sw, tex_h: sh, rgba: move srgba, format: fmt_label },
         )
+    }
+
+    if is_shell_only {
+        return explorer.core.preview.PreviewData.from_entry(entry, .Empty)
     }
 
     if is_raw {

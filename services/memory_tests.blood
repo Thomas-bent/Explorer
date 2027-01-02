@@ -213,6 +213,63 @@ pub fn MemoryBackend.complete_folder_sizes_job(b: MemoryBackend) -> Option<u64> 
     .Some(id)
 }
 
+priv fn mem_media_prio(p: explorer.core.jobs.MediaPurpose) -> u32 {
+    match p {
+        .Preview => 1u32,
+        .QuickLook => 1u32,
+        .Preload => 2u32,
+        .Thumbnail => 3u32,
+    }
+}
+
+pub fn MemoryBackend.complete_next_media_job(b: MemoryBackend) -> Option<u64> {
+    let next: Option<PendingMediaJob> = std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        if st.pending_media.is_empty() {
+            return .None
+        }
+        let best_i: u64 = 0u64
+        let best_p = mem_media_prio(st.pending_media[0u64].purpose)
+        for i in 1u64..st.pending_media.len() {
+            let p = mem_media_prio(st.pending_media[i].purpose)
+            if p < best_p {
+                best_i = i
+                best_p = p
+            }
+        }
+        match (try st.pending_media.remove(best_i)) {
+            .Ok(item) => .Some(move item),
+            .Err(_) => .None,
+        }
+    }
+    let .Some(job) = next else {
+        return .None
+    }
+    let id = job.job_id
+    let done = mem_build_media_done(job)
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        if done.gen == st.media_gen {
+            st.completed_media.push(move done)
+        }
+    }
+    .Some(id)
+}
+
+pub fn MemoryBackend.complete_all_media_jobs(b: MemoryBackend) {
+    while b.complete_next_media_job() is .Some(_) {}
+}
+
+pub fn MemoryBackend.pending_media_count(b: MemoryBackend) -> u64 {
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.pending_media.len()
+    }
+}
+
+pub fn MemoryBackend.media_gen(b: MemoryBackend) -> u64 {
+    std.sync.Shared.with_mutex(b.jobs) { mut st =>
+        st.media_gen
+    }
+}
+
 pub fn MemoryBackend.mark_slot_changed(b: MemoryBackend, slot: u64) {
     std.sync.Shared.with_mutex(b.watch) { mut w =>
         w.dirty.insert(slot, true)

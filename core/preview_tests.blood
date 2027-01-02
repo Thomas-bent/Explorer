@@ -209,3 +209,136 @@ test "apply_exif_orientation rotates pixel coordinates accurately for 3, 6, and 
     assert p8[0u64] == 0u8 && p8[2u64] == 255u8
     assert p8[4u64] == 255u8 && p8[6u64] == 0u8
 }
+
+priv fn push_ascii_nul(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    for i in 0u64..b.len() {
+        out.push(b[i])
+    }
+    out.push(0u8)
+}
+
+priv fn build_synthetic_exif_tiff(make: str, model: str, lens: str, exp_num: u32, exp_den: u32) -> Vec<u8> {
+    let tiff: Vec<u8> = []
+    // Header: II*\0, IFD0 at 8
+    tiff.push(0x49u8)
+    tiff.push(0x49u8)
+    push_u16_le(mut tiff, 0x002Au16)
+    push_u32_le(mut tiff, 8u32)
+
+    // IFD0 at 8: 3 entries (Make, Model, ExifIFDPointer) -> 8 + 2 + 3*12 + 4 = 50
+    let exif_ifd_off: u32 = 50u32
+    // Exif IFD at 50: 6 entries (ExposureTime, FNumber, ISO, DateTimeOriginal, FocalLength, LensModel)
+    // -> 50 + 2 + 6*12 + 4 = 128
+    let data_pos: u32 = 128u32
+
+    let make_b_len = make.len().to_u32() + 1u32
+    let make_off = data_pos
+    data_pos += make_b_len
+
+    let model_b_len = model.len().to_u32() + 1u32
+    let model_off = data_pos
+    data_pos += model_b_len
+
+    let exp_off = data_pos
+    data_pos += 8u32
+
+    let fnum_off = data_pos
+    data_pos += 8u32
+
+    let dt = "2026:12:30 11:28:45"
+    let dt_off = data_pos
+    data_pos += dt.len().to_u32() + 1u32
+
+    let focal_off = data_pos
+    data_pos += 8u32
+
+    let lens_off = data_pos
+
+    // Write IFD0
+    push_u16_le(mut tiff, 3u16)
+    push_ifd_entry_le(mut tiff, 0x010Fu16, 2u16, make_b_len, make_off)
+    push_ifd_entry_le(mut tiff, 0x0110u16, 2u16, model_b_len, model_off)
+    push_ifd_entry_le(mut tiff, 0x8769u16, 4u16, 1u32, exif_ifd_off)
+    push_u32_le(mut tiff, 0u32)
+    assert tiff.len() == 50u64
+
+    // Write Exif SubIFD
+    push_u16_le(mut tiff, 6u16)
+    push_ifd_entry_le(mut tiff, 0x829Au16, 5u16, 1u32, exp_off)
+    push_ifd_entry_le(mut tiff, 0x829Du16, 5u16, 1u32, fnum_off)
+    push_ifd_entry_le(mut tiff, 0x8827u16, 3u16, 1u32, 400u32)
+    push_ifd_entry_le(mut tiff, 0x9003u16, 2u16, dt.len().to_u32() + 1u32, dt_off)
+    push_ifd_entry_le(mut tiff, 0x920Au16, 5u16, 1u32, focal_off)
+    push_ifd_entry_le(mut tiff, 0xA434u16, 2u16, lens.len().to_u32() + 1u32, lens_off)
+    push_u32_le(mut tiff, 0u32)
+    assert tiff.len() == 128u64
+
+    push_ascii_nul(mut tiff, make)
+    push_ascii_nul(mut tiff, model)
+    push_u32_le(mut tiff, exp_num)
+    push_u32_le(mut tiff, exp_den)
+    push_u32_le(mut tiff, 28u32) // f/2.8
+    push_u32_le(mut tiff, 10u32)
+    push_ascii_nul(mut tiff, dt)
+    push_u32_le(mut tiff, 35u32) // 35 mm
+    push_u32_le(mut tiff, 1u32)
+    push_ascii_nul(mut tiff, lens)
+    tiff
+}
+
+test "video pdf thumbnail extensions and pure EXIF parser (TIFF and JPEG APP1)" {
+    assert is_video_extension("mp4")
+    assert is_video_extension("MKV")
+    assert is_video_extension("mov")
+    assert !is_video_extension("png")
+    assert is_pdf_extension("PDF")
+    assert !is_pdf_extension("txt")
+    assert is_thumbnail_extension("mp4")
+    assert is_thumbnail_extension("pdf")
+    assert is_thumbnail_extension("ARW")
+    assert !is_thumbnail_extension("exe")
+
+    // Case 1: TIFF/RAW with distinct Make + Model, 1/500 s
+    let tiff = build_synthetic_exif_tiff("SONY", "ILCE-7M4", "FE 35mm F1.4 GM", 1u32, 500u32)
+    let .Some(m1) = parse_exif_meta(tiff.view_of()) else {
+        assert false
+        return
+    }
+    assert m1.camera == "SONY ILCE-7M4"
+    assert m1.lens == "FE 35mm F1.4 GM"
+    assert m1.focal_length == "35 mm"
+    assert m1.aperture == "f/2.8"
+    assert m1.shutter == "1/500 s"
+    assert m1.iso == "ISO 400"
+    assert m1.date_taken == "2026-12-30 11:28"
+    assert m1.summary_line() == "SONY ILCE-7M4 · 35 mm · f/2.8 · 1/500 s · ISO 400"
+
+    // Case 2: JPEG APP1 wrapper with duplicated Make in Model, 0.5 s shutter
+    let tiff2 = build_synthetic_exif_tiff("Canon", "Canon EOS R5", "RF 50mm", 1u32, 2u32)
+    let jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8]
+    let seg_len = (2u64 + 6u64 + tiff2.len()).to_u16()
+    jpg.push(((seg_len >> 8) & 0xFFu16).to_u8())
+    jpg.push((seg_len & 0xFFu16).to_u8())
+    push_ascii_nul(mut jpg, "Exif")
+    jpg.push(0u8)
+    for b in tiff2 {
+        jpg.push(b)
+    }
+    let .Some(m2) = parse_exif_meta(jpg.view_of()) else {
+        assert false
+        return
+    }
+    assert m2.camera == "Canon EOS R5"
+    assert m2.shutter == "0.5 s"
+
+    // Case 3: 2 s exposure
+    let tiff3 = build_synthetic_exif_tiff("Nikon", "Z8", "Z 24-70mm", 2u32, 1u32)
+    let .Some(m3) = parse_exif_meta(tiff3.view_of()) else {
+        assert false
+        return
+    }
+    assert m3.shutter == "2 s"
+
+    assert parse_exif_meta([0x00u8, 0x01u8, 0x02u8]) == .None
+}

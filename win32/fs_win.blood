@@ -70,6 +70,19 @@ pub extern service WinFsSys {
     fn job_take_completed_git_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_git"
     fn job_take_completed_folder_sizes_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_folder_sizes"
     fn job_wait_done_raw(timeout_ms: u32) -> i32 = "explorer_win_job_wait_done"
+    fn job_enqueue_media_raw(
+        purpose: u32,
+        path: [u8],
+        modified_s: i64,
+        max_dim: u32,
+        is_raw: u32,
+        is_shell_only: u32,
+        want_exif: u32,
+        mut out_job_id: u64,
+        mut out_gen: u64,
+    ) -> i32 = "explorer_win_job_enqueue_media"
+    fn job_cancel_media_raw() -> u64 = "explorer_win_job_cancel_media"
+    fn job_take_completed_media_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_media"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
