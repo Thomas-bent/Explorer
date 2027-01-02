@@ -115,20 +115,20 @@ pub fn main() -> u8 {
             }
         }
         loop {
-            if !sh.is_open() { break }
-            let quit = sh.poll_inputs_with(
-                16u64,
-                mut ev,
-                mut scene,
-                mut state,
-                text,
-                explorer.ui.shell.draw,
-                |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
-            )
-            if quit { break }
+            if !sh.is_open() || scene.quit { break }
             if state.theme != last_dwm_theme {
                 last_dwm_theme = state.theme
                 let _ = sh.set_theme(if state.theme == .Dark { .Dark } else { .Light })
+            }
+            let ps = sh.pixel_size()
+            let sc = sh.ui_scale()
+            let safe_scale = if sc > 0.1 { sc } else { 1.0 }
+            let cur_w_pt = ps.w.to_f32() / safe_scale
+            let cur_h_pt = ps.h.to_f32() / safe_scale
+            if cur_w_pt >= explorer.ui.tokens.WINDOW_MIN_W && (cur_w_pt != state.win_width_pt || cur_h_pt != state.win_height_pt) {
+                state.win_width_pt = cur_w_pt
+                state.win_height_pt = cur_h_pt
+                explorer.ui.shell.sync_titlebar_rects(state)
             }
             sync_preview_texture(mut sh, mut state)
             sync_thumbnail_textures(mut sh, mut state)
@@ -138,6 +138,17 @@ pub fn main() -> u8 {
                 let _ = sh.present(mut scene, kind, active)
             }
             if sh.is_open() { let _ = sh.set_cursor(scene.cursor()) }
+            // `Window.poll_inputs_with` returns `true` while alive and `false` when the window should close.
+            let alive = sh.poll_inputs_with(
+                16u64,
+                mut ev,
+                mut scene,
+                mut state,
+                text,
+                explorer.ui.shell.draw,
+                |mut s, move msg, move cmds| explorer.ui.shell.on(mut s, move msg, move cmds),
+            )
+            if !alive || scene.quit || !sh.is_open() { break }
         }
         0u8
     }
