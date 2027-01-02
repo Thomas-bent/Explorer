@@ -1693,3 +1693,127 @@ test "shell Ctrl+Z and Ctrl+Y Undo/Redo cover Rename, MoveBatch, NewFolder, NewF
         assert !fs_has_entry("C:\\Users\\dev", "notes.md")
     }
 }
+
+test "shell Batch Rename previews live, blocks conflicts, handles chain cycles, undoes atomically via Ctrl+Z/Y, guards archives, and lints Dark/Light" {
+    let backend = explorer.services.MemoryBackend.sample()
+    defer backend.close()
+    let fs_a = backend.fs_handle()
+    let fs_b = backend.fs_handle()
+    let fs_c = backend.fs_handle()
+    let fs_j = backend.fs_handle()
+    let jobs_a = backend.jobs_handle()
+    let log_a = backend.log_handle()
+    let watch_a = backend.watch_handle()
+    let chrome_a = backend.chrome_handle()
+    provide {
+        explorer.services.FsService.MemoryShared(move fs_a),
+        explorer.services.ShellService.MemoryShared(move fs_b, move log_a),
+        explorer.services.SearchService.MemoryShared(move fs_c),
+        explorer.services.WatchService.MemoryShared(move watch_a),
+        explorer.services.WindowChromeService.MemoryShared(move chrome_a),
+        explorer.services.ConfigService.Memory,
+        explorer.services.PreviewService.Memory,
+        explorer.services.ArchiveService.Memory,
+        explorer.services.JobService.MemoryShared(move fs_j, move jobs_a),
+    } {
+        let dir = "C:\\Users\\dev\\Documents\\Empty"
+        explorer.services.FsService.create_file("${dir}\\1.jpg") ?? ()
+        explorer.services.FsService.create_file("${dir}\\2.jpg") ?? ()
+        explorer.services.FsService.create_file("${dir}\\keep.jpg") ?? ()
+
+        let s = explorer.ui.shell.ShellState.initial()
+        let w = ui.Scene.open<explorer.ui.shell.ShellMsg>(512u64, 1200.0, 760.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let text = ui.OutlineText {}
+
+        dispatch(mut s, .NavigateTo { path: dir.clone() })
+        // Select first 2 items (`1.jpg` and `2.jpg`), leaving `keep.jpg` untouched.
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 0u64, mods: ui.Mods {} })
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 1u64, mods: ui.Mods { cmd: true } })
+
+        // Context menu shows Batch rename when >= 2 items are selected.
+        dispatch(mut s, .OpenRowMenu { pane: .Primary, index: 0u64, x: 300.0, y: 120.0 })
+        assert s.context_menu is .Some(cm) && cm.batch_rename_visible
+        dispatch(mut s, .DismissMenu)
+
+        // Ctrl+Shift+R opens Batch Rename modal.
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true })
+        assert s.batch_rename is .Some(_)
+
+        // Space guard: Space must NOT open Quick-Look while Batch Rename is open.
+        dispatch(mut s, .BatchPatternChanged { value: "" })
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 32u32 }, ui.Mods {})
+        assert !s.quick_look_open
+
+        // Conflict detection: colliding with untouched sibling `keep.jpg` blocks Apply.
+        dispatch(mut s, .BatchPatternChanged { value: "keep.{ext}" })
+        assert s.batch_rename is .Some(bc) && bc.plan.has_conflicts
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Dark }).len() == 0u64
+        dispatch(mut s, .ApplyBatchRename)
+        assert s.batch_rename is .Some(_)
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.BATCH_CONFLICT
+
+        // Chain cycle rename: `{n}.{ext}` with Start=2 turns `1.jpg` -> `2.jpg`, `2.jpg` -> `3.jpg`.
+        dispatch(mut s, .BatchPatternChanged { value: "{n}.{ext}" })
+        dispatch(mut s, .BatchStepStartIndex { delta: 1 })
+        assert s.batch_rename is .Some(bp) && !bp.plan.has_conflicts && bp.plan.changed_count == 2u64
+        dispatch(mut s, .ToggleTheme)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        assert ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 1200.0, 760.0), theme: .Light }).len() == 0u64
+        dispatch(mut s, .ApplyBatchRename)
+        assert s.batch_rename is .None
+        assert !fs_has_entry(dir, "1.jpg")
+        assert fs_has_entry(dir, "2.jpg")
+        assert fs_has_entry(dir, "3.jpg")
+        assert fs_has_entry(dir, "keep.jpg")
+
+        // Atomic single-step Ctrl+Z Undo restores `1.jpg` & `2.jpg` and removes `3.jpg`.
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, text, explorer.ui.shell.draw)
+        send_key(mut w, mut s, .Char { ch: 122u32 }, ui.Mods { cmd: true })
+        assert fs_has_entry(dir, "1.jpg")
+        assert fs_has_entry(dir, "2.jpg")
+        assert !fs_has_entry(dir, "3.jpg")
+
+        // Atomic single-step Ctrl+Y Redo reapplies `2.jpg` & `3.jpg`.
+        send_key(mut w, mut s, .Char { ch: 121u32 }, ui.Mods { cmd: true })
+        assert !fs_has_entry(dir, "1.jpg")
+        assert fs_has_entry(dir, "2.jpg")
+        assert fs_has_entry(dir, "3.jpg")
+
+        // Conflict guard on Undo RenameBatch: creating unrelated `1.jpg` refuses to overwrite it!
+        explorer.services.FsService.create_file("${dir}\\1.jpg") ?? ()
+        dispatch(mut s, .Undo)
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.ALREADY_EXISTS
+        assert fs_has_entry(dir, "3.jpg")
+        explorer.services.FsService.delete_permanent("${dir}\\1.jpg") ?? ()
+        dispatch(mut s, .Undo)
+        assert fs_has_entry(dir, "1.jpg")
+        assert !fs_has_entry(dir, "3.jpg")
+
+        // Command Palette opens Batch Rename and supports Case transform + Find/Replace.
+        dispatch(mut s, .SelectRow { pane: .Primary, index: 0u64, mods: ui.Mods {} })
+        dispatch(mut s, .OpenPalette)
+        dispatch(mut s, .PaletteQueryChanged { value: "batch rename" })
+        dispatch(mut s, .PaletteExecute { index: 0u64 })
+        assert s.batch_rename is .Some(_)
+        dispatch(mut s, .BatchSetCaseMode { mode: .Upper })
+        dispatch(mut s, .CancelBatchRename)
+        assert s.batch_rename is .None
+
+        // Virtual archive read-only guard blocks Batch Rename inside bundle.zip::.
+        dispatch(mut s, .NavigateTo { path: "C:\\Users\\dev\\Downloads\\bundle.zip::" })
+        dispatch(mut s, .OpenBatchRename)
+        assert s.batch_rename is .None
+        assert s.status_is_error
+        assert s.status_message == explorer.core.strings.ARCHIVE_READ_ONLY
+    }
+}

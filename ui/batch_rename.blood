@@ -1,0 +1,353 @@
+/// Flat Graphite Steel Batch Rename modal dialog with live Before -> After preview.
+namespace explorer.ui.batch_rename
+
+/// Live state for the open Batch Rename modal dialog.
+pub struct BatchRenameState {
+    pub entries: Vec<explorer.core.model.FileEntry>
+    pub sibling_names: Vec<str>
+    pub spec: explorer.core.batch_rename.BatchRenameSpec
+    pub plan: explorer.core.batch_rename.BatchRenamePlan
+}
+
+pub fn BatchRenameState.open(
+    move entries: Vec<explorer.core.model.FileEntry>,
+    move sibling_names: Vec<str>,
+) -> BatchRenameState {
+    let spec = explorer.core.batch_rename.BatchRenameSpec.default()
+    let plan = explorer.core.batch_rename.plan_batch_rename(entries.view_of(), sibling_names.view_of(), spec)
+    BatchRenameState {
+        entries,
+        sibling_names,
+        spec,
+        plan,
+    }
+}
+
+pub fn BatchRenameState.recompute(mut st: BatchRenameState) {
+    st.plan = explorer.core.batch_rename.plan_batch_rename(
+        st.entries.view_of(),
+        st.sibling_names.view_of(),
+        st.spec,
+    )
+}
+
+priv fn draw_case_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    active_st: ui.StyleId,
+    idle_st: ui.StyleId,
+    active_txt_st: ui.StyleId,
+    idle_txt_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(
+        key,
+        ui.Box {
+            w: .Hug,
+            h: ui.Sizing.fixed(24.0),
+            align: .Center,
+            justify: .Center,
+            style: if active { active_st } else { idle_st },
+            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+        },
+    ) { mut v =>
+        v.on_click(move msg)
+        v.text("lbl", label, if active { active_txt_st } else { idle_txt_st })
+    }
+}
+
+/// Renders the centered `640 px` Batch Rename modal overlay.
+pub fn draw_batch_rename<Msg>(
+    mut v: ui.View<Msg>,
+    p: explorer.ui.tokens.Palette,
+    state: BatchRenameState,
+    on_pattern: |move str| -> Msg,
+    on_find: |move str| -> Msg,
+    on_replace: |move str| -> Msg,
+    on_toggle_ci: |bool| -> Msg,
+    on_case_mode: |explorer.core.batch_rename.CaseTransform| -> Msg,
+    on_step_start: |i64| -> Msg,
+    on_apply: |bool| -> Msg,
+    on_cancel: |bool| -> Msg,
+) {
+    let scrim_st = v.style(explorer.ui.tokens.style_modal_scrim())
+    let panel_st = v.style(explorer.ui.tokens.style_palette_panel(p))
+    let surface_st = v.style(explorer.ui.tokens.style_surface(p))
+    let hairline_st = v.style(explorer.ui.tokens.style_hairline(p))
+    let input_box_st = v.style(explorer.ui.tokens.style_input_box(p))
+    let input_txt_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_meta()))
+    let title_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_body_medium()))
+    let lbl_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_caption_medium()))
+    let body_st = v.style(explorer.ui.tokens.style_text2(p, explorer.ui.tokens.font_meta()))
+    let accent_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_meta_medium()))
+    let muted_st = v.style(explorer.ui.tokens.style_text3(p, explorer.ui.tokens.font_caption_tabular()))
+    let err_st = v.style(explorer.ui.tokens.style_negative_text(p, explorer.ui.tokens.font_caption_medium()))
+    let btn_st = v.style(explorer.ui.tokens.style_control_bordered(p))
+    let btn_act_st = v.style(explorer.ui.tokens.style_control_active(p))
+    let btn_dis_st = v.style(explorer.ui.tokens.style_control_disabled(p))
+    let primary_st = v.style(explorer.ui.tokens.style_primary_button(p))
+    let primary_txt_st = v.style(explorer.ui.tokens.style_white_text(explorer.ui.tokens.font_meta_medium()))
+    let btn_txt_st = v.style(explorer.ui.tokens.style_text(p, explorer.ui.tokens.font_caption_medium()))
+    let accent_cap_st = v.style(explorer.ui.tokens.style_accent_text(p, explorer.ui.tokens.font_caption_medium()))
+    let close_st = v.style(explorer.ui.tokens.style_tab_close(p))
+
+    let can_apply = !state.plan.has_conflicts && state.plan.changed_count > 0u64
+
+    v.col(
+        "br_scrim",
+        ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Center,
+            style: scrim_st,
+        },
+    ) { mut v =>
+        v.key(.Escape, ui.Mods {}, on_cancel(true))
+        if can_apply {
+            v.key(.Enter, ui.Mods {}, on_apply(true))
+        }
+
+        v.col(
+            "br_panel",
+            ui.Box {
+                w: ui.Sizing.fixed(explorer.ui.tokens.BATCH_RENAME_W),
+                h: .Hug,
+                style: panel_st,
+            },
+        ) { mut v =>
+            // Header (40 px).
+            v.row(
+                "br_hdr",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(40.0),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+                },
+            ) { mut v =>
+                v.text("title", explorer.core.strings.BATCH_RENAME_TITLE, title_st)
+                v.text("count", "${state.entries.len()} ${explorer.core.strings.STATUS_ITEMS}", muted_st)
+                v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                v.row(
+                    "br_close",
+                    ui.Box {
+                        w: ui.Sizing.fixed(24.0),
+                        h: ui.Sizing.fixed(24.0),
+                        align: .Center,
+                        justify: .Center,
+                        style: close_st,
+                    },
+                ) { mut v =>
+                    v.on_click(on_cancel(false))
+                    explorer.ui.icons.icon(mut v, "x", .Close, p.text2)
+                }
+            }
+            v.rect("br_rule_top", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+            // Controls section.
+            v.col(
+                "br_controls",
+                ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    gap: explorer.ui.tokens.SPACE_2,
+                    pad: ui.Insets.all(explorer.ui.tokens.SPACE_4),
+                },
+            ) { mut v =>
+                let field_spec = ui.FieldSpec {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(26.0),
+                    style: input_txt_st,
+                    font: .Some(explorer.ui.tokens.font_meta()),
+                }
+                // Row 1: Pattern + Start index stepper.
+                v.row("br_row_pattern", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+                    v.row("k_pat", ui.Box { w: ui.Sizing.fixed(60.0), h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                        v.text("lbl", explorer.core.strings.BATCH_PATTERN, lbl_st)
+                    }
+                    v.row("box_pat", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, style: input_box_st, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                        v.field("br_pattern", "{name}_{001}.{ext}", state.spec.pattern, field_spec, on_pattern)
+                    }
+                    v.text("k_start", explorer.core.strings.BATCH_START_INDEX, lbl_st)
+                    v.row("btn_start_dec", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center, style: btn_st }) { mut v =>
+                        v.on_click(on_step_start(-1))
+                        v.text("lbl", "-", btn_txt_st)
+                    }
+                    v.row("start_val", ui.Box { w: ui.Sizing.fixed(28.0), h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                        v.text("lbl", "${state.spec.start_index}", muted_st)
+                    }
+                    v.row("btn_start_inc", ui.Box { w: ui.Sizing.fixed(24.0), h: ui.Sizing.fixed(24.0), align: .Center, justify: .Center, style: btn_st }) { mut v =>
+                        v.on_click(on_step_start(1))
+                        v.text("lbl", "+", btn_txt_st)
+                    }
+                }
+
+                // Row 2: Find + Replace.
+                v.row("br_row_fr", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+                    v.row("k_find", ui.Box { w: ui.Sizing.fixed(60.0), h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                        v.text("lbl", explorer.core.strings.BATCH_FIND, lbl_st)
+                    }
+                    v.row("box_find", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, style: input_box_st, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                        v.field("br_find", "", state.spec.find, field_spec, on_find)
+                    }
+                    v.row("k_rep", ui.Box { w: ui.Sizing.fixed(52.0), h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                        v.text("lbl", explorer.core.strings.BATCH_REPLACE, lbl_st)
+                    }
+                    v.row("box_rep", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center, style: input_box_st, pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0) }) { mut v =>
+                        v.field("br_replace", "", state.spec.replace, field_spec, on_replace)
+                    }
+                }
+
+                // Row 3: Case transform pills + case-insensitive toggle.
+                v.row("br_row_opts", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+                    v.row("k_case", ui.Box { w: ui.Sizing.fixed(60.0), h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                        v.text("lbl", "Case", lbl_st)
+                    }
+                    draw_case_pill(mut v, "case_keep", explorer.core.strings.BATCH_CASE_KEEP, state.spec.case_mode == .Keep, btn_act_st, btn_st, accent_cap_st, btn_txt_st, on_case_mode(.Keep))
+                    draw_case_pill(mut v, "case_lower", explorer.core.strings.BATCH_CASE_LOWER, state.spec.case_mode == .Lower, btn_act_st, btn_st, accent_cap_st, btn_txt_st, on_case_mode(.Lower))
+                    draw_case_pill(mut v, "case_upper", explorer.core.strings.BATCH_CASE_UPPER, state.spec.case_mode == .Upper, btn_act_st, btn_st, accent_cap_st, btn_txt_st, on_case_mode(.Upper))
+                    draw_case_pill(mut v, "case_title", explorer.core.strings.BATCH_CASE_TITLE, state.spec.case_mode == .Title, btn_act_st, btn_st, accent_cap_st, btn_txt_st, on_case_mode(.Title))
+                    v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                    v.row(
+                        "btn_ci",
+                        ui.Box {
+                            w: .Hug,
+                            h: ui.Sizing.fixed(24.0),
+                            align: .Center,
+                            justify: .Center,
+                            style: if state.spec.case_insensitive { btn_act_st } else { btn_st },
+                            pad: ui.Insets.xy(explorer.ui.tokens.SPACE_2, 0.0),
+                        },
+                    ) { mut v =>
+                        v.on_click(on_toggle_ci(true))
+                        v.text("lbl", explorer.core.strings.BATCH_CASE_INSENSITIVE, if state.spec.case_insensitive { accent_cap_st } else { btn_txt_st })
+                    }
+                }
+            }
+
+            // Live Before -> After preview table.
+            v.rect("br_rule_tbl", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+            v.row(
+                "br_tbl_hdr",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(explorer.ui.tokens.BATCH_RENAME_ROW_H),
+                    gap: explorer.ui.tokens.SPACE_3,
+                    align: .Center,
+                    style: surface_st,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+                },
+            ) { mut v =>
+                v.row("h_before", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                    v.text("lbl", explorer.core.strings.BATCH_BEFORE, lbl_st)
+                }
+                v.row("h_after", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), align: .Center }) { mut v =>
+                    v.text("lbl", explorer.core.strings.BATCH_AFTER, lbl_st)
+                }
+            }
+            v.rect("br_rule_hdr", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+
+            v.col(
+                "br_rows",
+                ui.Box {
+                    w: .Fill,
+                    h: .Hug,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, explorer.ui.tokens.SPACE_1),
+                },
+            ) { mut v =>
+                let total = state.plan.items.len()
+                let max_show: u64 = if total < 10u64 { total } else { 10u64 }
+                for i in 0u64..max_show {
+                    let item = state.plan.items[i]
+                    let has_err = !item.conflict.is_empty()
+                    let after_st = if has_err {
+                        err_st
+                    } else if item.changed {
+                        accent_st
+                    } else {
+                        muted_st
+                    }
+                    v.row_at(
+                        "br_item",
+                        i,
+                        ui.Box {
+                            w: .Fill,
+                            h: ui.Sizing.fixed(explorer.ui.tokens.BATCH_RENAME_ROW_H),
+                            gap: explorer.ui.tokens.SPACE_3,
+                            align: .Center,
+                        },
+                    ) { mut v =>
+                        v.text_box("before", item.orig_name, .Fill, ui.Sizing.fixed(18.0), body_st)
+                        v.row("after_wrap", ui.Box { w: .Fill, h: ui.Sizing.fixed(24.0), gap: explorer.ui.tokens.SPACE_2, align: .Center }) { mut v =>
+                            v.text_box("after", item.new_name, .Fill, ui.Sizing.fixed(18.0), after_st)
+                            if has_err {
+                                v.text("conflict", item.conflict, err_st)
+                            }
+                        }
+                    }
+                }
+                if total > max_show {
+                    v.row("br_more", ui.Box { w: .Fill, h: ui.Sizing.fixed(22.0), align: .Center }) { mut v =>
+                        v.text("lbl", "+${total - max_show} more", muted_st)
+                    }
+                }
+            }
+
+            // Footer actions.
+            v.rect("br_rule_bot", ui.Box { w: .Fill, h: ui.Sizing.fixed(explorer.ui.tokens.HAIRLINE_W), style: hairline_st })
+            v.row(
+                "br_footer",
+                ui.Box {
+                    w: .Fill,
+                    h: ui.Sizing.fixed(48.0),
+                    gap: explorer.ui.tokens.SPACE_2,
+                    align: .Center,
+                    pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+                },
+            ) { mut v =>
+                if state.plan.has_conflicts {
+                    v.text("br_status", explorer.core.strings.BATCH_CONFLICT, err_st)
+                } else if state.plan.changed_count > 0u64 {
+                    v.text("br_status", "${state.plan.changed_count} changed", accent_st)
+                } else {
+                    v.text("br_status", explorer.core.strings.BATCH_NO_CHANGES, muted_st)
+                }
+                v.rect("sp", ui.Box { w: .Fill, h: ui.Sizing.fixed(1.0) })
+                v.row(
+                    "br_btn_cancel",
+                    ui.Box {
+                        w: .Hug,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        align: .Center,
+                        justify: .Center,
+                        style: btn_st,
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_3, 0.0),
+                    },
+                ) { mut v =>
+                    v.on_click(on_cancel(false))
+                    v.text("lbl", explorer.core.strings.CANCEL, btn_txt_st)
+                }
+                v.row(
+                    "br_btn_apply",
+                    ui.Box {
+                        w: .Hug,
+                        h: ui.Sizing.fixed(explorer.ui.tokens.CONTROL_H),
+                        align: .Center,
+                        justify: .Center,
+                        style: if can_apply { primary_st } else { btn_dis_st },
+                        pad: ui.Insets.xy(explorer.ui.tokens.SPACE_4, 0.0),
+                    },
+                ) { mut v =>
+                    if can_apply {
+                        v.on_click(on_apply(false))
+                    }
+                    v.text("lbl", explorer.core.strings.BATCH_APPLY, if can_apply { primary_txt_st } else { muted_st })
+                }
+            }
+        }
+    }
+}

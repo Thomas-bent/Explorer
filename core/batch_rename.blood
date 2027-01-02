@@ -1,0 +1,453 @@
+namespace explorer.core.batch_rename
+
+/// Case transform applied during batch rename.
+/// `.Lower` and `.Upper` apply to the full name (stem and extension);
+/// `.Title` transforms words in the stem while preserving original extension case.
+@derive(Copy, Eq, Show)
+pub enum CaseTransform {
+    Keep
+    Lower
+    Upper
+    Title
+}
+
+/// Pure specification for batch renaming a set of selected directory entries.
+@derive(Eq, Show)
+pub struct BatchRenameSpec {
+    pub pattern: str
+    pub find: str
+    pub replace: str
+    pub case_insensitive: bool
+    pub case_mode: CaseTransform
+    pub start_index: u64
+}
+
+pub fn BatchRenameSpec.default() -> BatchRenameSpec {
+    BatchRenameSpec {
+        pattern: "",
+        find: "",
+        replace: "",
+        case_insensitive: true,
+        case_mode: .Keep,
+        start_index: 1u64,
+    }
+}
+
+/// Single preview row for the Before -> After batch rename table.
+@derive(Eq, Show)
+pub struct BatchRenameItem {
+    pub orig_path: str
+    pub orig_name: str
+    pub new_name: str
+    pub new_path: str
+    pub changed: bool
+    pub conflict: str
+}
+
+/// Concrete filesystem rename operation produced by the two-phase cycle-safe planner.
+@derive(Eq, Show)
+pub struct RenameStep {
+    pub from_path: str
+    pub to_path: str
+}
+
+/// Complete batch rename preview, conflict summary, execution steps, and atomic undo pairs.
+@derive(Eq, Show)
+pub struct BatchRenamePlan {
+    pub items: Vec<BatchRenameItem>
+    pub steps: Vec<RenameStep>
+    pub undo_pairs: Vec<(str, str)>
+    pub changed_count: u64
+    pub has_conflicts: bool
+}
+
+priv fn to_ascii_lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_upper_b(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn to_ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        buf.push_byte(to_ascii_lower_b(s.byte(i)))
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn to_ascii_upper_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        buf.push_byte(to_ascii_upper_b(s.byte(i)))
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '.'
+}
+
+priv fn to_title_ascii_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let cap_next = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_word_sep(b) {
+            buf.push_byte(b)
+            cap_next = true
+        } else if cap_next {
+            buf.push_byte(to_ascii_upper_b(b))
+            cap_next = false
+        } else {
+            buf.push_byte(to_ascii_lower_b(b))
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn split_stem_ext(name: str, kind: explorer.core.model.EntryKind) -> (str, str) {
+    if kind == .Folder || name.is_empty() {
+        return (name.clone(), "")
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0u64..name.len() {
+        if name.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .None => (name.clone(), ""),
+        .Some(dot) => {
+            if dot == 0u64 || dot + 1u64 >= name.len() {
+                (name.clone(), "")
+            } else {
+                (name[0..dot].clone(), name[(dot + 1u64)..name.len()].clone())
+            }
+        },
+    }
+}
+
+priv fn format_counter_padded(counter: u64, width: u64) -> str {
+    let raw = "$counter"
+    if raw.len() >= width {
+        return raw
+    }
+    let out = ""
+    let pad = width - raw.len()
+    for _ in 0u64..pad {
+        out.push("0")
+    }
+    out.push(raw)
+    out
+}
+
+priv fn expand_pattern(pattern: str, stem: str, ext: str, counter: u64) -> str {
+    let p = pattern.trim()
+    if p.is_empty() {
+        return if ext.is_empty() {
+            stem.clone()
+        } else {
+            "$stem.$ext"
+        }
+    }
+    let out = ""
+    let i: u64 = 0u64
+    let n = p.len()
+    while i < n {
+        if p.byte(i) == '{' {
+            let rest = p[i..n]
+            if rest.starts_with("{name}") {
+                out.push(stem)
+                i += 6u64
+                continue
+            } else if rest.starts_with("{ext}") {
+                out.push(ext)
+                i += 5u64
+                continue
+            } else if rest.starts_with("{n}") {
+                out.push("$counter")
+                i += 3u64
+                continue
+            } else if rest.starts_with("{01}") {
+                out.push(format_counter_padded(counter, 2u64))
+                i += 4u64
+                continue
+            } else if rest.starts_with("{001}") {
+                out.push(format_counter_padded(counter, 3u64))
+                i += 5u64
+                continue
+            } else if rest.starts_with("{0001}") {
+                out.push(format_counter_padded(counter, 4u64))
+                i += 6u64
+                continue
+            }
+        }
+        let dec = std.text.decode_char(p, i)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let end_b = if i + step <= n { i + step } else { n }
+        out.push(p[i..end_b])
+        i = end_b
+    }
+    out
+}
+
+priv fn match_at(hay: str, pos: u64, needle: str, ci: bool) -> bool {
+    if pos + needle.len() > hay.len() {
+        return false
+    }
+    for k in 0u64..needle.len() {
+        let a = hay.byte(pos + k)
+        let b = needle.byte(k)
+        if ci {
+            if to_ascii_lower_b(a) != to_ascii_lower_b(b) {
+                return false
+            }
+        } else {
+            if a != b {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn apply_find_replace(text: str, find: str, replace: str, ci: bool) -> str {
+    if find.is_empty() || find.len() > text.len() {
+        return text.clone()
+    }
+    let out = ""
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        if i + find.len() <= n && match_at(text, i, find, ci) {
+            out.push(replace)
+            i += find.len()
+        } else {
+            let dec = std.text.decode_char(text, i)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            let end_b = if i + step <= n { i + step } else { n }
+            out.push(text[i..end_b])
+            i = end_b
+        }
+    }
+    out
+}
+
+priv fn apply_case_mode(name: str, kind: explorer.core.model.EntryKind, mode: CaseTransform) -> str {
+    match mode {
+        .Keep => name.clone(),
+        .Lower => to_ascii_lower_str(name),
+        .Upper => to_ascii_upper_str(name),
+        .Title => {
+            let (stem, ext) = split_stem_ext(name, kind)
+            let titled = to_title_ascii_str(stem)
+            if ext.is_empty() {
+                titled
+            } else {
+                "$titled.$ext"
+            }
+        },
+    }
+}
+
+priv fn contains_str(list: [str], needle: str) -> bool {
+    for item in list {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes a two-phase cycle-safe sequence of rename steps for arbitrary `(from_path, to_path)`
+/// pairs (handling swap cycles like `a <-> b`, chains like `1 -> 2 -> 3`, and case-only renames
+/// on Windows NTFS/FAT32 without clobbering any file).
+/// When `reverse` is true, swaps each pair to `(to_path, from_path)` for Undo.
+pub fn plan_pair_rename_steps(pairs: [(str, str)], reverse: bool) -> Vec<RenameStep> {
+    let active: Vec<(str, str)> = []
+    for (a, b) in pairs {
+        let from_p = if reverse { explorer.core.nav.normalize_path(b) } else { explorer.core.nav.normalize_path(a) }
+        let to_p = if reverse { explorer.core.nav.normalize_path(a) } else { explorer.core.nav.normalize_path(b) }
+        if !from_p.is_empty() && !to_p.is_empty() && from_p != to_p {
+            active.push((from_p, to_p))
+        }
+    }
+    if active.is_empty() {
+        return []
+    }
+
+    let from_lowers: Vec<str> = []
+    let used_lowers: Vec<str> = []
+    for (f, t) in active {
+        let fl = to_ascii_lower_str(f)
+        let tl = to_ascii_lower_str(t)
+        from_lowers.push(fl.clone())
+        used_lowers.push(fl)
+        used_lowers.push(tl)
+    }
+
+    let staged_flags: Vec<bool> = []
+    let temp_paths: Vec<str> = []
+    for i in 0u64..active.len() {
+        let (f, t) = active[i]
+        let tl = to_ascii_lower_str(t)
+        let needs_stage = contains_str(from_lowers.view_of(), tl)
+        staged_flags.push(needs_stage)
+        if needs_stage {
+            let parent = explorer.core.nav.parent_path(f) ?? ""
+            let salt: u64 = 0u64
+            let candidate = ""
+            while true {
+                let tmp_name = ".blood-rename-tmp-$i-$salt"
+                candidate = if parent.is_empty() {
+                    tmp_name
+                } else {
+                    explorer.core.nav.join_path(parent, tmp_name)
+                }
+                let cl = to_ascii_lower_str(candidate)
+                if !contains_str(used_lowers.view_of(), cl) {
+                    used_lowers.push(cl)
+                    break
+                }
+                salt += 1u64
+            }
+            temp_paths.push(candidate)
+        } else {
+            temp_paths.push("")
+        }
+    }
+
+    let steps: Vec<RenameStep> = []
+    // Phase 1a: stage every source involved in a cycle, chain, or case-only rename.
+    for i in 0u64..active.len() {
+        if staged_flags[i] {
+            let (f, _) = active[i]
+            steps.push(RenameStep {
+                from_path: f.clone(),
+                to_path: temp_paths[i].clone(),
+            })
+        }
+    }
+    // Phase 1b: execute non-conflicting direct moves.
+    for i in 0u64..active.len() {
+        if !staged_flags[i] {
+            let (f, t) = active[i]
+            steps.push(RenameStep {
+                from_path: f.clone(),
+                to_path: t.clone(),
+            })
+        }
+    }
+    // Phase 2: move staged temps into their final destination paths.
+    for i in 0u64..active.len() {
+        if staged_flags[i] {
+            let (_, t) = active[i]
+            steps.push(RenameStep {
+                from_path: temp_paths[i].clone(),
+                to_path: t.clone(),
+            })
+        }
+    }
+    steps
+}
+
+/// Plans a validated, conflict-checked, two-phase cycle-safe batch rename.
+pub fn plan_batch_rename(
+    entries: [explorer.core.model.FileEntry],
+    all_sibling_names: [str],
+    spec: BatchRenameSpec,
+) -> BatchRenamePlan {
+    let source_lowers: Vec<str> = []
+    for e in entries {
+        source_lowers.push(to_ascii_lower_str(e.name))
+    }
+
+    let untouched_lowers: Vec<str> = []
+    for sib in all_sibling_names {
+        let sl = to_ascii_lower_str(sib)
+        if !contains_str(source_lowers.view_of(), sl) {
+            untouched_lowers.push(sl)
+        }
+    }
+
+    let raw_new_names: Vec<str> = []
+    let raw_new_lowers: Vec<str> = []
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let (stem, ext) = split_stem_ext(e.name, e.kind)
+        let counter = spec.start_index + i
+        let expanded = expand_pattern(spec.pattern, stem, ext, counter)
+        let replaced = apply_find_replace(expanded, spec.find, spec.replace, spec.case_insensitive)
+        let transformed = apply_case_mode(replaced, e.kind, spec.case_mode)
+        raw_new_lowers.push(to_ascii_lower_str(transformed))
+        raw_new_names.push(transformed)
+    }
+
+    let items: Vec<BatchRenameItem> = []
+    let undo_pairs: Vec<(str, str)> = []
+    let changed_count: u64 = 0u64
+    let has_conflicts = false
+
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let new_name = raw_new_names[i].clone()
+        let new_lower = raw_new_lowers[i].clone()
+        let changed = new_name != e.name
+        let parent = explorer.core.nav.parent_path(e.full_path) ?? ""
+        let new_path = if parent.is_empty() {
+            new_name.clone()
+        } else {
+            explorer.core.nav.join_path(parent, new_name)
+        }
+
+        let conflict = ""
+        if !explorer.core.selection.validate_entry_name(new_name) {
+            conflict = explorer.core.strings.INVALID_NAME
+        } else {
+            let dup = false
+            for j in 0u64..raw_new_lowers.len() {
+                if j != i && raw_new_lowers[j] == new_lower {
+                    dup = true
+                    break
+                }
+            }
+            if dup {
+                conflict = explorer.core.strings.BATCH_CONFLICT
+            } else if changed && contains_str(untouched_lowers.view_of(), new_lower) {
+                conflict = explorer.core.strings.ALREADY_EXISTS
+            }
+        }
+
+        if !conflict.is_empty() {
+            has_conflicts = true
+        }
+        if changed {
+            changed_count += 1u64
+            undo_pairs.push((e.full_path.clone(), new_path.clone()))
+        }
+        items.push(BatchRenameItem {
+            orig_path: e.full_path.clone(),
+            orig_name: e.name.clone(),
+            new_name,
+            new_path,
+            changed,
+            conflict,
+        })
+    }
+
+    let steps = if has_conflicts {
+        []
+    } else {
+        plan_pair_rename_steps(undo_pairs.view_of(), false)
+    }
+
+    BatchRenamePlan {
+        items: move items,
+        steps: move steps,
+        undo_pairs: move undo_pairs,
+        changed_count,
+        has_conflicts,
+    }
+}
