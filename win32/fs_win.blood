@@ -83,6 +83,18 @@ pub extern service WinFsSys {
     ) -> i32 = "explorer_win_job_enqueue_media"
     fn job_cancel_media_raw() -> u64 = "explorer_win_job_cancel_media"
     fn job_take_completed_media_raw(mut out_buf: [u8], mut out_len: u64) -> i32 = "explorer_win_job_take_completed_media"
+    fn register_drop_target_raw(hwnd: u64) -> i32 = "explorer_win_register_drop_target"
+    fn revoke_drop_target_raw(hwnd: u64) = "explorer_win_revoke_drop_target"
+    fn has_external_drop_raw() -> i32 = "explorer_win_has_external_drop"
+    fn poll_external_drop_raw(
+        mut out_x: f32,
+        mut out_y: f32,
+        mut out_copy: u32,
+        mut out_buf: [u8],
+        mut out_len: u64,
+        mut out_count: u32,
+    ) -> i32 = "explorer_win_poll_external_drop"
+    fn start_external_drag_raw(packed: [u8]) -> u32 = "explorer_win_start_external_drag"
 }
 
 priv fn read_u32_le(buf: [u8], off: u64) -> u32 {

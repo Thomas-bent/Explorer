@@ -7,6 +7,10 @@ pub struct WinPtr {
     priv raw: u64
 }
 
+pub fn WinPtr.as_u64(p: WinPtr) -> u64 {
+    p.raw
+}
+
 /// Thin FFI binding to `ui`'s native Windows titlebar hit-test API.
 pub extern service WinChromeSys {
     fn hwnd_for_host(host: u64) -> Option<WinPtr> = "blood_win_hwnd_for_host"

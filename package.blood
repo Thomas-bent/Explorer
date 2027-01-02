@@ -1,6 +1,6 @@
 Package {
     name: "explorer"
-    version: "0.8.0"
+    version: "0.8.1"
     entry: "explorer.main"
     windows: Windows {
         icon: "assets/blood-explorer.ico"

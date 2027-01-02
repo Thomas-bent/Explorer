@@ -15,6 +15,10 @@ pub struct MemoryShellLog {
     pub terminal_dirs: Vec<str>
     pub properties_paths: Vec<str>
     pub revealed_paths: Vec<str>
+    pub ext_drops: Vec<(f32, f32, bool, Vec<str>)>
+    pub ext_drag_calls: Vec<Vec<str>>
+    pub ext_drag_result: u32
+    pub drop_targets: Vec<u64>
 }
 
 priv fn empty_shell_log() -> MemoryShellLog {
@@ -26,6 +30,10 @@ priv fn empty_shell_log() -> MemoryShellLog {
         terminal_dirs: [],
         properties_paths: [],
         revealed_paths: [],
+        ext_drops: [],
+        ext_drag_calls: [],
+        ext_drag_result: 0u32,
+        drop_targets: [],
     }
 }
 
@@ -659,6 +667,51 @@ pub layer ShellService.MemoryShared(
             l.revealed_paths.push(norm)
         }
     }
+
+    fn register_drop_target(hwnd: u64) -> bool {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.drop_targets.push(hwnd)
+        }
+        true
+    }
+
+    fn revoke_drop_target(hwnd: u64) {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            let keep: Vec<u64> = []
+            for h in l.drop_targets {
+                if h != hwnd { keep.push(h) }
+            }
+            l.drop_targets = move keep
+        }
+    }
+
+    fn has_external_drop() -> bool {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            !l.ext_drops.is_empty()
+        }
+    }
+
+    fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)> {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            if l.ext_drops.is_empty() {
+                .None
+            } else {
+                match (try l.ext_drops.remove(0u64)) {
+                    .Ok(item) => .Some(move item),
+                    .Err(_) => .None,
+                }
+            }
+        }
+    }
+
+    fn start_external_drag(paths: [str]) -> u32 {
+        let copied: Vec<str> = []
+        for p in paths { copied.push(explorer.core.nav.normalize_path(p)) }
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.ext_drag_calls.push(move copied)
+            l.ext_drag_result
+        }
+    }
 }
 
 /// Default deterministic in-memory `ShellService` matching the sample tree.
@@ -721,6 +774,47 @@ pub layer ShellService.Memory: ShellService {
     fn reveal_in_explorer(path: str) fails { explorer.core.model.FsError } {
         let norm = explorer.core.nav.normalize_path(path)
         log.with { mut l => l.revealed_paths.push(norm) }
+    }
+
+    fn register_drop_target(hwnd: u64) -> bool {
+        log.with { mut l => l.drop_targets.push(hwnd) }
+        true
+    }
+
+    fn revoke_drop_target(hwnd: u64) {
+        log.with { mut l =>
+            let keep: Vec<u64> = []
+            for h in l.drop_targets {
+                if h != hwnd { keep.push(h) }
+            }
+            l.drop_targets = move keep
+        }
+    }
+
+    fn has_external_drop() -> bool {
+        log.with { mut l => !l.ext_drops.is_empty() }
+    }
+
+    fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)> {
+        log.with { mut l =>
+            if l.ext_drops.is_empty() {
+                .None
+            } else {
+                match (try l.ext_drops.remove(0u64)) {
+                    .Ok(item) => .Some(move item),
+                    .Err(_) => .None,
+                }
+            }
+        }
+    }
+
+    fn start_external_drag(paths: [str]) -> u32 {
+        let copied: Vec<str> = []
+        for p in paths { copied.push(explorer.core.nav.normalize_path(p)) }
+        log.with { mut l =>
+            l.ext_drag_calls.push(move copied)
+            l.ext_drag_result
+        }
     }
 }
 

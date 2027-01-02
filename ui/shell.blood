@@ -186,6 +186,7 @@ pub enum ShellMsg {
     RowPointerDown { pane: explorer.core.tabs.ActivePane, index: u64, mods: ui.Mods, x: f32, y: f32 }
     DragStep { kind: u8, x: f32, y: f32, copy_mode: bool }
     CancelDrag
+    CheckExternalDrop { scale: f32 }
     SelectAll
     OpenRow { pane: explorer.core.tabs.ActivePane, index: u64 }
     OpenSelected
@@ -3834,25 +3835,66 @@ pub fn on(
                 let thresh = explorer.ui.tokens.DRAG_THRESHOLD_PT
                 let now_active = d.active || dist_sq >= thresh * thresh
                 if kind == 0u8 {
-                    let target: Option<DropTarget> = if now_active {
-                        hit_test_drop_target(s, x, y, d.origin_pane)
+                    if now_active && (x < 0.0 || y < 0.0 || x > s.win_width_pt || y > s.win_height_pt) {
+                        let blocked = for sp in d.paths {
+                            if explorer.core.archive.is_archive_path(sp) { break true }
+                        } else {
+                            false
+                        }
+                        if blocked {
+                            set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                        } else {
+                            let eff = explorer.services.ShellService.start_external_drag(d.paths.view_of())
+                            if eff == 2u32 {
+                                refresh_visible_panes(mut s)
+                                if s.search_mode == .RecursiveTree && search_active(s) {
+                                    run_recursive_search(mut s)
+                                }
+                                set_feedback(mut s, explorer.core.strings.MOVED_STATUS, false)
+                            }
+                        }
+                        s.drag = .None
                     } else {
-                        .None
+                        let target: Option<DropTarget> = if now_active {
+                            hit_test_drop_target(s, x, y, d.origin_pane)
+                        } else {
+                            .None
+                        }
+                        s.drag = .Some(DragState {
+                            cur_x: x,
+                            cur_y: y,
+                            active: now_active,
+                            copy_mode,
+                            drop_target: target,
+                            ..d
+                        })
                     }
-                    s.drag = .Some(DragState {
-                        cur_x: x,
-                        cur_y: y,
-                        active: now_active,
-                        copy_mode,
-                        drop_target: target,
-                        ..d
-                    })
                 } else {
                     // Release (kind == 1u8).
                     if now_active {
-                        let target = hit_test_drop_target(s, x, y, d.origin_pane)
-                        if target is .Some(t) {
-                            execute_drop(mut s, d.paths.view_of(), t.dir, copy_mode)
+                        if x < 0.0 || y < 0.0 || x > s.win_width_pt || y > s.win_height_pt {
+                            let blocked = for sp in d.paths {
+                                if explorer.core.archive.is_archive_path(sp) { break true }
+                            } else {
+                                false
+                            }
+                            if blocked {
+                                set_feedback(mut s, explorer.core.strings.ARCHIVE_READ_ONLY, true)
+                            } else {
+                                let eff = explorer.services.ShellService.start_external_drag(d.paths.view_of())
+                                if eff == 2u32 {
+                                    refresh_visible_panes(mut s)
+                                    if s.search_mode == .RecursiveTree && search_active(s) {
+                                        run_recursive_search(mut s)
+                                    }
+                                    set_feedback(mut s, explorer.core.strings.MOVED_STATUS, false)
+                                }
+                            }
+                        } else {
+                            let target = hit_test_drop_target(s, x, y, d.origin_pane)
+                            if target is .Some(t) {
+                                execute_drop(mut s, d.paths.view_of(), t.dir, copy_mode)
+                            }
                         }
                     } else if !d.origin_mods.cmd && !d.origin_mods.shift {
                         // Simple click on an already-selected multi-select item collapses selection.
@@ -3874,6 +3916,18 @@ pub fn on(
         }
         .CancelDrag => {
             s.drag = .None
+        }
+        .CheckExternalDrop { scale } => {
+            let safe_scale = if scale > 0.1 { scale } else { 1.0 }
+            while explorer.services.ShellService.poll_external_drop() is .Some((px, py, copy_mode, paths)) {
+                let lx = px / safe_scale
+                let ly = py / safe_scale
+                let target_dir = match hit_test_drop_target(s, lx, ly, active_side(s)) {
+                    .Some(t) => t.dir
+                    .None => active_path_of(s)
+                }
+                execute_drop(mut s, paths.view_of(), target_dir, copy_mode)
+            }
         }
         .SelectAll => {
             let count = active_effective_entries(s).len()

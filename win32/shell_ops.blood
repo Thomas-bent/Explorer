@@ -229,3 +229,87 @@ pub fn reveal_in_explorer(path: str) needs { WinFsSys } fails { explorer.core.mo
         fail make_win_error(out_err, norm)
     }
 }
+
+/// Registers an OLE `IDropTarget` accepting `CF_HDROP` for `host`.
+pub fn register_drop_target(host: u64) -> bool needs { WinFsSys, WinChromeSys } {
+    if host == 0u64 {
+        return false
+    }
+    let .Some(ptr) = WinChromeSys.hwnd_for_host(host) else {
+        return false
+    }
+    WinFsSys.register_drop_target_raw(ptr.as_u64()) != 0
+}
+
+/// Revokes the OLE `IDropTarget` registered for `host`.
+pub fn revoke_drop_target(host: u64) needs { WinFsSys, WinChromeSys } {
+    if host == 0u64 {
+        return
+    }
+    if WinChromeSys.hwnd_for_host(host) is .Some(ptr) {
+        WinFsSys.revoke_drop_target_raw(ptr.as_u64())
+    }
+}
+
+/// Fast atomic check for pending external OLE file drops (0% idle CPU).
+pub fn has_external_drop() -> bool needs { WinFsSys } {
+    WinFsSys.has_external_drop_raw() != 0
+}
+
+/// Polls one pending external OLE file drop: `(x_client, y_client, copy_mode, paths)`.
+pub fn poll_external_drop() -> Option<(f32, f32, bool, Vec<str>)> needs { WinFsSys } {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let copy_flag: u32 = 0u32
+    let out_len: u64 = 0u64
+    let out_count: u32 = 0u32
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let rc = WinFsSys.poll_external_drop_raw(
+        mut x, mut y, mut copy_flag,
+        mut buf.items.slice_mut(0, buf.len()),
+        mut out_len, mut out_count,
+    )
+    if rc == 2 {
+        buf = Vec.filled(out_len + 512u64, 0u8)
+        rc = WinFsSys.poll_external_drop_raw(
+            mut x, mut y, mut copy_flag,
+            mut buf.items.slice_mut(0, buf.len()),
+            mut out_len, mut out_count,
+        )
+    }
+    if rc != 0 || out_len == 0u64 {
+        return .None
+    }
+    let view = buf.view_of()
+    let paths: Vec<str> = Vec.with_capacity(out_count.to_u64())
+    let pos: u64 = 0u64
+    while pos + 4u64 <= out_len {
+        let plen = read_clip_u32(view, pos).to_u64()
+        let start = pos + 4u64
+        let end = start + plen
+        if end > out_len { break }
+        let p = std.text.from_utf8_slice(view[start..end]) ?? ""
+        pos = end
+        if !p.is_empty() {
+            paths.push(explorer.core.nav.normalize_path(p))
+        }
+    }
+    if paths.is_empty() {
+        .None
+    } else {
+        .Some((x, y, copy_flag != 0u32, move paths))
+    }
+}
+
+/// Starts a native OLE `DoDragDrop` carrying `paths` as `CF_HDROP`.
+/// Returns `0` (cancelled/none), `1` (copied), or `2` (moved).
+pub fn start_external_drag(paths: [str]) -> u32 needs { WinFsSys } {
+    if paths.is_empty() {
+        return 0u32
+    }
+    let packed = pack_paths(paths)
+    if packed.is_empty() {
+        return 0u32
+    }
+    WinFsSys.start_external_drag_raw(packed.view_of())
+}
